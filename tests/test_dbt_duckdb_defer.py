@@ -56,6 +56,21 @@ def test_unselected_parent_is_deferred_then_read_from_the_shared_table(deferred,
     assert "analytics_staging" in compiled and "up__" not in compiled
 
 
+def test_the_fingerprint_does_not_depend_on_where_a_deferred_parent_is_read(deferred, monkeypatch) -> None:
+    """Production's table, the shared table, then this environment's view: always the same version of `down`."""
+    proj, state = deferred
+    monkeypatch.setenv("DBT_PROFILES_DIR", str(proj.dir))
+    seen = []
+    for build_up_in in (None, "prod", "staging"):
+        if build_up_in:
+            assert _build(proj, build_up_in, "--select", "up") == 0
+        plan = ["plan", "--env", "staging", "--defer", "--state", state]
+        assert dbt_virtual_main(["--project-dir", str(proj.dir), *plan]) == 0
+        fps = json.loads(Path(proj.dir, ".dbt_virtual", "fingerprints.json").read_text("utf-8"))
+        seen.append(fps["by_name"]["down"])
+    assert len(set(seen)) == 1, seen
+
+
 def test_state_selector_and_exclude_choose_what_is_built(deferred, monkeypatch) -> None:
     proj, state = deferred
     monkeypatch.setenv("DBT_PROFILES_DIR", str(proj.dir))
