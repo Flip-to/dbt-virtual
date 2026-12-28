@@ -654,14 +654,21 @@
     {{ dbt_virtual.fail_releasing_lock(lock, to_env, owner, location, "dbt-virtual promote: No models found for env=" ~ from_env ~ " release=" ~ release_id) }}
   {%- endif -%}
 
+  {%- set excluded_names = dbt_virtual.excluded_by_materialization() -%}
+  {%- set release_rows = [] -%}
+  {%- for row in rows.rows -%}
+    {%- if row[0] not in excluded_names -%}
+      {%- do release_rows.append(row) -%}
+    {%- endif -%}
+  {%- endfor -%}
   {%- set guard_problems = dbt_virtual.promotion_guard_problems(
-    rows.rows, to_env, release_id, expected_fps_json, allow_unsealed, require_sealed, 7, 8 if release_id != '' else none
+    release_rows, to_env, release_id, expected_fps_json, allow_unsealed, require_sealed, 7, 8 if release_id != '' else none
   ) -%}
   {%- if guard_problems | length > 0 -%}
     {{ dbt_virtual.fail_releasing_lock(lock, to_env, owner, location, "dbt-virtual promote refused (nothing was changed): " ~ (guard_problems | join(' | '))) }}
   {%- endif -%}
 
-  {%- set ordered = dbt_virtual.ordered_registry_rows(rows.rows, 6) -%}
+  {%- set ordered = dbt_virtual.ordered_registry_rows(release_rows, 6) -%}
 
   {#- Phase 1: Pre-flight verification that every referenced physical table exists -#}
   {%- for item in ordered -%}
@@ -809,6 +816,12 @@
   {%- for old_name, old_type in existing_type_map.items() -%}
     {%- if old_name not in promoted_names and old_name in project_virtual_names -%}
       {{ log("dbt-virtual promote [" ~ to_env ~ "]: Keeping " ~ old_type ~ " " ~ old_name ~ " (not in release " ~ release_id ~ " but still a virtual model in this project)", info=True) }}
+    {%- elif old_name not in promoted_names and old_name in excluded_names -%}
+      {{ log("dbt-virtual promote [" ~ to_env ~ "]: Forgetting " ~ old_name ~ " (excluded by virtual_materializations; the object is left to dbt)", info=True) }}
+      {%- do dbt_virtual.exec_ddl_dml(
+        "DELETE FROM " ~ dbt_virtual.registry_relation(phys_schema, '_environments')
+        ~ " WHERE environment = '" ~ to_env ~ "' AND model_name = '" ~ old_name ~ "'"
+      ) -%}
     {%- elif old_name not in promoted_names -%}
       {%- set demote_schema = dbt_virtual.env_schema_for(to_env, existing_key_map.get(old_name)) -%}
       {%- set demote_rel = api.Relation.create(database=dbt_virtual.active_database(), schema=demote_schema, identifier=old_name, type='view') -%}
@@ -1176,7 +1189,14 @@
     {%- endif -%}
     {{ dbt_virtual.fail_releasing_lock(lock, env, owner, location, "dbt-virtual rollback: No models found for release " ~ target_release) }}
   {%- endif -%}
-  {%- set ordered = dbt_virtual.ordered_registry_rows(rows.rows, 5) -%}
+  {%- set excluded_names = dbt_virtual.excluded_by_materialization() -%}
+  {%- set release_rows = [] -%}
+  {%- for row in rows.rows -%}
+    {%- if row[0] not in excluded_names -%}
+      {%- do release_rows.append(row) -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {%- set ordered = dbt_virtual.ordered_registry_rows(release_rows, 5) -%}
   {#- Pre-flight: every physical table of the target release must still exist (GC may have
       dropped it), otherwise the rollback would stop halfway with views re-pointed. -#}
   {%- for item in ordered -%}
@@ -1264,8 +1284,10 @@
     {%- if removed_name not in rollback_names -%}
       {%- set removed_schema = dbt_virtual.env_schema_for(env, current_env_keys.get(removed_name)) -%}
       {%- set removed_rel = api.Relation.create(database=dbt_virtual.active_database(), schema=removed_schema, identifier=removed_name, type='view') -%}
-      {{ log("dbt-virtual rollback [" ~ env ~ "]: Removing post-release " ~ removed_type ~ " " ~ removed_rel, info=True) }}
-      {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.drop_object_if_exists_sql(removed_rel, removed_type)) -%}
+      {%- if removed_name not in excluded_names -%}
+        {{ log("dbt-virtual rollback [" ~ env ~ "]: Removing post-release " ~ removed_type ~ " " ~ removed_rel, info=True) }}
+        {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.drop_object_if_exists_sql(removed_rel, removed_type)) -%}
+      {%- endif -%}
       {%- do dbt_virtual.exec_ddl_dml(
         "DELETE FROM " ~ dbt_virtual.registry_relation(phys_schema, '_environments')
         ~ " WHERE environment = '" ~ env ~ "' AND model_name = '" ~ removed_name ~ "'"

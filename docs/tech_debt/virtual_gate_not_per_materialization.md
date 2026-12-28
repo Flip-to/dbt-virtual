@@ -4,7 +4,7 @@ area: routing
 impact: medium
 effort: s
 bean: dbt-virtual-0041
-paid_by: "#45"
+paid_by: Flip-to/dbt-virtual#45
 ---
 
 # `virtual_env` cannot be limited to table and incremental models

@@ -103,6 +103,17 @@ def _source_location_args(value: str | None) -> dict[str, object]:
     return {"source_database": database, "source_schema": schema}
 
 
+def _project_package_vars(project_dir: Path) -> dict:
+    """`vars.dbt_virtual` of `dbt_project.yml` (top-level form), `{}` when there is no project file."""
+    import yaml
+
+    try:
+        project = yaml.safe_load((project_dir / "dbt_project.yml").read_text(encoding="utf-8")) or {}
+    except FileNotFoundError:
+        return {}
+    return (project.get("vars") or {}).get("dbt_virtual") or {}
+
+
 def _base_environment(project_dir: Path) -> str | None:
     """`vars.dbt_virtual.base_environment` (default `prod`), rendered like the macros render it.
 
@@ -111,11 +122,8 @@ def _base_environment(project_dir: Path) -> str | None:
     Returns None when a Jinja value cannot be rendered.
     """
     try:
-        import yaml
-
-        project = yaml.safe_load((project_dir / "dbt_project.yml").read_text(encoding="utf-8")) or {}
-        value = ((project.get("vars") or {}).get("dbt_virtual") or {}).get("base_environment")
-    except Exception:  # noqa: BLE001 - no project file / unparsable: use the default
+        value = _project_package_vars(project_dir).get("base_environment")
+    except Exception:  # noqa: BLE001 - unparsable project file: use the default
         value = None
     if not isinstance(value, str) or not value:
         return "prod"
@@ -142,13 +150,7 @@ def _virtual_materializations(project_dir: Path, user_vars: dict[str, object]) -
     """`vars.dbt_virtual.virtual_materializations`, from `--vars` first, then `dbt_project.yml`."""
     package_vars = user_vars.get("dbt_virtual")
     if not isinstance(package_vars, dict):
-        try:
-            import yaml
-
-            project = yaml.safe_load((project_dir / "dbt_project.yml").read_text(encoding="utf-8")) or {}
-        except FileNotFoundError:
-            return None
-        package_vars = (project.get("vars") or {}).get("dbt_virtual") or {}
+        package_vars = _project_package_vars(project_dir)
     value = package_vars.get("virtual_materializations")
     if value is None:
         return None

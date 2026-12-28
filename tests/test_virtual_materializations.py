@@ -70,6 +70,32 @@ def test_bad_value_is_refused(tmp_path: Path, value: object) -> None:
         _virtual_materializations(tmp_path, {"dbt_virtual": {"virtual_materializations": value}})
 
 
+@pytest.mark.parametrize("value", ["table", "{{ x }}", ["{{ x }}"], [1]])
+def test_macro_refuses_a_bad_value(value: object) -> None:
+    harness = MacroTestHarness(vars_dict={"dbt_virtual": {"virtual_materializations": value}})
+    with pytest.raises(Exception, match="virtual_materializations"):
+        harness.call_macro("is_virtual_node", _node("table"))
+
+
+def test_limiting_after_a_release_keeps_the_excluded_view(tmp_path: Path) -> None:
+    """Before the fix, promote and rollback dropped a view whose old registry row was now excluded."""
+    proj = Project(tmp_path, MODELS)
+    proj.build("staging", "r1")
+    proj.operation("virtual_promote", {"from_env": "staging", "to_env": "prod", "release_id": "r1"})
+
+    (proj.dir / "dbt_project.yml").write_text(LIMITED_YML, encoding="utf-8")
+    proj.write_models({"t": "{{ config(materialized='table') }}\nselect 3 as x\n"})
+    proj.build("staging", "r2")
+    proj.operation("virtual_promote", {"from_env": "staging", "to_env": "prod", "release_id": "r2"})
+    assert proj.relations("analytics") == [("t", "VIEW"), ("v", "VIEW")]
+
+    proj.operation("virtual_rollback", {"env": "prod"})
+    assert proj.relations("analytics") == [("t", "VIEW"), ("v", "VIEW")]
+    assert proj.query("select x from analytics.t") == [(1,)]
+    pointers = proj.query("select model_name from analytics_physical._environments where environment = 'prod'")
+    assert pointers == [("t",)]
+
+
 def test_unlisted_materializations_deploy_as_usual(tmp_path: Path) -> None:
     """Limit to incremental: the flagged table stays a table in the environment schema."""
     yml = LIMITED_YML.replace('["table", "incremental"]', '["incremental"]')
