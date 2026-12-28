@@ -633,21 +633,29 @@ def cmd_build(ns: argparse.Namespace) -> int:
     return _run_build(build_args, project_dir, env=ns.env, dbt_vars=dbt_vars)
 
 
+def _release_build_leases(
+    target: str, project_dir: Path, *, env: str, dbt_vars: dict[str, object]
+) -> None:
+    """Release the table leases of a dbt call that ended without on-run-end: they would block other
+    environments until they expire."""
+    _run_dbt(
+        [
+            "run-operation", "virtual_release_build_leases", "--target", target,
+            "--args", json.dumps({"env": env}), "--vars", json.dumps(dbt_vars),
+        ],
+        project_dir,
+    )  # fmt: skip
+
+
 def _run_build(
     build_args: list[str], project_dir: Path, *, env: str, dbt_vars: dict[str, object]
 ) -> int:
-    """Run `dbt build`. When dbt stops before on-run-end (exit code 2, e.g. a failed on-run-start hook),
-    release the table leases it took: they would block other environments until they expire."""
+    """Run `dbt build`; release its leases when dbt stops before on-run-end. That is exit code 2: an error
+    raised by a macro in on-run-start. With 1 (a failed model, or a failed SQL hook) on-run-end did run."""
     rc = _run_dbt(build_args, project_dir)
     if rc == 2:
         target = build_args[build_args.index("--target") + 1]
-        _run_dbt(
-            [
-                "run-operation", "virtual_release_build_leases", "--target", target,
-                "--args", json.dumps({"env": env}), "--vars", json.dumps(dbt_vars),
-            ],
-            project_dir,
-        )  # fmt: skip
+        _release_build_leases(target, project_dir, env=env, dbt_vars=dbt_vars)
     return rc
 
 
@@ -766,6 +774,7 @@ def cmd_run(ns: argparse.Namespace) -> int:
             project_dir,
         )
         if rc != 0:
+            _release_build_leases(ns.env, project_dir, env=ns.env, dbt_vars=dbt_vars)
             return rc
         # Seeded by that process: the build's on-run-start must not treat the clones as orphans.
         dbt_vars["_dbt_virtual_seeded"] = list(seed_names)

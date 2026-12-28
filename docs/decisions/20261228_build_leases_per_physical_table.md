@@ -46,10 +46,12 @@ cancelled run's lease.
 ## Impact
 
 - Per physical schema, counted from the code and not timed: one `MERGE` and two `SELECT`s in runs that create a new
-  incremental table, and one `DELETE` in every run that builds a virtual incremental (it also clears what a killed
+  incremental table (once per run: a second seeding hook skips what the first one handled), and one `DELETE` in every run that builds a virtual incremental (it also clears what a killed
   build of the same environment left).
-- A build killed without on-run-end, or a plain `dbt build` stopped by a warehouse error in on-run-start (the CLI
-  releases on dbt's exit code 2), blocks other environments from the same new table until its lease ends.
+- A build killed without on-run-end, or a `dbt build` (plain, or through `dbt-virtual dbt`) stopped by a
+  warehouse error in on-run-start (`dbt-virtual build` and `run` release it), blocks other environments from the same new table until its lease ends.
+- A base table marked `partial` is no longer cloned by the seeding hook: seeding now runs for every selected
+  incremental, and the plan already refused such a base.
 - Not covered: `--full-refresh`, `table` models, two builds of one environment at once.
 
 ## Who

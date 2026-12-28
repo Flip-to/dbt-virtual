@@ -7,6 +7,7 @@ import json
 
 import duckdb
 
+from dbt_virtual import cli
 from tests.test_dbt_duckdb_regressions import INCREMENTAL_V1, Project, make_project  # noqa: F401
 
 
@@ -52,4 +53,26 @@ def test_a_table_of_a_live_build_is_kept_and_a_leftover_is_rebuilt(make_project)
     assert done.returncode == 0, done.stdout
     assert "never registered" in done.stdout
     assert proj.query(f"SELECT min(id) FROM {table}") == [(1,)]
+    assert proj.query("SELECT * FROM analytics_physical._locks") == []
+
+
+def test_the_cli_releases_the_lease_of_a_build_that_failed_in_on_run_start(make_project, monkeypatch) -> None:  # noqa: F811
+    """Real dbt exits with 2 and skips on-run-end when a macro raises there, as a failed CLONE does."""
+    proj = make_project({"events": INCREMENTAL_V1})
+    project_file = proj.dir / "dbt_project.yml"
+    text = project_file.read_text("utf-8")
+    hook = '  - "{{ dbt_virtual.seed_incremental_clones() }}"\n'
+    assert hook in text
+    project_file.write_text(text.replace(hook, hook + '  - "{% if execute and flags.WHICH == \'build\' %}{{ exceptions.raise_compiler_error(\'stop\') }}{% endif %}"\n'), "utf-8")
+    monkeypatch.setenv("DBT_PROFILES_DIR", str(proj.dir))
+    released = []
+    real = cli._release_build_leases
+
+    def spy(*args, **kwargs) -> None:
+        released.append(proj.query("SELECT environment FROM analytics_physical._locks"))
+        real(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "_release_build_leases", spy)
+    assert cli.main(["--project-dir", str(proj.dir), "build", "--env", "staging"]) == 2
+    assert len(released) == 1 and released[0][0][0].startswith("table:events__")
     assert proj.query("SELECT * FROM analytics_physical._locks") == []

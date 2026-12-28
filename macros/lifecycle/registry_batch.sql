@@ -264,12 +264,11 @@
 
 {% macro flush_registry_rows(results=none) -%}
   {#-
-    `on-run-end` hook (add `"{{ dbt_virtual.flush_registry(results) }}"` to `on-run-end` in dbt_project.yml):
-    writes the registry rows of every virtual node that built successfully in ONE `_environments`
+    Body of `flush_registry`: writes the registry rows of every virtual node that built successfully in ONE `_environments`
     MERGE and one INSERT each for `_releases` and `_intervals`, instead of DML per model post-hook.
     Then, when `dbt-virtual build` asked for it (`_dbt_virtual_snapshot`) and nothing failed, completes
     the release with the objects this run did not build (`virtual_snapshot_release`).
-    No-op for `dbt compile`/`dbt test` and when `registry_write_mode` is `per_model`.
+    When `registry_write_mode` is `per_model` it only repairs companion state.
   -#}
   {#- Companion state is repaired in both registry write modes. -#}
   {%- do dbt_virtual.companion_repair_failed(results, dbt_virtual.get_current_env()) -%}
@@ -307,7 +306,7 @@
 {% macro run_start() -%}
   {#-
     `on-run-start` hook for `dbt-virtual build`: clones the base tables of the selected new
-    incremental models (when the plan has SEED_INCREMENTAL models, `_dbt_virtual_seed`) and syncs the views of REUSE models
+    incremental models (when the plan has REUSE or SEED_INCREMENTAL models) and syncs the views of REUSE models
     (`_dbt_virtual_reuse`, `{name: fingerprint}`) so the CLI needs no separate `dbt run-operation` (each one parses the project).
     No-op unless those vars are set.
   -#}

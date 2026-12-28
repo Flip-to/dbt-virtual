@@ -192,6 +192,26 @@
 {%- endmacro %}
 
 
+{% macro selected_virtual_incrementals(model_names=none) -%}
+  {#- The virtual incremental models named in `model_names`, or else the ones this run selected. -#}
+  {%- set found = [] -%}
+  {%- set nodes = graph.nodes.values() if (graph is defined and graph.nodes is defined) else [] -%}
+  {%- for node in nodes -%}
+    {%- if dbt_virtual.is_virtual_node(node)
+          and dbt_virtual.node_attr(dbt_virtual.node_attr(node, 'config', {}), 'materialized', '') == 'incremental' -%}
+      {%- if model_names is not none -%}
+        {%- if dbt_virtual.node_attr(node, 'name', '') in model_names -%}
+          {%- do found.append(node) -%}
+        {%- endif -%}
+      {%- elif selected_resources is not defined or dbt_virtual.node_attr(node, 'unique_id', '') in selected_resources -%}
+        {%- do found.append(node) -%}
+      {%- endif -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {{ return(found) }}
+{%- endmacro %}
+
+
 {% macro seed_incremental_clones(model_names=none) -%}
   {%- do dbt_virtual.warn_if_experimental_adapter() -%}
   {#-
@@ -221,24 +241,14 @@
   {%- if model_names is none and flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry'] -%}
     {{ return('') }}
   {%- endif -%}
-  {%- set selected = none -%}
-  {%- if model_names is none and selected_resources is defined -%}
-    {%- set selected = selected_resources -%}
-  {%- endif -%}
-
+  {#- `_dbt_virtual_seeded`: models an earlier pass of this build leased and seeded (or left for dbt to build
+      in full). The hook runs twice in a CLI build of a project that lists it, and `dbt-virtual run` seeds in
+      an earlier process. A second look would take a fresh clone for the leftover of a failed run. -#}
+  {%- set handled = var('_dbt_virtual_seeded', none) -%}
   {%- set candidates = [] -%}
-  {%- set nodes_dict = graph.nodes if (graph is defined and graph.nodes is defined) else {} -%}
-  {%- for node in nodes_dict.values() -%}
-    {%- set node_cfg = dbt_virtual.node_attr(node, 'config', {}) -%}
-    {%- set node_name = dbt_virtual.node_attr(node, 'name', '') -%}
-    {%- if dbt_virtual.is_virtual_node(node) and dbt_virtual.node_attr(node_cfg, 'materialized', '') == 'incremental' -%}
-      {%- if model_names is not none -%}
-        {%- if node_name in model_names -%}
-          {%- do candidates.append(node) -%}
-        {%- endif -%}
-      {%- elif selected is none or dbt_virtual.node_attr(node, 'unique_id', '') in selected -%}
-        {%- do candidates.append(node) -%}
-      {%- endif -%}
+  {%- for node in dbt_virtual.selected_virtual_incrementals(model_names) -%}
+    {%- if dbt_virtual.node_attr(node, 'name', '') not in (handled or []) -%}
+      {%- do candidates.append(node) -%}
     {%- endif -%}
   {%- endfor -%}
   {%- if (candidates | length) == 0 -%}
@@ -283,10 +293,7 @@
       {%- do to_lease.update({phys_schema: []}) -%}
     {%- endif -%}
     {%- set identifier = dbt_virtual.node_attr(node, 'alias', dbt_virtual.node_attr(node, 'name', '')) -%}
-    {#- `_dbt_virtual_seeded`: an earlier pass of this build (the seeding hook runs twice in a CLI build)
-        already leased and seeded it. -#}
-    {%- if identifier not in seed_info[phys_schema]['registered']
-          and dbt_virtual.node_attr(node, 'name', '') not in (var('_dbt_virtual_seeded', none) or []) -%}
+    {%- if identifier not in seed_info[phys_schema]['registered'] -%}
       {%- do to_lease[phys_schema].append(identifier) -%}
     {%- endif -%}
   {%- endfor -%}
@@ -325,12 +332,7 @@
       {%- do adapter.cache_added(target_rel) -%}
       {%- set existing_target = target_rel -%}
     {%- endif -%}
-    {#- A table this invocation seeded (`_dbt_virtual_seeded`: the seeding hook appends to it, and the
-        CLI pre-fills the models it seeded in an earlier process) is not an orphan: dropping and
-        cloning it again doubled the work of every new incremental. -#}
-    {%- set seeded_now = var('_dbt_virtual_seeded', none) -%}
-    {%- set seeded_earlier = seeded_now is not none and node_name in seeded_now -%}
-    {%- if existing_target is not none and target_rel.identifier not in registered and not seeded_earlier -%}
+    {%- if existing_target is not none and target_rel.identifier not in registered -%}
       {#- A table nobody points at, and whose lease this run just took, is a leftover of a run that
           failed after seeding (only a finished build registers its table): it holds base data
           without this version's delta. -#}
@@ -381,9 +383,6 @@
             and `is_incremental()` see it as an existing table. -#}
         {%- do adapter.cache_added(target_rel) -%}
         {%- set cloned = true -%}
-        {%- if seeded_now is not none -%}
-          {%- do seeded_now.append(node_name) -%}
-        {%- endif -%}
       {%- endif -%}
     {%- endif -%}
     {%- if tracked and target_rel.identifier.startswith(node_name ~ '__') -%}
@@ -407,6 +406,11 @@
   {%- if (full_builds | length) > 0 -%}
     {%- do dbt_virtual.release_leases_in(leased) -%}
     {%- do dbt_virtual.raise_companion_full_build(full_builds, env_name) -%}
+  {%- endif -%}
+  {%- if handled is not none -%}
+    {%- for node in candidates -%}
+      {%- do handled.append(dbt_virtual.node_attr(node, 'name', '')) -%}
+    {%- endfor -%}
   {%- endif -%}
   {{ return('') }}
 {%- endmacro %}
@@ -808,9 +812,18 @@
 {% macro seed_registry_info(phys_schema, base_env, base_schema=none, base_database=none) -%}
   {#- What `seed_incremental_clones` needs from one registry: the physical table `base_env` points
       at per model, and the tables some environment or release points at, i.e. written by a build
-      that finished. -#}
+      that finished. A `partial` base table (windowed or `--empty` build) is left out, as in the plan: a clone
+      would hand its missing rows to another environment. A base registry in another project may predate
+      `build_quality`, and is not migrated from here. -#}
+  {%- set has_quality = true -%}
+  {%- if base_database is not none and adapter.get_columns_in_relation is defined -%}
+    {%- set base_registry = adapter.get_relation(database=base_database, schema=base_schema, identifier='_environments') -%}
+    {%- if base_registry is not none -%}
+      {%- set has_quality = 'build_quality' in (adapter.get_columns_in_relation(base_registry) | map(attribute='name') | map('lower') | list) -%}
+    {%- endif -%}
+  {%- endif -%}
   {%- set base_query -%}
-    SELECT model_name, physical_identifier, fingerprint
+    SELECT model_name, physical_identifier, fingerprint{{ ', build_quality' if has_quality }}
     FROM {{ dbt_virtual.registry_relation(base_schema or phys_schema, '_environments', base_database) }}
     WHERE environment = '{{ base_env }}'
       AND resource_type = 'model'
@@ -826,8 +839,12 @@
   {%- set base_fp_map = {} -%}
   {%- if base_rows -%}
     {%- for row in base_rows.rows -%}
-      {%- do base_map.update({row[0]: row[1]}) -%}
-      {%- do base_fp_map.update({row[0]: dbt_virtual.row_value(row, 2, '')}) -%}
+      {%- if dbt_virtual.row_value(row, 3, '') == 'partial' -%}
+        {{ log("dbt-virtual: not seeding " ~ row[0] ~ " from " ~ base_env ~ ": its table there was built partially.", info=True) }}
+      {%- else -%}
+        {%- do base_map.update({row[0]: row[1]}) -%}
+        {%- do base_fp_map.update({row[0]: dbt_virtual.row_value(row, 2, '')}) -%}
+      {%- endif -%}
     {%- endfor -%}
   {%- endif -%}
 
