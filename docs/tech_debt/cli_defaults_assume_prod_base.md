@@ -26,7 +26,7 @@ Production was the only base environment used or tested. No test starts an envir
 With `base_environment: staging`, a command without the extra flag asks about an environment that may not exist.
 `run --env staging --vars '{...}'` exits 2 with `unrecognized arguments: --vars` (BigQuery emulator, 2026-12-28), so a
 staging built with vars cannot be refreshed with the same ones; a var a model reads would also change its
-fingerprint, which `run` refuses (read from the code, `cli.py:716-731`).
+fingerprint, which `run` refuses (read from the code, `cli.py:714-727`).
 
 ## Fix
 
