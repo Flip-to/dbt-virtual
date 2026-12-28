@@ -93,6 +93,16 @@ dbt-virtual promote \
 
 If the job already holds the `prod` lock (acquired with `virtual_acquire_lock`), pass the same owner with `--lock-owner`: with a different owner, `promote`'s own lock request loses to the older lease and fails.
 
+### Staging as the base environment
+
+PR environments can start from staging instead of prod: set `base_environment: staging` and list both in
+`env_schemas`. `init-env`, `status` and `run` then read staging by default, and prod keeps its guards because it is
+listed (`drop-env` refuses it, `promote` audits it).
+
+The base must be built in full. A staging built over a date window (`partial_build_vars`) or with `--empty` cannot be
+one: its tables are marked `partial`, `init-env` refuses to start from it, and every table model of the PR is planned
+as `FULL_BUILD`, also the unchanged ones.
+
 ---
 
 ## 4. Scheduled Janitor Garbage Collection
