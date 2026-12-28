@@ -1,0 +1,55 @@
+"""Real dbt-core + dbt-duckdb: a build never drops a table another live build is creating
+(`macros/lifecycle/build_leases.sql`, `docs/decisions/20261228_build_leases_per_physical_table.md`)."""
+
+from __future__ import annotations
+
+import json
+
+import duckdb
+
+from tests.test_dbt_duckdb_regressions import INCREMENTAL_V1, Project, make_project  # noqa: F401
+
+
+def _build(proj: Project, env: str, fps: dict[str, str]):
+    dbt_vars = json.dumps({"_dbt_virtual_fps": fps, "_dbt_virtual_env": env})
+    return proj.dbt("build", "--target", env, "--vars", dbt_vars, expect_ok=False)
+
+
+def _write(proj: Project, *statements: str) -> None:
+    con = duckdb.connect(proj.db_path)
+    try:
+        for sql in statements:
+            con.execute(sql)
+    finally:
+        con.close()
+
+
+def test_a_table_of_a_live_build_is_kept_and_a_leftover_is_rebuilt(make_project) -> None:  # noqa: F811
+    proj = make_project({"events": INCREMENTAL_V1})
+    fps = proj.build("prod", "")
+    table = f"analytics_physical.events__{fps['events']}"
+    assert proj.query("SELECT * FROM analytics_physical._locks") == []  # a finished build keeps no lease
+
+    # Another environment is still building the same table: it exists, is not registered, and is leased.
+    _write(
+        proj,
+        "DELETE FROM analytics_physical._environments",
+        "DELETE FROM analytics_physical._releases",
+        f"DELETE FROM {table} WHERE id = 1",
+        f"INSERT INTO analytics_physical._locks VALUES ('table:events__{fps['events']}', 'env:pr_a', "
+        "now()::timestamp, now()::timestamp + INTERVAL 1 DAY)",
+    )
+    kept = proj.query(f"SELECT id FROM {table} ORDER BY id")
+    blocked = _build(proj, "staging", fps)
+    assert blocked.returncode != 0
+    assert "another build is creating the same physical table" in blocked.stdout and "env:pr_a" in blocked.stdout
+    assert proj.query(f"SELECT id FROM {table} ORDER BY id") == kept
+    assert proj.query("SELECT owner FROM analytics_physical._locks") == [("env:pr_a",)]
+
+    # That build was killed and its lease ran out: the table is a leftover again and is rebuilt.
+    _write(proj, "UPDATE analytics_physical._locks SET expires_at = now()::timestamp - INTERVAL 1 DAY")
+    done = _build(proj, "staging", fps)
+    assert done.returncode == 0, done.stdout
+    assert "never registered" in done.stdout
+    assert proj.query(f"SELECT min(id) FROM {table}") == [(1,)]
+    assert proj.query("SELECT * FROM analytics_physical._locks") == []

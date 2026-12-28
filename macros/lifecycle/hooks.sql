@@ -270,7 +270,7 @@
   {#- One registry per location: the base tables and the registered tables of a node are read
       from the registry of its own location. -#}
   {%- set seed_info = {} -%}
-
+  {%- set to_lease = {} -%}
   {%- for node in candidates -%}
     {%- set phys_schema = dbt_virtual.physical_schema_for_node(node) -%}
     {%- if phys_schema not in seed_info -%}
@@ -280,7 +280,25 @@
       {%- set base_loc = dbt_virtual.seed_base_location(base_env, phys_schema) -%}
       {%- do seed_info.update({phys_schema: dbt_virtual.seed_registry_info(phys_schema, base_env, base_loc['schema'], base_loc['database'])}) -%}
       {%- do seed_info[phys_schema].update({'base_loc': base_loc}) -%}
+      {%- do to_lease.update({phys_schema: []}) -%}
     {%- endif -%}
+    {%- set identifier = dbt_virtual.node_attr(node, 'alias', dbt_virtual.node_attr(node, 'name', '')) -%}
+    {%- if identifier not in seed_info[phys_schema]['registered'] -%}
+      {%- do to_lease[phys_schema].append(identifier) -%}
+    {%- endif -%}
+  {%- endfor -%}
+
+  {#- DECISION(build_leases_per_physical_table): lease the tables this run will create, then read the
+      registry again: a build that held the lease has registered its table by the time it lets go. -#}
+  {%- for phys_schema, identifiers in to_lease.items() -%}
+    {%- if (identifiers | length) > 0 and dbt_virtual.build_lease_minutes() > 0 -%}
+      {%- do dbt_virtual.acquire_build_leases(phys_schema, identifiers) -%}
+      {%- do seed_info[phys_schema].update({'registered': dbt_virtual.registered_physical_tables(phys_schema)}) -%}
+    {%- endif -%}
+  {%- endfor -%}
+
+  {%- for node in candidates -%}
+    {%- set phys_schema = dbt_virtual.physical_schema_for_node(node) -%}
     {%- set base_loc = seed_info[phys_schema]['base_loc'] -%}
     {%- set base_map = seed_info[phys_schema]['base_map'] -%}
     {%- set registered = seed_info[phys_schema]['registered'] -%}
@@ -295,14 +313,20 @@
       type='table'
     ) -%}
     {%- set existing_target = adapter.get_relation(database=target_rel.database, schema=target_rel.schema, identifier=target_rel.identifier) -%}
+    {%- if existing_target is none and target_rel.identifier in registered and target_rel.identifier in to_lease[phys_schema] -%}
+      {#- Another build finished it after dbt cached the schema listing: it is there, use it. -#}
+      {%- do adapter.cache_added(target_rel) -%}
+      {%- set existing_target = target_rel -%}
+    {%- endif -%}
     {#- A table this invocation seeded (`_dbt_virtual_seeded`: the seeding hook appends to it, and the
         CLI pre-fills the models it seeded in an earlier process) is not an orphan: dropping and
         cloning it again doubled the work of every new incremental. -#}
     {%- set seeded_now = var('_dbt_virtual_seeded', none) -%}
     {%- set seeded_earlier = seeded_now is not none and node_name in seeded_now -%}
     {%- if existing_target is not none and target_rel.identifier not in registered and not seeded_earlier -%}
-      {#- A table nobody points at is a leftover of a run that failed after seeding (only a
-          finished build registers its table): it holds base data without this version's delta. -#}
+      {#- A table nobody points at, and whose lease this run just took, is a leftover of a run that
+          failed after seeding (only a finished build registers its table): it holds base data
+          without this version's delta. -#}
       {{ log("dbt-virtual: " ~ target_rel ~ " exists but was never registered (a previous run failed after seeding); re-seeding it.", info=True) }}
       {%- do dbt_virtual.exec_sql_statement(dbt_virtual.drop_object_if_exists_sql(existing_target, 'table')) -%}
       {%- if adapter.cache_dropped is defined -%}
@@ -799,6 +823,12 @@
     {%- endfor -%}
   {%- endif -%}
 
+  {{ return({'base_map': base_map, 'base_fp_map': base_fp_map, 'registered': dbt_virtual.registered_physical_tables(phys_schema)}) }}
+{%- endmacro %}
+
+
+{% macro registered_physical_tables(phys_schema) -%}
+  {#- Names of the physical tables some environment or release points at. -#}
   {%- set registered_query -%}
     SELECT DISTINCT physical_identifier FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments') }} WHERE resource_type = 'model'
     {{ 'UNION DISTINCT' if target.type == 'bigquery' else 'UNION' }}
@@ -811,5 +841,5 @@
       {%- do registered.append(row[0].split('.')[-1]) -%}
     {%- endfor -%}
   {%- endif -%}
-  {{ return({'base_map': base_map, 'base_fp_map': base_fp_map, 'registered': registered}) }}
+  {{ return(registered) }}
 {%- endmacro %}

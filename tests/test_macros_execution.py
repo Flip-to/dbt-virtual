@@ -108,6 +108,7 @@ class MacroTestHarness:
             REPO / "macros" / "routing" / "locations.sql",
             REPO / "macros" / "adapters" / "dispatch.sql",
             REPO / "macros" / "lifecycle" / "hooks.sql",
+            REPO / "macros" / "lifecycle" / "build_leases.sql",
             REPO / "macros" / "lifecycle" / "registry_batch.sql",
             REPO / "macros" / "lifecycle" / "guards.sql",
             REPO / "macros" / "lifecycle" / "operations.sql",
@@ -542,7 +543,7 @@ def test_seed_incremental_clones_seeds_before_materialization() -> None:
     assert "ADD COLUMN IF NOT EXISTS discount_amount NUMERIC" in executed
     assert "ADD COLUMN IF NOT EXISTS coupon_code STRING" in executed
     # The clone is registered in dbt's relation cache so the materialization treats it as existing.
-    assert [str(r) for r in harness.cache_added_relations] == [
+    assert [str(r) for r in harness.cache_added_relations if r.identifier != "_locks"] == [
         "`test_proj`.`analytics_physical`.`orders_metrics__newfp123456`"
     ]
 

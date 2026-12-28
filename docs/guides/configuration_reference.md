@@ -243,6 +243,15 @@ The same layout, run on DuckDB, is covered by `tests/test_dbt_duckdb_multi_schem
 
 ---
 
+### `build_lease_minutes`
+- **Type**: `integer`
+- **Default**: `120`
+- **What it does**:
+  Before a run seeds or builds a new incremental table, it takes a lease on the physical table name in `_locks`. If another environment's build holds a live lease on the same table, the run fails in `on-run-start`, before anything is changed, and names that build. `on-run-end` removes the leases (`flush_registry`). A killed build leaves its lease until this many minutes have passed; the next build of the same environment, or `drop-env`, clears it at once. Set it above your longest build. `0` turns the leases off. See `docs/decisions/20261228_build_leases_per_physical_table.md`.
+- **Does not cover**: `table` models (each build replaces the table with the same SQL), `--full-refresh`, and two builds of the same environment at once (serialize those with a CI concurrency group).
+
+---
+
 ### `clone_chain_fallback`
 
 Default `true`. BigQuery allows 3 chained clones. Before cloning a table into a new fingerprint table, dbt-virtual reads the source's clone depth (`INFORMATION_SCHEMA.TABLES`) and uses `CREATE TABLE ... COPY` instead of `CLONE` when the new clone would be the 4th link; if the depth cannot be read, it clones and falls back to COPY on BigQuery's "chained clones" error. `false` turns this off (plain `CLONE`). Other adapters are not affected. See `docs/decisions/20261105_bigquery_clone_chain_copy.md`.

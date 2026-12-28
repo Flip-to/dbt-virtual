@@ -1078,6 +1078,8 @@
     {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.drop_schema_cascade_sql(schema_name)) -%}
   {%- endfor -%}
   {%- do dbt_virtual.exec_ddl_dml("DELETE FROM " ~ env_rel ~ " WHERE environment = '" ~ env ~ "'") -%}
+  {#- A killed build of this environment may have left table leases. -#}
+  {%- do dbt_virtual.delete_build_leases(phys_schema, env) -%}
 {%- endmacro %}
 
 

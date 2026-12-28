@@ -250,6 +250,19 @@
 
 
 {% macro flush_registry(results=none) -%}
+  {#- `on-run-end` hook: registers what this run built, then releases its table leases (in this order: a
+      build waiting for a lease must find the registry rows). -#}
+  {%- do dbt_virtual.flush_registry_rows(results) -%}
+  {%- if execute and results is not none
+        and (flags.WHICH is not defined or flags.WHICH in ['run', 'build', 'retry'])
+        and dbt_virtual.get_config().get('enabled', true) -%}
+    {%- do dbt_virtual.release_build_leases(results) -%}
+  {%- endif -%}
+  {{ return('') }}
+{%- endmacro %}
+
+
+{% macro flush_registry_rows(results=none) -%}
   {#-
     `on-run-end` hook (add `"{{ dbt_virtual.flush_registry(results) }}"` to `on-run-end` in dbt_project.yml):
     writes the registry rows of every virtual node that built successfully in ONE `_environments`
