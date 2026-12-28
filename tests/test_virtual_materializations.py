@@ -103,15 +103,40 @@ def test_excluded_table_keeps_its_pointer_and_is_not_audited(tmp_path: Path) -> 
     proj.build("staging", "r1")
     proj.operation("virtual_promote", {"from_env": "staging", "to_env": "prod", "release_id": "r1"})
 
+    # r2 carries an empty `t`: the audit and the data diff would both refuse it, were it not excluded.
+    proj.write_models({"t": "{{ config(materialized='table') }}\nselect 1 as x where 1 = 0\n"})
+    proj.build("staging", "r2")
     yml = LIMITED_YML.replace('["table", "incremental"]', '["incremental"]')
     (proj.dir / "dbt_project.yml").write_text(yml, encoding="utf-8")
     proj.operation(
-        "virtual_promote", {"from_env": "staging", "to_env": "prod", "release_id": "r1", "audit": True}
+        "virtual_promote",
+        {
+            "from_env": "staging",
+            "to_env": "prod",
+            "release_id": "r2",
+            "audit": True,
+            "data_diff": True,
+            "data_diff_max_mismatch_pct": 0,
+        },
     )
 
     assert proj.relations("analytics") == [("i", "VIEW"), ("t", "VIEW")]
     pointers = "select model_name from analytics_physical._environments where environment = 'prod' order by 1"
     assert proj.query(pointers) == [("i",), ("t",)]
+
+
+def test_release_with_every_row_excluded_is_not_refused_as_unsealed(tmp_path: Path) -> None:
+    proj = Project(tmp_path, {"t": MODELS["t"]})
+    proj.build("staging", "r1")
+    yml = LIMITED_YML.replace('["table", "incremental"]', '["incremental"]')
+    (proj.dir / "dbt_project.yml").write_text(yml, encoding="utf-8")
+
+    proj.operation(
+        "virtual_promote",
+        {"from_env": "staging", "to_env": "prod", "release_id": "r1", "require_sealed": True},
+    )
+
+    assert proj.relations("analytics") == []
 
 
 def test_unlisted_materializations_deploy_as_usual(tmp_path: Path) -> None:
