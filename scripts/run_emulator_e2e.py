@@ -623,8 +623,8 @@ def run_feature_steps(client, q, project, requests, endpoint) -> list[str]:
         target_name="staging", nodes={"model.p.inc": inc_node2},
         extra_vars={"_dbt_virtual_seeded": []},
     )
-    hs.call_macro("seed_incremental_clones", model_names=["inc"])  # the CLI's seeding
-    hs.call_macro("seed_incremental_clones")  # the on-run-start hook
+    hs.call_macro("run_start")  # the package's on-run-start hook
+    hs.call_macro("seed_incremental_clones")  # the project's own hook
     assert sum("CLONE" in x for x in hs.executed_queries) == 1, hs.executed_queries
     assert not any("never registered" in m for m in hs.logs), hs.logs
     assert q(f"SELECT id FROM `{project}.e2e_r2_phys.inc__new1`") == [{"id": 1}]

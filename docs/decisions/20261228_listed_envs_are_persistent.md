@@ -4,7 +4,7 @@ kind: developer
 who: "Developer: Yuri Olive"
 ticket: None
 spec: None
-prs: [PRNUM]
+prs: [48]
 ---
 
 # Environments listed in `env_schemas` are persistent: guarded like the base

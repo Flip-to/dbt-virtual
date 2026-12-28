@@ -104,8 +104,9 @@ def run_snowflake_emulator_e2e(endpoint: str) -> None:
                     f"DELETE FROM {table} WHERE environment = '{key}' "
                     f"AND (owner = '{owner}' OR expires_at <= CURRENT_TIMESTAMP)"
                 )
-                # The emulator has neither `DATEADD` nor FROM-less subqueries (read as `FROM dual`), so the
-                # row is inserted from literals.
+                # Inserted from literals: the emulator read a FROM-less subquery as `FROM dual` (CI run
+                # 52399926802) and has no `DATEADD` ("Scalar Function with name dateadd does not exist", CI on
+                # commit 778fa89), both 2026-12-28.
                 if not sf_exec(f"SELECT owner FROM {table} WHERE environment = '{key}'"):
                     sf_exec(
                         f"INSERT INTO {table} (environment, owner, acquired_at, expires_at) "
