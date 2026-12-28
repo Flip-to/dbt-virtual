@@ -20,8 +20,8 @@ adapter starts an environment from a `base_environment` other than `prod`, which
 ## Resolution (2026-12-28)
 
 Each path has an emulator test in `tests/test_dbt_bigquery_emulator_e2e.py`: `--defer --state` with state selectors,
-overlapping builds, a staging base with `--vars`, and here two dbt threads and `gc` with `retention_days` above zero.
-Still without one: `dbt-virtual dbt <args>`, which has dbt-duckdb tests only.
+overlapping builds, a staging base with `--vars`, and here two dbt threads, `gc` with `retention_days` above zero, and
+`dbt-virtual dbt <args>` with a build marked as covering only a window.
 The rest of this file describes the code at `b17e1b2`.
 
 ## Why it exists

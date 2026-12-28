@@ -257,3 +257,8 @@ def test_gc_expires_an_environment_only_when_it_is_idle_in_every_location() -> N
     assert dropped == ["pr_1", "pr_3"]  # pr_2 is active in the US, staging is listed in `env_schemas`
     expired = [q for q in harness.executed_queries if "SET status = 'expired'" in q and "'pr_1'" in q]
     assert len(expired) == 2  # one registry per location
+
+
+def test_gc_of_one_location_refuses_to_expire_environments() -> None:
+    with pytest.raises(RuntimeError, match="applies to every location"):
+        _harness().call_macro("virtual_gc", location="EU", expire_env_days=14)

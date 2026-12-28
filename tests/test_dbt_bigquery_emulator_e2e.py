@@ -317,11 +317,25 @@ def test_drop_env_frees_the_tables_of_its_releases_once_they_are_old_enough(tmp_
         releases = _fq(p, p.physical, "_releases")
         assert p.query(f"select distinct status from {releases}") == [("expired",)]
 
+        # Reopened: one row per model again, none of them expired.
+        assert p.cli("build", "--env", "pr_a", "--release", "pr1-sha") == 0
+        assert p.query(f"select model_name, status from {releases} order by 1") == [
+            ("one", "candidate"), ("two", "candidate")
+        ]  # fmt: skip
+        assert p.cli("drop-env", "--env", "pr_a") == 0
+
         # Nothing refers to the tables any more, but they are younger than `--retention-days`.
         assert p.cli("gc", "--retention-days", "1", "--retention-releases", "1") == 0
         assert p.tables(p.physical) == tables
         assert p.cli("gc", "--retention-days", "0", "--retention-releases", "1") == 0
         assert not [t for t, _ in p.tables(p.physical) if t.startswith(("one__", "two__"))]
+
+        # Plain dbt with fingerprints from the CLI, and a build over a window: the tables are `partial`.
+        window = json.dumps({"_dbt_virtual_partial": True})
+        assert p.cli("dbt", "--env", "pr_a", "build", "--target", "pr_a", "--vars", window) == 0
+        assert p.tables(p.physical) == tables
+        pointers = _fq(p, p.physical, "_environments")
+        assert p.query(f"select distinct environment, build_quality from {pointers}") == [("pr_a", "partial")]
     finally:
         p.drop_everything()
 

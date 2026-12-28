@@ -68,6 +68,20 @@ def test_gc_expire_env_days_drops_idle_pr_env_and_frees_its_tables(make_project)
     assert proj.query("SELECT a FROM analytics.a") == [(1,)]
 
 
+def test_a_dropped_environment_built_again_under_the_same_release(make_project) -> None:  # noqa: F811
+    # `b` is only in the snapshot the second time: its table is reused, so dbt does not build it.
+    proj = make_project({"a": _table_model("select 1 as a"), "b": _table_model("select 1 as b")})
+    build = ["build", "--env", "pr_9", "--target", "staging", "--release", "rp9"]
+    status = "SELECT model_name, status FROM analytics_physical._releases ORDER BY 1"
+    assert proj.cli(*build) == 0
+    assert proj.cli("build", "--env", "staging") == 0
+    proj.operation("virtual_drop_env", {"env": "pr_9"})
+    assert proj.query(status) == [("a", "expired"), ("b", "expired")]
+    proj.write_models({"a": _table_model("select 2 as a")})
+    assert proj.cli(*build) == 0
+    assert proj.query(status) == [("a", "candidate"), ("b", "candidate")]
+
+
 def test_gc_expire_env_days_keeps_recent_pr_env(make_project) -> None:  # noqa: F811
     proj = make_project({"a": _table_model("select 1 as a")})
     proj.build("staging", "r1")

@@ -1308,7 +1308,6 @@
   {%- set cfg = dbt_virtual.get_config() -%}
   {%- set base_env = cfg.get('base_environment', 'prod') -%}
   {%- set mapped = (cfg.get('env_schemas', {}) or {}).keys() | list -%}
-  {%- set expired = [] -%}
   {%- set idle = [] -%}
   {%- set active = [] -%}
   {%- for location in dbt_virtual.physical_locations() -%}
@@ -1326,9 +1325,7 @@
       {%- endfor -%}
     {%- endif -%}
   {%- endfor -%}
-  {%- for env in idle | unique if env != base_env and env not in mapped and env not in active -%}
-    {%- do expired.append(env) -%}
-  {%- endfor -%}
+  {%- set expired = idle | unique | reject('in', [base_env] + mapped + active) | list -%}
   {%- for env in expired -%}
     {%- if dry_run -%}
       {{ log("dbt-virtual gc [DRY-RUN]: Would drop expired environment " ~ env ~ " (no update in " ~ expire_env_days ~ " days)", info=True) }}
@@ -1347,7 +1344,12 @@
     Identifies `<model>__<fp>` tables in `<physical_schema>` older than `retention_days`
     that are not referenced by any environment in `_environments` or by the last `retention_releases`
     releases in `_releases`.
+    With `location`, only that location's tables are collected and no environment is expired: an environment is
+    idle only when it is idle in every location.
   -#}
+  {%- if location is not none and expire_env_days is not none -%}
+    {{ exceptions.raise_compiler_error("dbt-virtual gc: expire_env_days applies to every location; run gc without `location`.") }}
+  {%- endif -%}
   {%- set expire_days = expire_env_days if expire_env_days is not none else dbt_virtual.get_config().get('expire_env_days') -%}
   {%- if location is none and expire_days is not none and (expire_days | int) > 0 -%}
     {%- do dbt_virtual.virtual_expire_envs(expire_days, dry_run) -%}
@@ -1625,6 +1627,11 @@
   {%- set models_map = fromjson(models_json) if models_json is string else models_json -%}
   {%- do dbt_virtual.ensure_registry(location) -%}
 
+  {#- Rows `drop-env` expired do not count: this build reopened the environment under the same release. -#}
+  {%- do dbt_virtual.exec_sql_statement(
+    "DELETE FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND source_environment = '" ~ env
+    ~ "' AND status = 'expired'"
+  ) -%}
   {%- set in_release = [] -%}
   {%- set rel_rows = run_query("SELECT model_name FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "'") -%}
   {%- if rel_rows -%}
