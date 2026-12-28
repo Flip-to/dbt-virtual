@@ -293,7 +293,7 @@ def test_unmapped_env_gets_its_own_schema_and_drop_env_is_guarded(make_project) 
     assert proj.relations("analytics_staging") == [("a", "VIEW")]
 
     # An env whose schema is another environment's schema is refused.
-    res = proj.operation("virtual_drop_env", {"env": "shared_with_prod"}, expect_ok=False)
+    res = proj.operation("virtual_drop_env", {"env": "shared_with_prod", "allow_listed": True}, expect_ok=False)
     assert res.returncode != 0
     assert "Refusing to drop schema 'analytics'" in res.stdout
     assert proj.relations("analytics") == [("a", "VIEW")]

@@ -312,9 +312,10 @@ def test_a_persistent_staging_as_base_environment(tmp_path: Path, capfd: pytest.
     p = BqProject(tmp_path, {"dated": dated}, base_environment="staging")
     label = ("--vars", json.dumps({"label": "ci"}))
     try:
-        assert p.cli("build", "--env", "staging", "--release", "r1", *label) == 0
+        assert p.cli("build", "--env", "staging", "--release", "r1", "--vars", json.dumps({"label": "old"})) == 0
         assert p.cli("promote", "--from", "staging", "--to", "prod", "--release", "r1", "--skip-fingerprint-check") == 0
         assert "dbt-virtual audit" in capfd.readouterr().out  # on by default: prod is listed
+        assert p.cli("build", "--env", "staging", "--release", "r2", *label) == 0  # staging is ahead of prod
 
         # init-env and status without --from / --base-env read staging.
         assert p.cli("init-env", "--env", "pr_1") == 0
@@ -325,12 +326,17 @@ def test_a_persistent_staging_as_base_environment(tmp_path: Path, capfd: pytest.
         state = json.loads(out.read_text("utf-8"))
         assert state["base_env_state"] and state["base_env_state"] == state["env_state"]
 
+        # init-env would promote staging into prod with no audit, lock or seal check.
+        capfd.readouterr()
+        assert p.cli("init-env", "--env", "prod") != 0
+        assert "Refusing to repoint 'prod'" in capfd.readouterr().out
+
         # The refresh takes the vars of the build; without them the fingerprint differs and it refuses.
         assert p.cli("run", "--env", "staging", *label) == 0
         assert p.cli("run", "--env", "staging") == 2
 
         assert p.cli("drop-env", "--env", "prod", "--target", "staging") != 0
-        assert p.query(f"select label from {_fq(p, p.schemas['prod'], 'dated')}") == [("ci",)]
+        assert p.query(f"select label from {_fq(p, p.schemas['prod'], 'dated')}") == [("old",)]
         assert p.cli("drop-env", "--env", "pr_1", "--target", "staging") == 0
     finally:
         p.drop_everything()

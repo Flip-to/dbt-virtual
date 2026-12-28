@@ -138,6 +138,10 @@ def test_promote_fails_when_no_location_has_the_release() -> None:
 def test_a_refusal_in_one_location_changes_no_location(kwargs: dict, message: str) -> None:
     """The per-location calls used to drop these arguments, so nothing was refused."""
     harness = _harness()
+    harness.existing_relations |= {
+        ("test_proj", "rt_virtual_physical", "eu_model__fpeu"),
+        ("test_proj", "rt_virtual_physical_us", "us_model__fpus"),
+    }
     harness.query_responses.append(
         FakeResult([("eu_model", "model", "fpeu", "rt_virtual_physical.eu_model__fpeu", None, 2, None, "full", "2026-01-01")])
     )
@@ -155,7 +159,7 @@ def test_gates_run_in_every_location_with_their_arguments() -> None:
     harness = _harness()
     seen: dict[str, list[dict]] = {"virtual_audit": [], "virtual_data_diff": []}
     for name, calls in seen.items():
-        harness.override_macro(name, lambda _calls=calls, **kwargs: _calls.append(kwargs) or "")
+        harness.macro_overrides[name] = lambda _calls=calls, **kwargs: _calls.append(kwargs) or ""
     with pytest.raises(RuntimeError, match="nothing found in any location"):
         harness.call_macro(
             "virtual_promote", from_env="staging", to_env="prod", release_id="r1", audit=True, check_coverage=False,

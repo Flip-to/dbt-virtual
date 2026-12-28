@@ -79,6 +79,8 @@ class MacroTestHarness:
         self.ref_relations: dict[str, FakeRelation] = {}
         # Extra context variables for one test (e.g. `selected_resources`, unset outside a run).
         self.context_extras: dict[str, Any] = {}
+        # Python stand-ins for package macros, by name.
+        self.macro_overrides: dict[str, Any] = {}
         # Extra adapter methods for one test (e.g. BigQuery-only `is_replaceable`).
         self.adapter_extras: dict[str, Any] = {}
         # Optional live warehouse (e.g. the BigQuery emulator E2E): `query_executor(sql)` returns
@@ -195,9 +197,11 @@ class MacroTestHarness:
         ns_dict: dict[str, Any] = {}
         mod_ref: list[Any] = []
 
+        harness_overrides = self.macro_overrides
+
         class NamespaceProxy:
             def __getattr__(self, item: str) -> Any:
-                fn = getattr(mod_ref[0], item)
+                fn = harness_overrides.get(item) or getattr(mod_ref[0], item)
 
                 def _wrapped(*a: Any, **kw: Any) -> Any:
                     try:

@@ -4,8 +4,8 @@
 
 Every subcommand accepts the global flag `--project-dir <path>` (default: current directory) before the subcommand name, e.g. `dbt-virtual --project-dir ./analytics plan --env staging`.
 
-!!! note "`--env` is also the dbt target for `plan` and `build`"
-    `plan` and `build` pass `--target <env>` to every dbt command they run, so `profiles.yml` needs an output with the environment's name (`staging`, `prod`, `pr_42`, ...). The other subcommands run `dbt run-operation` with your profile's default target. For a PR environment, write an output named after it in the CI job's `profiles.yml`.
+!!! note "`--env` is also the dbt target for `plan`, `build` and `run`"
+    `plan`, `build` and `run` pass `--target <env>` to every dbt command they run, so `profiles.yml` needs an output with the environment's name (`staging`, `prod`, `pr_42`, ...). The other subcommands run `dbt run-operation` with your profile's default target. For a PR environment, write an output named after it in the CI job's `profiles.yml`.
 
 ---
 
@@ -235,6 +235,8 @@ dbt-virtual init-env --env pr_42 --from prod
 dbt-virtual drop-env --env pr_42
 ```
 
+`init-env` refuses `base_environment` and an environment listed in `env_schemas` once it has objects: it promotes with no audit, lock or seal check, so use `promote` there.
+
 `drop-env` drops every schema the environment used (one per custom schema for a mapped environment) with `CASCADE`, and refuses to run when the environment is `base_environment`, when it is listed in `env_schemas` (a persistent environment; `--allow-listed` overrides), or when one of those schemas is `physical_schema` or belongs to another environment listed in `env_schemas`. Physical tables are never dropped; `gc` handles them.
 
 ---
@@ -266,7 +268,7 @@ dbt-virtual adopt --env prod --release v_initial_adopt [--keep-existing-table] [
 Every lifecycle operation can also be called directly via `dbt run-operation` without the Python CLI:
 
 ```bash
-# Promote (the macro takes the lock only when asked: lock: true, lock_owner: <name>)
+# Promote (the macro audits and takes the lock only when asked: audit: true, lock: true, lock_owner: <name>)
 dbt run-operation virtual_promote --args '{from_env: staging, to_env: prod, release_id: v1, audit: true, lock: true}'
 
 # Audit

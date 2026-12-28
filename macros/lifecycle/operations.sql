@@ -987,9 +987,27 @@
     SQLMesh-style instant virtual environment bootstrap:
     Creates schema `<env_schema>` and points all virtual views at `from_env`'s active physical tables
     in zero compute time. `from_env` defaults to the `base_environment` config.
+    A persistent environment (the base, or one listed in `env_schemas`) can only be bootstrapped while it has
+    no pointers: this promotes without audit, lock or seal check. DECISION(listed_envs_are_persistent).
   -#}
   {%- set from_env = from_env or dbt_virtual.get_config().get('base_environment', 'prod') -%}
   {%- set env_schema = dbt_virtual.get_env_schema(env) -%}
+
+  {%- set cfg = dbt_virtual.get_config() -%}
+  {%- if env == cfg.get('base_environment', 'prod') or env in (cfg.get('env_schemas', {}) or {}) -%}
+    {%- for loc in (dbt_virtual.physical_locations() if dbt_virtual.is_multi_location() else [none]) -%}
+      {%- set phys_schema = dbt_virtual.physical_schema_for(loc) -%}
+      {%- if adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_environments') is not none -%}
+        {%- set pointers = run_query("SELECT model_name FROM " ~ dbt_virtual.registry_relation(phys_schema, '_environments') ~ " WHERE environment = '" ~ env ~ "' LIMIT 1") -%}
+        {%- if pointers and (pointers.rows | length) > 0 -%}
+          {{ exceptions.raise_compiler_error(
+            "dbt-virtual init-env: Refusing to repoint '" ~ env ~ "': it is a persistent environment and already has objects. "
+            ~ "Use `dbt-virtual promote --from " ~ from_env ~ " --to " ~ env ~ "`, which audits it and takes the lock."
+          ) }}
+        {%- endif -%}
+      {%- endif -%}
+    {%- endfor -%}
+  {%- endif -%}
 
   {#- A multi-location project creates each environment schema in its own location while promoting. -#}
   {%- if not dbt_virtual.is_multi_location() -%}
