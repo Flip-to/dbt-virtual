@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -330,5 +332,85 @@ def test_a_persistent_staging_as_base_environment(tmp_path: Path, capfd: pytest.
         assert p.cli("drop-env", "--env", "prod", "--target", "staging") != 0
         assert p.query(f"select label from {_fq(p, p.schemas['prod'], 'dated')}") == [("ci",)]
         assert p.cli("drop-env", "--env", "pr_1", "--target", "staging") == 0
+    finally:
+        p.drop_everything()
+
+
+def test_defer_with_state_selectors_and_a_parent_another_environment_built(tmp_path: Path) -> None:
+    """A CI selection (`state:modified` with `--defer`) builds the same whether or not another environment
+    has already built the unselected parent."""
+    up = "{{ config(materialized='table') }}\nselect 1 as a\n"
+    down = "{{ config(materialized='table') }}\nselect a from {{ ref('up') }}\n"
+    p = BqProject(tmp_path, {"up": up, "down": down}, extra_targets=("pr_a", "pr_b"))
+    try:
+        # Production runs without the package; its manifest is the comparison state.
+        p.dbt("run", "--target", "prod", "--target-path", "prodstate",
+              "--vars", json.dumps({"dbt_virtual": {"enabled": False}}))  # fmt: skip
+        p.query(f"update {_fq(p, p.schemas['prod'], 'up')} set a = 100 where true")
+        ci = ["--select", "state:modified.body", "--exclude", "up",
+              "--defer", "--state", str(p.dir / "prodstate")]  # fmt: skip
+
+        p.write_models({"down": down.replace("select a ", "select a + 1 as a ")})
+        assert p.cli("build", "--env", "pr_a", *ci) == 0
+        assert p.query(f"select a from {_fq(p, p.schemas['pr_a'], 'down')}") == [(101,)]  # deferred to prod
+
+        assert p.cli("build", "--env", "pr_b", "--select", "up") == 0  # now the shared table exists
+        p.write_models({"down": down.replace("select a ", "select a + 2 as a ")})
+        assert p.cli("build", "--env", "pr_a", *ci) == 0
+        assert p.query(f"select a from {_fq(p, p.schemas['pr_a'], 'down')}") == [(3,)]
+        assert [t for t, _ in p.tables(p.schemas["pr_a"])] == ["down"]
+    finally:
+        p.drop_everything()
+
+
+def test_two_overlapping_builds_never_drop_each_others_table(tmp_path: Path) -> None:
+    """`pr_b` builds the same new incremental while `pr_a` is still running a later model. Before the build
+    leases, `pr_b` took the unregistered table for a leftover, dropped it and both builds exited 0."""
+    # Runs until a row appears in the table named by `wait`, or until the time `until`.
+    waits = (
+        "{{ config(materialized='table') }}\n"
+        "{% if execute and var('wait', none) %}{% set ns = namespace(done=false) %}"
+        "{% for i in range(100000) %}{% if not ns.done %}"
+        "{% set n = run_query('select count(*) from `' ~ var('wait') ~ '`').rows[0][0] %}"
+        "{% set ns.done = n > 0 or modules.datetime.datetime.now().timestamp() > (var('until') | float) %}"
+        "{% endif %}{% endfor %}{% endif %}select id from {{ ref('inc') }}\n"
+    )
+    inc = "{{ config(materialized='incremental', unique_key='id') }}\nselect 1 as id\n"
+    p = BqProject(tmp_path, {"inc": inc, "waits": waits}, extra_targets=("pr_a", "pr_b"))
+    try:
+        gate = f"{PROJECT}.{p.raw}.release_pr_a"
+        p.query(f"create table `{gate}` (id int64)")
+        fps = p.fingerprints("pr_a")
+        assert fps["inc"] == p.fingerprints("pr_b")["inc"]
+        table = f"inc__{fps['inc']}"
+
+        def build(env: str, *args: str, **extra):
+            dbt_vars = json.dumps({"_dbt_virtual_fps": fps, "_dbt_virtual_env": env, **extra})
+            return p.dbt(
+                "build", "--target", env, "--target-path", f"t_{env}", "--vars", dbt_vars, *args, expect_ok=False
+            )
+
+        with ThreadPoolExecutor(1) as pool:
+            first = pool.submit(build, "pr_a", wait=gate, until=time.time() + 300)
+            try:
+                while table not in dict(p.tables(p.physical)):
+                    assert not first.done(), first.result().stdout
+                    time.sleep(0.5)
+                p.query(f"insert into `{PROJECT}.{p.physical}.{table}` (id) values (99)")  # marks pr_a's table
+                second = build("pr_b", "--select", "inc")
+                assert not first.done(), "pr_a finished before pr_b: the builds did not overlap"
+                assert second.returncode != 0, second.stdout
+                assert "another build is creating the same physical table" in second.stdout, second.stdout
+                assert sorted(p.query(f"select id from `{PROJECT}.{p.physical}.{table}`")) == [(1,), (99,)]
+            finally:
+                p.query(f"insert into `{gate}` (id) values (1)")
+            result = first.result()
+        assert result.returncode == 0, result.stdout
+        # pr_a is done, so the table is registered: the retry of pr_b uses it.
+        retry = build("pr_b", "--select", "inc")
+        assert retry.returncode == 0, retry.stdout
+        assert "never registered" not in retry.stdout
+        assert (99,) in p.query(f"select id from `{PROJECT}.{p.physical}.{table}`")
+        assert p.query(f"select environment from `{PROJECT}.{p.physical}._locks`") == []
     finally:
         p.drop_everything()

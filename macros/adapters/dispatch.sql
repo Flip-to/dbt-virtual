@@ -561,26 +561,32 @@
 {%- endmacro %}
 
 
-{% macro lock_upsert_sql(locks_rel, env, owner, ttl_minutes) -%}
-  {#- The single conditional statement of `virtual_acquire_lock`: writes (or refreshes) the lease of `owner`
-      unless another owner's lease on `env` is live; an expired lease is taken over. -#}
-  {{ return(adapter.dispatch('lock_upsert_sql', 'dbt_virtual')(locks_rel, env, owner, ttl_minutes)) }}
+{% macro lock_upsert_sql(locks_rel, keys, owner, ttl_minutes) -%}
+  {#- The single conditional statement of `virtual_acquire_lock` and `acquire_build_leases`: writes (or
+      refreshes) the lease of `owner` on each of `keys` (the `environment` column) unless another owner's
+      lease on that key is live; an expired lease is taken over. -#}
+  {{ return(adapter.dispatch('lock_upsert_sql', 'dbt_virtual')(locks_rel, keys, owner, ttl_minutes)) }}
 {%- endmacro %}
 
-{% macro default__lock_upsert_sql(locks_rel, env, owner, ttl_minutes) -%}
+{% macro default__lock_upsert_sql(locks_rel, keys, owner, ttl_minutes) -%}
   INSERT INTO {{ locks_rel }} AS l (environment, owner, acquired_at, expires_at)
-  VALUES ('{{ env }}', '{{ owner }}', {{ dbt_virtual.current_timestamp_sql() }}, {{ dbt_virtual.timestamp_add_minutes_sql(ttl_minutes) }})
+  VALUES
+  {%- for key in keys %}
+    ({{ dbt_virtual.sql_string_literal(key) }}, {{ dbt_virtual.sql_string_literal(owner) }}, {{ dbt_virtual.current_timestamp_sql() }}, {{ dbt_virtual.timestamp_add_minutes_sql(ttl_minutes) }}){{ ',' if not loop.last }}
+  {%- endfor %}
   ON CONFLICT (environment) DO UPDATE
     SET owner = EXCLUDED.owner, acquired_at = EXCLUDED.acquired_at, expires_at = EXCLUDED.expires_at
     WHERE l.owner = EXCLUDED.owner OR l.expires_at <= EXCLUDED.acquired_at
 {%- endmacro %}
 
-{% macro lock_merge_sql(locks_rel, env, owner, ttl_minutes) -%}
+{% macro lock_merge_sql(locks_rel, keys, owner, ttl_minutes) -%}
   MERGE INTO {{ locks_rel }} AS t
   USING (
-    SELECT '{{ env }}' AS environment, '{{ owner }}' AS owner,
+  {%- for key in keys %}
+    {{ 'UNION ALL ' if not loop.first }}SELECT {{ dbt_virtual.sql_string_literal(key) }} AS environment, {{ dbt_virtual.sql_string_literal(owner) }} AS owner,
            {{ dbt_virtual.current_timestamp_sql() }} AS acquired_at,
            {{ dbt_virtual.timestamp_add_minutes_sql(ttl_minutes) }} AS expires_at
+  {%- endfor %}
   ) AS s
   ON t.environment = s.environment
   WHEN MATCHED AND (t.owner = s.owner OR t.expires_at <= s.acquired_at) THEN
@@ -590,17 +596,17 @@
     VALUES (s.environment, s.owner, s.acquired_at, s.expires_at)
 {%- endmacro %}
 
-{% macro bigquery__lock_upsert_sql(locks_rel, env, owner, ttl_minutes) -%}
-  {{ return(dbt_virtual.lock_merge_sql(locks_rel, env, owner, ttl_minutes)) }}
+{% macro bigquery__lock_upsert_sql(locks_rel, keys, owner, ttl_minutes) -%}
+  {{ return(dbt_virtual.lock_merge_sql(locks_rel, keys, owner, ttl_minutes)) }}
 {%- endmacro %}
 
-{% macro snowflake__lock_upsert_sql(locks_rel, env, owner, ttl_minutes) -%}
+{% macro snowflake__lock_upsert_sql(locks_rel, keys, owner, ttl_minutes) -%}
   {#- TECH_DEBT(snowflake_lock_not_constraint_enforced): no enforced key; relies on MERGE serialization. -#}
-  {{ return(dbt_virtual.lock_merge_sql(locks_rel, env, owner, ttl_minutes)) }}
+  {{ return(dbt_virtual.lock_merge_sql(locks_rel, keys, owner, ttl_minutes)) }}
 {%- endmacro %}
 
-{% macro databricks__lock_upsert_sql(locks_rel, env, owner, ttl_minutes) -%}
-  {{ return(dbt_virtual.lock_merge_sql(locks_rel, env, owner, ttl_minutes)) }}
+{% macro databricks__lock_upsert_sql(locks_rel, keys, owner, ttl_minutes) -%}
+  {{ return(dbt_virtual.lock_merge_sql(locks_rel, keys, owner, ttl_minutes)) }}
 {%- endmacro %}
 
 

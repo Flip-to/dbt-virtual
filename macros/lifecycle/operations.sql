@@ -125,7 +125,7 @@
   {%- do dbt_virtual.ensure_registry(location) -%}
   {%- do dbt_virtual.ensure_locks_unique_key(phys_schema, locks_rel) -%}
 
-  {%- do dbt_virtual.exec_sql_statement(dbt_virtual.lock_upsert_sql(locks_rel, env, owner, ttl_minutes)) -%}
+  {%- do dbt_virtual.exec_sql_statement(dbt_virtual.lock_upsert_sql(locks_rel, [env], owner, ttl_minutes)) -%}
 
   {%- set live_query -%}
     SELECT owner, expires_at
@@ -1089,6 +1089,8 @@
     {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.drop_schema_cascade_sql(schema_name)) -%}
   {%- endfor -%}
   {%- do dbt_virtual.exec_ddl_dml("DELETE FROM " ~ env_rel ~ " WHERE environment = '" ~ env ~ "'") -%}
+  {#- A killed build of this environment may have left table leases. -#}
+  {%- do dbt_virtual.delete_build_leases(phys_schema, env) -%}
 {%- endmacro %}
 
 
@@ -1582,7 +1584,7 @@
 
 
 {% macro virtual_seed_incremental_clones(model_names=[]) -%}
-  {#- run-operation entry point for `seed_incremental_clones` (called by `dbt-virtual build`). -#}
+  {#- run-operation entry point for `seed_incremental_clones` (manual use: the CLI seeds in on-run-start). -#}
   {%- do dbt_virtual.seed_incremental_clones(model_names=(model_names or [])) -%}
 {%- endmacro %}
 

@@ -54,7 +54,7 @@ Always set the keys you rely on: `vars` are not deep-merged, so a `vars.dbt_virt
   2. **State registry tables** are stored:
      - `analytics_physical._environments` (active model/routine pointers per environment, with the object's custom schema in `schema_key`)
      - `analytics_physical._releases` (immutable release history and routine DDL templates for promotion & rollback)
-     - `analytics_physical._locks` (TTL-based concurrency leases per environment)
+     - `analytics_physical._locks` (TTL-based concurrency leases: one row per environment being promoted, and one `table:<physical table>` row per incremental table a build is creating)
      - `analytics_physical._intervals` (processed `[start_ts, end_ts]` backfill intervals per fingerprint)
   The registry is created the first time it is needed. A registry created before `schema_key` existed gets the column added (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS schema_key`) on the next run; rows without it mean "the environment's default schema".
 - **Best Practice**:
@@ -240,6 +240,16 @@ The same layout, run on DuckDB, is covered by `tests/test_dbt_duckdb_multi_schem
 - **What it does**:
   A narrow write guard for runs without CLI fingerprints (no `_dbt_virtual_fps`, no `DBT_VIRTUAL_FPS`), see [tech debt](../tech_debt/bare_dbt_run_parse_time_fingerprint.md). In `on-run-start` (`on_run_start()` or `seed_incremental_clones()`), for each selected virtual `table` / `incremental` model it computes the run-time Merkle fingerprint from the graph. If the physical table the model would write is registered in `_environments` for another environment with a different fingerprint, the run fails before anything is built. A table only the current environment points at, or nobody, is never refused. Bare runs register the run-time fingerprint, so a rebuild with unchanged parents passes.
 - **Does not cover**: names. A bare run still names `down__<own hash>`; the guard only stops it from overwriting another environment's table. Use `dbt-virtual dbt ...` or `DBT_VIRTUAL_FPS` for correct names. Tables registered by a bare run before this guard existed carry the alias suffix as fingerprint and are refused once, until rebuilt via the CLI.
+
+---
+
+### `build_lease_minutes`
+- **Type**: `integer`
+- **Default**: `120`
+- **What it does**:
+  Before a run seeds or builds a new incremental table, it takes a lease on the physical table name in `_locks`. If another environment's build holds a live lease on the same table, the run fails in `on-run-start`, before it touches any of those tables, and names that build. `on-run-end` removes the leases (`flush_registry`). A killed build, or a `dbt build` (plain, or through `dbt-virtual dbt`; not `dbt-virtual build` or `run`) whose `on-run-start` failed on a warehouse error, leaves its lease until this many minutes have passed. It never blocks the next build of the same environment, which removes it when it ends if it built an incremental in that physical schema. `drop-env` removes it at once, and so does `dbt run-operation virtual_release_build_leases --args '{env: pr_42}'`; run that only when no build of that environment is running. Set it above your longest build. `0` turns the leases off. See `docs/decisions/20261228_build_leases_per_physical_table.md`.
+- **Requires** the package's `on-run-start` hook: either `"{{ dbt_virtual.seed_incremental_clones() }}"` or `"{{ dbt_virtual.on_run_start() }}"`. `dbt-virtual build` and `dbt-virtual run --allow-changes` lease without it.
+- **Does not cover**: `table` models (each build replaces the table with the same SQL), `--full-refresh`, a `dbt retry` of a plain `dbt build` or of a partly successful microbatch model (dbt tells hooks nothing about what a retry selects; `dbt-virtual build` leaves the names for it), and two builds of the same environment at once (serialize those with a CI concurrency group).
 
 ---
 

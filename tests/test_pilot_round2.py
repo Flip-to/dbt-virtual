@@ -277,8 +277,7 @@ def test_build_passes_an_empty_seeded_list_to_the_build(tmp_path: Path) -> None:
     ):
         assert main(["--project-dir", str(tmp_path), "build", "--env", "staging", "--skip-compile"]) == 0
     variables = _cli_vars(next(c for c in calls if c[0] == "build"))
-    assert variables["_dbt_virtual_seed"] == ["orders_metrics"]
-    assert variables["_dbt_virtual_seeded"] == []  # the seeding hook appends what it cloned
+    assert variables["_dbt_virtual_seeded"] == []  # the seeding hook appends what it handled
 
 
 # --- 4. BigQuery clone chains are limited to 3: fall back to a copy ---------------------------------

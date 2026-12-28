@@ -180,6 +180,16 @@ def _state_args(ns: argparse.Namespace) -> list[str]:
         args.append("--defer")
     if getattr(ns, "state", None):
         args.extend(["--state", ns.state])
+    if getattr(ns, "defer_state", None):
+        args.extend(["--defer-state", ns.defer_state])
+    return args
+
+
+def _compile_args(ns: argparse.Namespace) -> list[str]:
+    """The `dbt compile` behind `plan` and `build`: same target, vars and deferral as the build."""
+    args = ["compile", "--target", _dbt_target(ns), *_state_args(ns)]
+    if _user_vars(ns):
+        args.extend(["--vars", json.dumps(_user_vars(ns))])
     return args
 
 
@@ -446,11 +456,8 @@ def _passthrough_index(args: list[str]) -> int | None:
 def cmd_plan(ns: argparse.Namespace) -> int:
     project_dir = Path(ns.project_dir).resolve()
     if not ns.skip_compile:
-        compile_args = ["compile", "--target", _dbt_target(ns)]
-        if _user_vars(ns):
-            compile_args.extend(["--vars", json.dumps(_user_vars(ns))])
         # `--print-fps` output feeds `export DBT_VIRTUAL_FPS=$(...)`: keep dbt's output off stdout.
-        rc = (_compile_quietly if ns.print_fps else _run_dbt)(compile_args, project_dir)
+        rc = (_compile_quietly if ns.print_fps else _run_dbt)(_compile_args(ns), project_dir)
         if rc != 0:
             return rc
 
@@ -526,10 +533,7 @@ def cmd_plan(ns: argparse.Namespace) -> int:
 def cmd_build(ns: argparse.Namespace) -> int:
     project_dir = Path(ns.project_dir).resolve()
     if not ns.skip_compile:
-        compile_args = ["compile", "--target", _dbt_target(ns)]
-        if _user_vars(ns):
-            compile_args.extend(["--vars", json.dumps(_user_vars(ns))])
-        rc = _run_dbt(compile_args, project_dir)
+        rc = _run_dbt(_compile_args(ns), project_dir)
         if rc != 0:
             return rc
 
@@ -563,7 +567,6 @@ def cmd_build(ns: argparse.Namespace) -> int:
     if ns.end:
         dbt_vars["_dbt_virtual_end"] = ns.end
 
-    seed_names = sorted(a.name for a in actions.values() if a.action == "SEED_INCREMENTAL")
     # DECISION(single_dbt_build_invocation): REUSE view sync, incremental seeding (dbt decides
     # "new table" before model pre-hooks run, so it must precede the build) and the release
     # snapshot used to be three `dbt run-operation` calls around `dbt build`, each paying a full
@@ -571,11 +574,11 @@ def cmd_build(ns: argparse.Namespace) -> int:
     # (`dbt_virtual.run_start()`, `dbt_virtual.flush_registry(results)`), driven by these vars.
     if reused_models:
         dbt_vars["_dbt_virtual_reuse"] = reused_models
-    if seed_names:
-        dbt_vars["_dbt_virtual_seed"] = seed_names
-        # The seeding hook appends every model it clones, so a later hook of the same invocation
-        # does not mistake that clone for the leftover of a failed run.
-        dbt_vars["_dbt_virtual_seeded"] = []
+    # Its presence makes the package's hook lease and seed the selected incrementals. The hook appends every
+    # model it handled (cloned, or left for dbt to build in full), so a later hook of the same invocation
+    # neither leases it again nor mistakes its table for the leftover of a failed run.
+    dbt_vars["_dbt_virtual_seeded"] = []
+    dbt_vars["_dbt_virtual_retry"] = []  # on-run-end leaves the failed incrementals here for `dbt retry`
     if ns.release:
         # Record every current virtual node in the release, not only what dbt built, so that
         # promote/rollback of this release do not demote REUSE models and unchanged routines.
@@ -586,9 +589,14 @@ def cmd_build(ns: argparse.Namespace) -> int:
     # selection runs no hooks, so REUSE sync and the snapshot take one `run-operation` instead.
     # A user `--select` narrows the plan, it never widens it: REUSE nodes only get a view pointer,
     # whatever the selector matches. Resolve the selector with `dbt ls` and intersect.
-    if ns.select:
+    if ns.select or ns.exclude:
         selected = _selected_model_names(
-            project_dir, _dbt_target(ns), ns.select, user_vars=_user_vars(ns)
+            project_dir,
+            _dbt_target(ns),
+            ns.select,
+            exclude=ns.exclude,
+            user_vars=_user_vars(ns),
+            state_args=_state_args(ns),
         )
         if selected is None:
             return 1
@@ -634,23 +642,56 @@ def cmd_build(ns: argparse.Namespace) -> int:
     build_args.extend(["--select", " ".join(models_to_build)])
     if ns.full_refresh:
         build_args.append("--full-refresh")
-    return _run_dbt(build_args, project_dir)
+    if ns.indirect_selection:
+        build_args.extend(["--indirect-selection", ns.indirect_selection])
+    if ns.fail_fast:
+        build_args.append("--fail-fast")
+    return _run_build(
+        build_args, project_dir, target=_dbt_target(ns), env=ns.env, dbt_vars=dbt_vars
+    )
+
+
+def _release_build_leases(
+    target: str, project_dir: Path, *, env: str, dbt_vars: dict[str, object]
+) -> None:
+    """Release the table leases of a dbt call that ended without on-run-end: they would block other
+    environments until they expire."""
+    _run_dbt(
+        [
+            "run-operation", "virtual_release_build_leases", "--target", target,
+            "--args", json.dumps({"env": env}), "--vars", json.dumps(dbt_vars),
+        ],
+        project_dir,
+    )  # fmt: skip
+
+
+def _run_build(
+    build_args: list[str], project_dir: Path, *, target: str, env: str, dbt_vars: dict[str, object]
+) -> int:
+    """Run `dbt build`; release its leases when dbt stops before on-run-end. That is exit code 2: an error
+    raised by a macro in on-run-start. With 1 (a failed model, or a failed SQL hook) on-run-end did run."""
+    rc = _run_dbt(build_args, project_dir)
+    if rc == 2:
+        _release_build_leases(target, project_dir, env=env, dbt_vars=dbt_vars)
+    return rc
 
 
 def _selected_model_names(
     project_dir: Path,
     env: str,
-    select: str,
+    select: str | None,
     *,
     exclude: Sequence[str] = (),
     user_vars: dict[str, object] | None = None,
+    state_args: Sequence[str] = (),
 ) -> set[str] | None:
-    """Names of the models a dbt `--select` expression matches (via `dbt ls`), or None on failure."""
+    """Names of the models dbt's `--select` / `--exclude` match (via `dbt ls`), or None on failure."""
     args = [
         *_dbt_command(), "ls", "--quiet", "--target", env,
-        "--resource-type", "model", "--select", select,
-        "--output", "json", "--output-keys", "name",
+        "--resource-type", "model", "--output", "json", "--output-keys", "name", *state_args,
     ]  # fmt: skip
+    if select:
+        args.extend(["--select", select])
     if exclude:
         args.extend(["--exclude", *exclude])
     if user_vars:
@@ -747,23 +788,11 @@ def cmd_run(ns: argparse.Namespace) -> int:
     if ns.end:
         dbt_vars["_dbt_virtual_end"] = ns.end
 
-    # A changed incremental gets a new physical table: seed it from the base environment first,
-    # like `build` does for SEED_INCREMENTAL.
-    seed_names = [fp.name for fp in changed if fp.materialized == "incremental"]
-    if seed_names and not ns.full_refresh:
-        rc = _run_dbt(
-            [
-                "run-operation", "virtual_seed_incremental_clones",
-                "--target", _dbt_target(ns),
-                "--args", json.dumps({"model_names": seed_names}),
-                "--vars", json.dumps(dbt_vars),
-            ],
-            project_dir,
-        )
-        if rc != 0:
-            return rc
-        # Seeded by that process: the build's on-run-start must not treat the clones as orphans.
-        dbt_vars["_dbt_virtual_seeded"] = list(seed_names)
+    # A changed incremental gets a new physical table: the build's own hook leases it and seeds it from the
+    # base environment, as in `build`.
+    if any(fp.materialized == "incremental" for fp in changed) and not ns.full_refresh:
+        dbt_vars["_dbt_virtual_seeded"] = []
+        dbt_vars["_dbt_virtual_retry"] = []
 
     build_args = [
         "build",
@@ -776,7 +805,9 @@ def cmd_run(ns: argparse.Namespace) -> int:
     ]
     if ns.full_refresh:
         build_args.append("--full-refresh")
-    return _run_dbt(build_args, project_dir)
+    return _run_build(
+        build_args, project_dir, target=_dbt_target(ns), env=ns.env, dbt_vars=dbt_vars
+    )
 
 
 def cmd_promote(ns: argparse.Namespace) -> int:
@@ -1209,8 +1240,29 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Extra dbt vars as a JSON object, merged under dbt-virtual's own vars (e.g. window vars).",
     )
-    p_build.add_argument("--defer", action="store_true", help="Pass --defer to dbt build.")
-    p_build.add_argument("--state", default=None, help="Pass --state <path> to dbt build (with --defer).")
+    p_build.add_argument(
+        "--exclude", action="append", default=[], help="dbt --exclude expression (repeatable)."
+    )
+    p_build.add_argument(
+        "--indirect-selection",
+        choices=["eager", "cautious", "buildable", "empty"],
+        default=None,
+        help="Pass --indirect-selection to dbt build.",
+    )
+    p_build.add_argument("--fail-fast", action="store_true", help="Pass --fail-fast to dbt build.")
+    for p in (p_plan, p_build):
+        p.add_argument(
+            "--defer", action="store_true", help="Pass --defer to every dbt call (compile, ls, build)."
+        )
+        p.add_argument(
+            "--state",
+            default=None,
+            help="Pass --state <dir> to every dbt call, for --defer and state: selectors. "
+            "A relative path starts at the project directory.",
+        )
+        p.add_argument(
+            "--defer-state", default=None, help="Pass --defer-state <dir> to every dbt call."
+        )
     p_build.set_defaults(func=cmd_build)
 
     # run

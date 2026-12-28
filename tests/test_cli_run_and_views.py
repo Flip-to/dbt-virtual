@@ -105,10 +105,9 @@ def test_run_refuses_a_changed_fingerprint_unless_allowed(tmp_path: Path, capsys
 
     rc, recorded = _run(tmp_path, "--env", "prod", "--state-file", str(state), "--allow-changes")
     assert rc == 0
-    # The changed incremental is seeded from the base environment before dbt builds it.
-    assert recorded[0][:2] == ["run-operation", "virtual_seed_incremental_clones"]
-    assert json.loads(recorded[0][recorded[0].index("--args") + 1]) == {"model_names": ["events"]}
-    assert recorded[1][0] == "build"
+    # The build's on-run-start hook leases and seeds the changed incremental when this var is set.
+    assert [c[0] for c in recorded] == ["build"]
+    assert json.loads(recorded[0][recorded[0].index("--vars") + 1])["_dbt_virtual_seeded"] == []
 
 
 def test_run_without_state_file_asks_the_warehouse_and_honours_select(tmp_path: Path) -> None:

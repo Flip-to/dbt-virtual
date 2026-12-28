@@ -125,7 +125,11 @@
   {%- endif -%}
   {%- if raw_rel.schema in phys_schemas and virtual_relation.valid -%}
     {%- set logical_name = virtual_relation.logical_name -%}
-    {%- set ref_env_schema = dbt_virtual.env_schema_for(none, dbt_virtual.node_schema_key(dbt_virtual.virtual_node_by_name(logical_name))) -%}
+    {%- set ref_node = dbt_virtual.virtual_node_by_name(logical_name) -%}
+    {%- set ref_env_schema = dbt_virtual.env_schema_for(none, dbt_virtual.node_schema_key(ref_node)) -%}
+    {%- if dbt_virtual.is_deferred_without_view(ref_node, raw_rel.database, ref_env_schema, logical_name) -%}
+      {{ return(raw_rel) }}
+    {%- endif -%}
     {%- if mode == 'env_view' -%}
       {{ return(api.Relation.create(
         database=raw_rel.database,
@@ -148,4 +152,19 @@
   {%- endif -%}
 
   {{ return(raw_rel) }}
+{%- endmacro %}
+
+
+{% macro is_deferred_without_view(ref_node, database, env_schema, logical_name) -%}
+  {#- With `--defer`, true for a parent this run does not build and this environment has no view of. dbt
+      defers a ref() only when the parent's relation is missing, and the relation of a virtual parent is the
+      shared physical table: once any environment has built it, dbt resolves to that table. Its fingerprint
+      is the one this project compiles to, so it is read directly instead of through a view nobody made. -#}
+  {%- if ref_node is none or not selected_resources or invocation_args_dict is not defined or not invocation_args_dict.get('defer') -%}
+    {{ return(false) }}
+  {%- endif -%}
+  {%- if dbt_virtual.node_attr(ref_node, 'unique_id') in selected_resources or logical_name in var('_dbt_virtual_reuse', {}) -%}
+    {{ return(false) }}
+  {%- endif -%}
+  {{ return(adapter.get_relation(database=database, schema=env_schema, identifier=logical_name) is none) }}
 {%- endmacro %}

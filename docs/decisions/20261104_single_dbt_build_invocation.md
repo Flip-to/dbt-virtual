@@ -19,7 +19,8 @@ parse, which is slow on large projects.
 ## Decision
 
 - The CLI passes the plan in vars of the build: `_dbt_virtual_reuse` (`{name: fingerprint}`),
-  `_dbt_virtual_seed` (model names) and `_dbt_virtual_snapshot` (true with `--release`).
+  `_dbt_virtual_seed` (model names; since 2026-12-28 replaced by `_dbt_virtual_seeded`, see
+  `docs/decisions/20261228_build_leases_per_physical_table.md`) and `_dbt_virtual_snapshot` (true with `--release`).
 - `dbt_virtual.run_start()` (package on-run-start) syncs REUSE views and seeds incremental clones,
   so the clones exist before dbt decides whether an incremental table is new.
   `dbt_virtual.flush_registry(results)` (package on-run-end) writes the registry rows and, when no

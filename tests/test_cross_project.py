@@ -6,6 +6,8 @@ another project; `virtual_promote` then clones the release's tables into the tar
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from tests.test_macros_execution import FakeResult, MacroTestHarness
@@ -181,7 +183,12 @@ def test_explicit_source_location_overrides_the_config() -> None:
     assert any("CLONE `other_proj`.`other_phys`.`orders__fp1`" in q for q in h.executed_queries)
 
 
-def test_seeding_reads_base_pointers_from_the_base_location_and_clones_into_ci() -> None:
+@pytest.mark.parametrize(
+    ("columns", "quality", "clones"),
+    [(None, None, True), (["fingerprint"], None, True), (["fingerprint", "build_quality"], "partial", False)],
+    ids=["columns unknown", "registry from before build_quality", "partial base table"],
+)
+def test_seeding_reads_base_pointers_from_the_base_location_and_clones_into_ci(columns, quality, clones) -> None:
     h = _harness(target_name="pr_42", target_database="ci_proj", extra={"environment": "pr_42"})
     node = {
         "name": "events",
@@ -198,12 +205,21 @@ def test_seeding_reads_base_pointers_from_the_base_location_and_clones_into_ci()
     h.existing_relations.add(("ci_proj", "phys_ci", "_releases"))
     # base registry rows, then registered tables of the CI registry
     h.query_responses.extend([
-        FakeResult([("events", "phys_prod.events__oldfp", "oldfp")]),
+        FakeResult([("events", "phys_prod.events__oldfp", "oldfp", quality)]),
         FakeResult([]),
     ])
+    if columns is not None:
+        current = ["schema_key", "build_quality", "sealed_at"]  # the CI registry needs no migration
+        h.adapter_extras["get_columns_in_relation"] = lambda rel: [
+            SimpleNamespace(name=c) for c in (columns if rel.database == "prod_proj" else current)
+        ]
     h.call_macro("seed_incremental_clones", model_names=["events"])
     queries = h.executed_queries
-    assert any("FROM `prod_proj`.`phys_prod`._environments" in q for q in queries)
+    base = next(q for q in queries if "FROM `prod_proj`.`phys_prod`._environments" in q)
+    assert ("build_quality" in base) is (columns != ["fingerprint"])
+    assert any("CLONE" in q for q in queries) is clones
+    if not clones:
+        return
     clone = next(q for q in queries if "CLONE" in q)
     assert "`ci_proj`.`phys_ci`.`events__newfp`" in clone and "CLONE `prod_proj`.`phys_prod`.`events__oldfp`" in clone
 
@@ -227,7 +243,6 @@ def test_bigquery_gates_read_prod_from_its_own_location() -> None:
     """Found on real BigQuery (docs/findings/20261105_bigquery_sandbox_verification.md): run from a CI
     target, `virtual_audit` and `virtual_data_diff` read `to_env`'s registry from the CI location, saw
     no prod pointers and reported every model as new, so the gates passed without comparing anything."""
-    from types import SimpleNamespace
 
     h = _harness(target_name="staging", target_database="ci_proj")
     h.graph["nodes"]["model.p.orders"] = {"name": "orders", "resource_type": "model", "config": {"unique_key": "id"}}

@@ -39,7 +39,7 @@ Canonical references (maintain DRY — consult these guides for full CLI flags a
    ```bash
    dbt-virtual build --env staging --state-file state.json --release <release_id>
    ```
-   - Runs, with the same `--target` / `--vars`: REUSE view sync, incremental clone seeding, `dbt build --select <changed>`, then `virtual_snapshot_release` so the release covers the whole environment.
+   - Runs, with the same `--target` / `--vars`: incremental clone seeding (it leases the new tables and stops when another environment is building one), REUSE view sync, `dbt build --select <changed>`, then `virtual_snapshot_release` so the release covers the whole environment.
    - If adding columns to an incremental model, configure `virtual_add_columns: ['col_name TYPE']` so `seed_incremental_clones` alters the cloned table before incremental insertion.
    - For forward-only changes where you want to pin an existing physical table version, set `physical_version: '<fp>'` and `forward_only: true`.
 
