@@ -190,7 +190,7 @@ def _state_args(ns: argparse.Namespace) -> list[str]:
 
 
 def _compile_args(ns: argparse.Namespace) -> list[str]:
-    """The `dbt compile` behind `plan` and `build`: same target, vars and deferral as the build."""
+    """The `dbt compile` behind `plan`, `build` and `run`: same target, vars and deferral as the build."""
     args = ["compile", "--target", _dbt_target(ns), *_state_args(ns)]
     if _user_vars(ns):
         args.extend(["--vars", json.dumps(_user_vars(ns))])
@@ -731,10 +731,7 @@ def cmd_run(ns: argparse.Namespace) -> int:
     """
     project_dir = Path(ns.project_dir).resolve()
     if not ns.skip_compile:
-        compile_args = ["compile", "--target", _dbt_target(ns)]
-        if _user_vars(ns):
-            compile_args.extend(["--vars", json.dumps(_user_vars(ns))])
-        rc = _run_dbt(compile_args, project_dir)
+        rc = _run_dbt(_compile_args(ns), project_dir)
         if rc != 0:
             return rc
 

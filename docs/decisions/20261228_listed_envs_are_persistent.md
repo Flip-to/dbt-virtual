@@ -38,7 +38,7 @@ so production is covered without a new setting. PR environments get their schema
 ## Impact
 
 - A project that lists throwaway environments must pass `--allow-listed` to drop them.
-- Pointing an existing `staging` at `prod` again needs `promote --from prod --to staging`, not `init-env`.
+- Pointing an existing `staging` at `prod` again needs `promote --from prod --to staging --release <release>`, not `init-env`.
 - `promote` into a listed `staging` now audits by default; `--no-audit` turns it off.
 
 ## Who

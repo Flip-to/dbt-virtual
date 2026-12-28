@@ -484,7 +484,7 @@
     `location` picks the registry of one location of `physical_schemas_by_location` (`promote` passes it).
   -#}
   {%- set cfg = dbt_virtual.get_config() -%}
-  {%- set phys_schema = dbt_virtual.physical_schema_for(location) if location is not none else cfg.get('physical_schema') -%}
+  {%- set phys_schema = dbt_virtual.physical_schema_for(location) -%}
   {%- set cand_loc = dbt_virtual.registry_location_for(from_env, phys_schema, source_database, source_schema) -%}
   {%- set base_loc = dbt_virtual.registry_location_for(to_env, phys_schema) -%}
   {%- set wanted = dbt_virtual.diff_as_list(models) -%}

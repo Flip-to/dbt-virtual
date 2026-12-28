@@ -168,6 +168,8 @@ Executes zero-rebuild promotion from `--from` (`staging`) to `--to` (`prod`):
 7. Deploys **environment views first**, then **routines in DAG order** (each after the views and routines it reads; at equal depth UDFs, then table functions, then procedures), each into the target environment's schema for its custom schema.
 8. **Demotes** (`DROP VIEW` / `DROP FUNCTION` / ...) objects active in `--to` that are not in the release **and** are no longer virtual nodes in the project.
 
+With `physical_schemas_by_location`, every location is locked first, then steps 3 to 5 run in all of them before one changes, so a refusal in one location leaves the others as they were.
+
 **Promotion guards** (an incomplete table never reaches `--to`):
 
 - **Fingerprint**: every release row must have the fingerprint of the code compiled for `--to` (a windowed build renders other SQL, so it and its descendants differ). Macro argument `expected_fps_json`, always set by the CLI.

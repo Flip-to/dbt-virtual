@@ -13,8 +13,7 @@ bean: dbt-virtual-0041
 `tests/test_dbt_bigquery_emulator_e2e.py` never runs `build --defer --state`, `--select state:modified+`,
 `dbt-virtual dbt <args>`, `--vars` with a date window, two overlapping builds, or more than one dbt thread
 (`threads: 1` in `tests/bq_emulator_project.py`). `gc` with real drops runs only through the macro harness, always
-with `retention_days=0` (`scripts/run_emulator_e2e.py` step 18, `scripts/emulator_e2e_gap_steps.py`). No test on any
-adapter starts an environment from a `base_environment` other than `prod`, which a persistent staging needs.
+with `retention_days=0` (`scripts/run_emulator_e2e.py` step 18, `scripts/emulator_e2e_gap_steps.py`).
 
 The code marker `TECH_DEBT(ci_paths_untested_on_bigquery)` is not in place yet: it belongs at the top of
 `tests/test_dbt_bigquery_emulator_e2e.py`, and the review that wrote this file changed no code (2026-12-28).

@@ -92,7 +92,7 @@ Always set the keys you rely on: `vars` are not deep-merged, so a `vars.dbt_virt
   A BigQuery view cannot read a table in another location, `CLONE` needs the same location and a job runs in one location, so each location gets its own physical schema and its own registry (`_environments`, `_releases`, `_intervals`, `_locks`). A model's location is `+virtual_location` (or `meta.virtual_location`), else the profile's `location`. `physical_schema` is the schema for every location not listed and is iterated as a registry only when you set it yourself. A location with no entry and no `physical_schema`, or a model with no location, is a compiler error.
   - **Routing**: physical tables go to their location's schema. Environment views and routines go to the environment dataset of the model's custom schema: map the custom schema of US models (`schema: us`) to a US dataset in `env_schemas`, as above.
   - **Validation**: with `schema_locations` (dataset to location), parsing fails when a virtual model's physical dataset or the dataset of any environment in `env_schemas` is declared in another location than the model. Datasets you do not declare are not checked. With `schema_locations` set, an unmapped environment such as `pr_42` gets one schema per base schema (`rt_pr_42`, `rt_us_pr_42`).
-  - **Operations**: `promote`, `rollback`, `audit`, `gc`, `drop-env`, locks and `status` run once per location (one job per location); promote and rollback fail only when no location has the release. The `location` argument of the macros (`dbt run-operation virtual_promote --args '{..., location: US}'`) limits an operation to one location (`default` stands for `physical_schema`).
+  - **Operations**: `promote`, `rollback`, `audit`, `gc`, `drop-env`, locks and `status` run once per location (one job per location); promote and rollback fail only when no location has the release. `promote` locks and checks every location before it changes the first one. The `location` argument of the macros (`dbt run-operation virtual_promote --args '{..., location: US}'`) limits an operation to one location (`default` stands for `physical_schema`).
   - **Datasets** the package creates are created with `OPTIONS (location = ...)`.
   - **Jobs**: a dbt BigQuery connection has one job location. Leave `location` unset in the profile so BigQuery infers it from the dataset in each statement, or build each location with its own target and `--select`. Not verified on real BigQuery (see decision [`20261105_physical_location_per_region`](../decisions/20261105_physical_location_per_region.md)).
 
@@ -119,11 +119,12 @@ Always set the keys you rely on: `vars` are not deep-merged, so a `vars.dbt_virt
 - **Type**: `string`
 - **Default**: `"prod"`
 - **What it does**:
-  Names the environment new ones start from: production, or a persistent staging that PR environments branch off. It serves four purposes:
+  Names the environment new ones start from: production, or a persistent staging that PR environments branch off. It serves five purposes:
   1. **Incremental Clone Source (`seed_incremental_clones`)**: When a model's SQL changes in `staging` or `pr_123`, `seed_incremental_clones()` (run by `dbt-virtual build` and by the `on-run-start` hook, before dbt materializes anything) looks up the active physical table for `base_environment` (`prod`) in `_environments` and clones it (`CREATE TABLE new_fp CLONE prod_fp`) so your incremental model starts with full production history.
   2. **Planner Baseline (`dbt-virtual plan`)**: `base_env_state` in the state file (`dbt-virtual status --base-env prod --output state.json`) decides whether a modified incremental model is `SEED_INCREMENTAL` (base table exists) or `FULL_BUILD`.
   3. **Schema of unmapped environments**: an environment not listed in `env_schemas` gets `<base_environment default schema>_<env>` (see below).
-  4. **Teardown Guardrail (`virtual_drop_env`)**: `dbt-virtual drop-env` refuses to drop `base_environment`, an environment listed in `env_schemas` (unless `--allow-listed`), `physical_schema`, or any schema that belongs to another environment listed in `env_schemas`.
+  4. **Teardown Guardrail (`virtual_drop_env`)**: `dbt-virtual drop-env` refuses to drop `base_environment`, an environment listed in `env_schemas` (unless `--allow-listed`), `physical_schema`, or any schema that belongs to another environment listed in `env_schemas`. `init-env` refuses to repoint `base_environment` or a listed environment that already has objects.
+  5. **CLI defaults**: `init-env --from` and `status --base-env` default to it, and `dbt-virtual promote` audits by default when it is the target.
 
 ---
 
