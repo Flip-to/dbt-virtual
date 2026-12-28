@@ -47,7 +47,7 @@ dbt-virtual build \
 What it runs, in order. Every dbt call gets `--target <env>` and the same `--vars` (`_dbt_virtual_fps`, `_dbt_virtual_env`, `_dbt_virtual_release`, and `_dbt_virtual_start` / `_dbt_virtual_end` when set), so node schemas and aliases match what dbt builds:
 
 1. `dbt compile` (unless `--skip-compile`), fingerprints, plan.
-2. Incremental seeding, in dbt's `on-run-start`: leases the new incremental tables and clones the base environment's tables for `SEED_INCREMENTAL` models. The build stops here, before any view changes, when another environment is building one of those tables (see [`build_lease_minutes`](configuration_reference.md#build_lease_minutes)).
+2. Incremental seeding, in dbt's `on-run-start`: leases the new incremental tables and clones the base environment's table for every selected new incremental that has a complete one there. That includes a model planned as `FULL_BUILD` only because there was no `--state-file`; `--full-refresh` clones nothing. The build stops here, before any view changes, when another environment is building one of those tables (see [`build_lease_minutes`](configuration_reference.md#build_lease_minutes)).
 3. View sync for `REUSE` tables, also in `on-run-start`: re-points their environment views and pointers.
 4. `dbt build --select <models to build>`; steps 2, 3 and 5 are hooks of this one call. Your `--select` / `--exclude` only narrow the planned models.
 5. Release snapshot, in `on-run-end`, when `--release` is set and no node failed: adds every other virtual node's current pointer to the release, so the release describes the whole environment.
