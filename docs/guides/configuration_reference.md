@@ -127,6 +127,20 @@ Always set the keys you rely on: `vars` are not deep-merged, so a `vars.dbt_virt
 
 ---
 
+### `virtual_materializations`
+- **Type**: `list` of materialization names, no Jinja
+- **Default**: unset (every node with `virtual_env: true` is virtualized)
+- **What it does**:
+  Limits virtualization to the listed materializations, so a folder or project can carry `+virtual_env: true` while, for example, its views and routines deploy as usual:
+  ```yaml
+  vars:
+    dbt_virtual:
+      virtual_materializations: ["table", "incremental"]
+  ```
+  The macros (`is_virtual_node`) and the CLI read the same var. The CLI reads it from `--vars` or `dbt_project.yml`.
+
+---
+
 ### `ref_resolution`
 - **Type**: `string` (`"env_view"` | `"physical"` | `"hybrid"`)
 - **Default**: `"env_view"`

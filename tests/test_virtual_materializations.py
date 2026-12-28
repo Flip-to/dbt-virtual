@@ -1,0 +1,74 @@
+"""`vars.dbt_virtual.virtual_materializations` limits which flagged models are virtualized.
+
+The macros and the Python CLI read the same var; a disagreement would fingerprint a node that dbt
+does not route, or the reverse. Run through real dbt-core + dbt-duckdb.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from dbt_virtual.cli import _virtual_materializations
+from dbt_virtual.fingerprint import is_virtual_node, set_virtual_materializations
+from tests.test_dbt_duckdb_regressions import PROJECT_YML, Project
+
+LIMITED_YML = PROJECT_YML.replace(
+    '    base_environment: "prod"\n',
+    '    base_environment: "prod"\n    virtual_materializations: ["table", "incremental"]\n',
+)
+assert LIMITED_YML != PROJECT_YML
+
+MODELS = {
+    "t": "{{ config(materialized='table') }}\nselect 1 as x\n",
+    "v": "{{ config(materialized='view') }}\nselect x from {{ ref('t') }}\n",
+}
+
+
+def _node(materialized: str) -> dict:
+    return {"resource_type": "model", "config": {"materialized": materialized, "virtual_env": True}}
+
+
+@pytest.fixture(autouse=True)
+def _reset_limit():
+    yield
+    set_virtual_materializations(None)
+
+
+def test_python_limit() -> None:
+    assert is_virtual_node(_node("view"))
+    set_virtual_materializations(["TABLE", "incremental"])
+    assert is_virtual_node(_node("table"))
+    assert not is_virtual_node(_node("view"))
+
+
+def test_var_is_read_from_cli_vars_then_project(tmp_path: Path) -> None:
+    (tmp_path / "dbt_project.yml").write_text(LIMITED_YML, encoding="utf-8")
+    assert _virtual_materializations(tmp_path, {}) == ["table", "incremental"]
+    override = {"dbt_virtual": {"virtual_materializations": ["table"]}}
+    assert _virtual_materializations(tmp_path, override) == ["table"]
+    assert _virtual_materializations(tmp_path / "missing", {}) is None
+
+
+@pytest.mark.parametrize("value", ["table", "{{ x }}", ["{{ x }}"], [1]])
+def test_bad_value_is_refused(tmp_path: Path, value: object) -> None:
+    with pytest.raises(SystemExit):
+        _virtual_materializations(tmp_path, {"dbt_virtual": {"virtual_materializations": value}})
+
+
+def test_unlisted_materializations_deploy_as_usual(tmp_path: Path) -> None:
+    """Limit to incremental: the flagged table stays a table in the environment schema."""
+    yml = LIMITED_YML.replace('["table", "incremental"]', '["incremental"]')
+    models = {**MODELS, "i": "{{ config(materialized='incremental') }}\nselect 2 as x\n"}
+    proj = Project(tmp_path, models, project_yml=yml)
+
+    fps = proj.build("staging", "r1")
+
+    assert sorted(fps) == ["i"]
+    physical = [n for n, _ in proj.relations("analytics_physical") if not n.startswith("_")]
+    assert physical == [f"i__{fps['i']}"]
+    kinds = dict(proj.relations("analytics_staging"))
+    assert sorted(kinds) == ["i", "t", "v"]
+    assert kinds["t"] == "BASE TABLE"
+    assert proj.query("select x from analytics_staging.v") == [(1,)]

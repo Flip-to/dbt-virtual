@@ -126,6 +126,11 @@
   {%- if not flagged -%}
     {{ return(false) }}
   {%- endif -%}
+  {%- set pkg_vars = var('dbt_virtual', {}) -%}
+  {%- set allowed = pkg_vars.get('virtual_materializations') if pkg_vars is mapping else none -%}
+  {%- if allowed is not none and (dbt_virtual.node_attr(node_cfg, 'materialized', '') | lower) not in (allowed | map('lower') | list) -%}
+    {{ return(false) }}
+  {%- endif -%}
   {%- set enabled = var('dbt_virtual', {}).get('enabled', true) if var('dbt_virtual', {}) is mapping else true -%}
   {{ return(enabled != false and (enabled | string | lower) != 'false') }}
 {%- endmacro %}

@@ -18,6 +18,7 @@ from dbt_virtual.fingerprint import (
     compute_manifest_fingerprints,
     explain_fingerprint,
     is_virtual_node,
+    set_virtual_materializations,
     write_fingerprints_file,
 )
 from dbt_virtual.planner import (
@@ -135,6 +136,28 @@ def _base_environment(project_dir: Path) -> str | None:
 
 
 _BASE_ENV_MARKER = "DBT_VIRTUAL_BASE_ENV:"
+
+
+def _virtual_materializations(project_dir: Path, user_vars: dict[str, object]) -> list[str] | None:
+    """`vars.dbt_virtual.virtual_materializations`, from `--vars` first, then `dbt_project.yml`."""
+    package_vars = user_vars.get("dbt_virtual")
+    if not isinstance(package_vars, dict):
+        try:
+            import yaml
+
+            project = yaml.safe_load((project_dir / "dbt_project.yml").read_text(encoding="utf-8")) or {}
+        except FileNotFoundError:
+            return None
+        package_vars = (project.get("vars") or {}).get("dbt_virtual") or {}
+    value = package_vars.get("virtual_materializations")
+    if value is None:
+        return None
+    if not isinstance(value, list) or not all(isinstance(v, str) and "{" not in v for v in value):
+        raise SystemExit(
+            "dbt-virtual: vars.dbt_virtual.virtual_materializations must be a list of "
+            "materialization names, without Jinja"
+        )
+    return value
 
 
 def _default_lock_owner() -> str:
@@ -350,6 +373,7 @@ def _compute_fingerprints(
     `dbt_args` carries the user's `--profiles-dir` / `--profile` / `--project-dir`; the compile uses the
     same target and vars (so var-dependent SQL fingerprints like the real run) and no selection.
     """
+    set_virtual_materializations(_virtual_materializations(project_dir, user_vars))
     out_file = project_dir / ".dbt_virtual" / "fingerprints.json"
     manifest_path = project_dir / "target" / "manifest.json"
     inputs = _inputs_hash(project_dir, target, user_vars, _option_value(dbt_args, ("--profiles-dir",)))
@@ -1446,6 +1470,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ns = parser.parse_args(args)
     global _DEFAULT_TARGET
     _DEFAULT_TARGET = getattr(ns, "target", None)
+    project_dir = Path(getattr(ns, "project_dir", None) or ".").resolve()
+    set_virtual_materializations(_virtual_materializations(project_dir, _user_vars(ns)))
     return ns.func(ns)
 
 
