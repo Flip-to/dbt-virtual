@@ -26,6 +26,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -90,6 +91,29 @@ def run_snowflake_emulator_e2e(endpoint: str) -> None:
         Real Snowflake supports it, so `snowflake__` keeps MERGE. Here the rendered MERGE is shape-checked
         and replayed as the equivalent DELETE + INSERT on the emulator only (counted and printed at the end).
         """
+        if "_locks AS t" in stmt:
+            # `lock_merge_sql`: a live lease of another owner stays, anything else is replaced.
+            assert "WHEN MATCHED AND (t.owner = s.owner OR t.expires_at <= s.acquired_at) THEN" in stmt, stmt
+            table = re.match(r"MERGE INTO (\S+) AS t", stmt).group(1)
+            source = stmt.split("USING (", 1)[1].split(") AS s", 1)[0]
+            for row in source.split("UNION ALL"):
+                key, owner = re.search(r"'([^']*)' AS environment, '([^']*)' AS owner", row).groups()
+                minutes = int(re.search(r"DATEADD\(minute, (\d+), CURRENT_TIMESTAMP", row).group(1))
+                expires = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M:%S")
+                sf_exec(
+                    f"DELETE FROM {table} WHERE environment = '{key}' "
+                    f"AND (owner = '{owner}' OR expires_at <= CURRENT_TIMESTAMP)"
+                )
+                # Inserted from literals: the emulator read a FROM-less subquery as `FROM dual` (CI run
+                # 52399926802) and has no `DATEADD` ("Scalar Function with name dateadd does not exist", CI on
+                # commit 778fa89), both 2026-12-28.
+                if not sf_exec(f"SELECT owner FROM {table} WHERE environment = '{key}'"):
+                    sf_exec(
+                        f"INSERT INTO {table} (environment, owner, acquired_at, expires_at) "
+                        f"VALUES ('{key}', '{owner}', CURRENT_TIMESTAMP, '{expires}')"
+                    )
+            merges_translated.append(stmt)
+            return
         assert "WHEN MATCHED THEN UPDATE SET" in stmt and "WHEN NOT MATCHED THEN INSERT" in stmt, stmt
         table = re.match(r"MERGE INTO (\S+) AS T", stmt).group(1)
         source = stmt.split("USING (", 1)[1].rsplit(") AS S", 1)[0].replace("CURRENT_TIMESTAMP()", "CURRENT_TIMESTAMP")

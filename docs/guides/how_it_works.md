@@ -102,10 +102,10 @@ When you run `dbt-virtual plan --env staging --state-file state.json`, each virt
 |---|---|---|
 | **`REUSE`** | Physical table `<model>__<fp>` already exists in `analytics_physical` and is registered (an environment or release points at it, i.e. a build finished writing it); for a routine, the same fingerprint is already active in the target environment | **0 table compute** (only syncs the environment `VIEW`) |
 | **`SEED_INCREMENTAL`** | `materialized='incremental'`, `<model>__<fp>` does not exist yet, and `base_environment` (`prod`) has an active physical table `<model>__<prod_fp>` | **Delta-only compute** (zero-copy `CLONE` from `prod_fp` + incremental merge) |
-| **`FULL_BUILD`** | Brand-new model, changed `table` model, `--full-refresh`, or `virtual_env_epoch` bumped with no base table | Standard table build |
+| **`FULL_BUILD`** | Brand-new model, changed `table` model, `--full-refresh`, or `virtual_env_epoch` bumped with no base table | Standard table build (an incremental that turns out to have a complete base table is still cloned, unless `--full-refresh` or, on BigQuery, a changed partitioning or clustering) |
 | **`ROUTINE_DEPLOY`** | `table_function`, `virtual_function`, `function`, or `procedure` whose fingerprint is not active in the target environment | Metadata DDL only (`CREATE OR REPLACE ...`) |
 
-The planner only knows what exists in the warehouse through the state file written by `dbt-virtual status --output state.json`. Without `--state-file`, nothing is `REUSE` or `SEED_INCREMENTAL`. The state file lists both the physical tables that exist and the ones the registry points at (`registered_physical_tables`); a table that exists but is not registered, such as a clone whose `dbt build` then failed, is rebuilt instead of reused.
+The planner only knows what exists in the warehouse through the state file written by `dbt-virtual status --output state.json`. Without `--state-file`, nothing is planned as `REUSE` or `SEED_INCREMENTAL`; `build` still clones a new incremental from its base table, because its `on-run-start` hook reads the registry itself. The state file lists both the physical tables that exist and the ones the registry points at (`registered_physical_tables`); a table that exists but is not registered, such as a clone whose `dbt build` then failed, is rebuilt instead of reused.
 
 ---
 
@@ -162,7 +162,7 @@ Tracks the currently active fingerprint and physical identifier for every model/
 Immutable audit log of every release built or promoted, with `status` (`candidate`, `promoted`, `rolled_back`), `schema_key`, a `dependency_tier` (`1` function, `2` model, `3` table function, `4` procedure), and parameterized `routine_ddl_template` strings so any release can be promoted or rolled back without running `dbt compile` again. Templates use one placeholder per referenced object's custom schema (`__DBT_VIRTUAL_ENV_SCHEMA_<schema_key>__`, or `__DBT_VIRTUAL_ENV_SCHEMA__` for the default schema).
 
 ### `analytics_physical._locks`
-TTL-backed concurrency lease table (`environment`, `owner`, `acquired_at`, `expires_at`) used by `virtual_acquire_lock` / `virtual_release_lock` (and by CLI `promote` / `rollback`) to prevent concurrent jobs from mutating the same environment simultaneously. A runner drops expired leases, writes its own, then reads all live leases: the oldest one wins and the others remove theirs and fail, so two runners cannot both hold the lock.
+TTL-backed concurrency lease table (`environment`, `owner`, `acquired_at`, `expires_at`) used by `virtual_acquire_lock` / `virtual_release_lock` (and by CLI `promote` / `rollback`) to prevent concurrent jobs from mutating the same environment simultaneously. A build also writes one row per new incremental table while it creates it (`environment` is `table:<physical table>`, `owner` is `env:<environment>`; see [`build_lease_minutes`](configuration_reference.md#build_lease_minutes)). One conditional statement writes the lease unless another owner's is live (an expired one is taken over); the runner then reads the leases back and fails when another owner holds one, so two runners cannot both hold the lock.
 
 ### `analytics_physical._intervals`
 Tracks processed `[start_ts, end_ts]` backfill intervals per `(model_name, fingerprint)` when `--start` and `--end` are passed to `dbt-virtual build`.

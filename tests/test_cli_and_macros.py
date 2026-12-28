@@ -736,7 +736,7 @@ def test_jinja_sql_macros_parse_cleanly() -> None:
 def test_cli_build_seeds_incremental_clones_in_the_build_run_start_hook(tmp_path: Path) -> None:
     """dbt's incremental materialization loads `existing_relation` before model pre-hooks run, so
     SEED_INCREMENTAL clones must exist before the models run: `dbt_virtual.run_start()` (the
-    package's on-run-start hook) clones the models the CLI passes in `_dbt_virtual_seed`."""
+    package's on-run-start hook) seeds the selected ones because the CLI sets `_dbt_virtual_seeded`."""
     manifest = _sample_manifest()
     target_dir = tmp_path / "target"
     target_dir.mkdir(parents=True)
@@ -764,9 +764,7 @@ def test_cli_build_seeds_incremental_clones_in_the_build_run_start_hook(tmp_path
     assert [cmd[0] for cmd in recorded_cmds] == ["build"]
     build_cmd = recorded_cmds[0]
     assert build_cmd[build_cmd.index("--target") + 1] == "staging"
-    assert json.loads(build_cmd[build_cmd.index("--vars") + 1])["_dbt_virtual_seed"] == [
-        "orders_metrics"
-    ]
+    assert json.loads(build_cmd[build_cmd.index("--vars") + 1])["_dbt_virtual_seeded"] == []
 
 
 def test_cli_build_target_vars_and_defer_are_separate_from_env(tmp_path: Path) -> None:

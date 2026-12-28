@@ -46,19 +46,19 @@ dbt-virtual build \
 What it runs, in order. Every dbt call gets `--target <env>` and the same `--vars` (`_dbt_virtual_fps`, `_dbt_virtual_env`, `_dbt_virtual_release`, and `_dbt_virtual_start` / `_dbt_virtual_end` when set), so node schemas and aliases match what dbt builds:
 
 1. `dbt compile` (unless `--skip-compile`), fingerprints, plan.
-2. `dbt run-operation virtual_sync_reused_views` for `REUSE` tables: re-points their environment views and pointers.
-3. `dbt run-operation virtual_seed_incremental_clones` for `SEED_INCREMENTAL` models: clones the base environment's table before dbt starts.
-4. `dbt build --select <models to build>` (or your `--select`).
-5. `dbt run-operation virtual_snapshot_release` when `--release` is set: adds every other virtual node's current pointer to the release, so the release describes the whole environment.
+2. Incremental seeding, in dbt's `on-run-start`: leases the new incremental tables and clones the base environment's table for every selected new incremental that has a complete one there. That includes a model planned as `FULL_BUILD` only because there was no `--state-file`; `--full-refresh` clones nothing, and on BigQuery a model whose partitioning or clustering changed is built in full. The build stops here, before any view changes, when another environment is building one of those tables (see [`build_lease_minutes`](configuration_reference.md#build_lease_minutes)).
+3. View sync for `REUSE` tables, also in `on-run-start`: re-points their environment views and pointers.
+4. `dbt build --select <models to build>`; steps 2, 3 and 5 are hooks of this one call. Your `--select` only narrows the planned models.
+5. Release snapshot, in `on-run-end`, when `--release` is set and no node failed: adds every other virtual node's current pointer to the release, so the release describes the whole environment.
 
-If nothing needs building and no `--select` is given, step 4 is skipped (no unscoped `dbt build`).
+If nothing needs building, there is no `dbt build`: `dbt run-operation virtual_finalize_plan` does steps 3 and 5.
 
 | Flag | Default | Description |
 |---|---|---|
 | `--env` | `"staging"` | Target virtual environment to build (also used as the dbt `--target`). |
 | `--release` | `""` | Release identifier recorded in `_releases` and `_environments`. |
 | `--state-file` | `None` | Warehouse state from `dbt-virtual status --output`, used to skip `REUSE` models. |
-| `--select` | `None` | dbt `--select` expression that overrides the planned selection. |
+| `--select` | `None` | dbt `--select` expression that narrows the planned selection. |
 | `--full-refresh` | `False` | Plan every table/incremental model as `FULL_BUILD` and pass `--full-refresh` to dbt. |
 | `--start` | `None` | Optional interval start timestamp/date recorded in `_intervals`. |
 | `--end` | `None` | Optional interval end timestamp/date recorded in `_intervals`. |
@@ -276,6 +276,9 @@ dbt run-operation virtual_rollback --args '{env: prod, to_release: v0}'
 dbt run-operation virtual_acquire_lock --args '{env: prod, owner: ci_run_99, ttl_minutes: 30}'
 dbt run-operation virtual_release_lock --args '{env: prod, owner: ci_run_99}'
 
+# Remove the table leases of a killed build (only when no build of that environment is running)
+dbt run-operation virtual_release_build_leases --args '{env: pr_42}'
+
 # Init & Drop Ephemeral Environment
 dbt run-operation virtual_init_env --args '{env: pr_42, from_env: prod}'
 dbt run-operation virtual_drop_env --args '{env: pr_42}'
@@ -287,13 +290,9 @@ dbt run-operation virtual_gc --args '{dry_run: true, retention_releases: 5, rete
 dbt run-operation virtual_export_state --args '{env: staging, base_env: prod}'
 ```
 
-The steps `dbt-virtual build` runs around `dbt build` are macros too. When you call them yourself, pass the same `--target` and `--vars` as the `dbt build` they belong to:
+A plain `dbt build` needs no step before it: the package's `on-run-start` hook leases and clones the base tables of new incremental models. The step after it is a macro. When you call it yourself, pass the same `--target` and `--vars` as the `dbt build` it belongs to:
 
 ```bash
-# Before dbt build: clone base tables of changed incremental models
-dbt run-operation virtual_seed_incremental_clones --target staging \
-  --args '{model_names: [orders_metrics]}' --vars "$VARS"
-
 # After dbt build: complete the release with the environment's unchanged objects
 dbt run-operation virtual_snapshot_release --target staging \
   --args '{env: staging, release_id: v1, models_json: {orders_metrics: {materialized: incremental}}}' --vars "$VARS"

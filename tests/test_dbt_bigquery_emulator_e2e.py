@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -301,3 +303,56 @@ def test_adopt_clones_legacy_tables_through_the_real_clone_script(proj: BqProjec
     )
     assert pointers["orders"].endswith(f"orders__{fp['orders']}"), pointers
     assert pointers["events"].endswith(f"events__{fp['events']}"), pointers
+
+
+def test_two_overlapping_builds_never_drop_each_others_table(tmp_path: Path) -> None:
+    """`pr_b` builds the same new incremental while `pr_a` is still running a later model. Before the build
+    leases, `pr_b` took the unregistered table for a leftover, dropped it and both builds exited 0."""
+    # Runs until a row appears in the table named by `wait`, or until the time `until`.
+    waits = (
+        "{{ config(materialized='table') }}\n"
+        "{% if execute and var('wait', none) %}{% set ns = namespace(done=false) %}"
+        "{% for i in range(100000) %}{% if not ns.done %}"
+        "{% set n = run_query('select count(*) from `' ~ var('wait') ~ '`').rows[0][0] %}"
+        "{% set ns.done = n > 0 or modules.datetime.datetime.now().timestamp() > (var('until') | float) %}"
+        "{% endif %}{% endfor %}{% endif %}select id from {{ ref('inc') }}\n"
+    )
+    inc = "{{ config(materialized='incremental', unique_key='id') }}\nselect 1 as id\n"
+    p = BqProject(tmp_path, {"inc": inc, "waits": waits}, extra_targets=("pr_a", "pr_b"))
+    try:
+        gate = f"{PROJECT}.{p.raw}.release_pr_a"
+        p.query(f"create table `{gate}` (id int64)")
+        fps = p.fingerprints("pr_a")
+        assert fps["inc"] == p.fingerprints("pr_b")["inc"]
+        table = f"inc__{fps['inc']}"
+
+        def build(env: str, *args: str, **extra):
+            dbt_vars = json.dumps({"_dbt_virtual_fps": fps, "_dbt_virtual_env": env, **extra})
+            return p.dbt(
+                "build", "--target", env, "--target-path", f"t_{env}", "--vars", dbt_vars, *args, expect_ok=False
+            )
+
+        with ThreadPoolExecutor(1) as pool:
+            first = pool.submit(build, "pr_a", wait=gate, until=time.time() + 300)
+            try:
+                while table not in dict(p.tables(p.physical)):
+                    assert not first.done(), first.result().stdout
+                    time.sleep(0.5)
+                p.query(f"insert into `{PROJECT}.{p.physical}.{table}` (id) values (99)")  # marks pr_a's table
+                second = build("pr_b", "--select", "inc")
+                assert not first.done(), "pr_a finished before pr_b: the builds did not overlap"
+                assert second.returncode != 0, second.stdout
+                assert "another build is creating the same physical table" in second.stdout, second.stdout
+                assert sorted(p.query(f"select id from `{PROJECT}.{p.physical}.{table}`")) == [(1,), (99,)]
+            finally:
+                p.query(f"insert into `{gate}` (id) values (1)")
+            result = first.result()
+        assert result.returncode == 0, result.stdout
+        # pr_a is done, so the table is registered: the retry of pr_b uses it.
+        retry = build("pr_b", "--select", "inc")
+        assert retry.returncode == 0, retry.stdout
+        assert "never registered" not in retry.stdout
+        assert (99,) in p.query(f"select id from `{PROJECT}.{p.physical}.{table}`")
+        assert p.query(f"select environment from `{PROJECT}.{p.physical}._locks`") == []
+    finally:
+        p.drop_everything()
