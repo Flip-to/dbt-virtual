@@ -139,7 +139,7 @@ Always set the keys you rely on: `vars` are not deep-merged, so a `vars.dbt_virt
   ```
   The macros (`is_virtual_node`) and the CLI read the same var. The CLI reads it from `--vars` or from the top-level `vars.dbt_virtual` of `dbt_project.yml`, not from a project-scoped `vars.<project>.dbt_virtual`. Anything but a list of literal names fails.
 
-  Limiting the list after releases exist leaves the excluded objects to dbt: `promote` and `rollback` neither deploy nor drop them, and forget their environment pointers.
+  Limiting the list after releases exist leaves the excluded objects to dbt: `promote` and `rollback` neither deploy nor drop them, and forget their environment pointers, except that of a table whose environment object is still the view, which keeps `gc` off the physical table it reads.
 
 ---
 

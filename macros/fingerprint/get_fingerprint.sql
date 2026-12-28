@@ -152,6 +152,22 @@
 {%- endmacro %}
 
 
+{% macro forget_excluded_pointer(phys_schema, env, model_name, resource_type, schema_key) -%}
+  {#- An excluded table whose env object is still the view keeps its pointer: that is what stops `gc`
+      from dropping the physical table the view reads. -#}
+  {%- set rel = none -%}
+  {%- if resource_type == 'model' -%}
+    {%- set rel = adapter.get_relation(database=dbt_virtual.active_database(), schema=dbt_virtual.env_schema_for(env, schema_key), identifier=model_name) -%}
+  {%- endif -%}
+  {%- if rel is none or rel.type != 'view' -%}
+    {%- do dbt_virtual.exec_ddl_dml(
+      "DELETE FROM " ~ dbt_virtual.registry_relation(phys_schema, '_environments')
+      ~ " WHERE environment = '" ~ env ~ "' AND model_name = '" ~ model_name ~ "'"
+    ) -%}
+  {%- endif -%}
+{%- endmacro %}
+
+
 {% macro is_virtual_node(node) -%}
   {#- Check the node's own flag first: `get_config()` renders the whole vars mapping, and calling it
       for every node made parsing a 1,000-node project ~2.5x slower (measured on the team's project). -#}

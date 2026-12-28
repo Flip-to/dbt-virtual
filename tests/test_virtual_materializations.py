@@ -96,6 +96,24 @@ def test_limiting_after_a_release_keeps_the_excluded_view(tmp_path: Path) -> Non
     assert pointers == [("t",)]
 
 
+def test_excluded_table_keeps_its_pointer_and_is_not_audited(tmp_path: Path) -> None:
+    """The prod view still reads the old physical table, so `gc` must keep seeing it referenced."""
+    models = {"t": MODELS["t"], "i": "{{ config(materialized='incremental') }}\nselect 2 as x\n"}
+    proj = Project(tmp_path, models)
+    proj.build("staging", "r1")
+    proj.operation("virtual_promote", {"from_env": "staging", "to_env": "prod", "release_id": "r1"})
+
+    yml = LIMITED_YML.replace('["table", "incremental"]', '["incremental"]')
+    (proj.dir / "dbt_project.yml").write_text(yml, encoding="utf-8")
+    proj.operation(
+        "virtual_promote", {"from_env": "staging", "to_env": "prod", "release_id": "r1", "audit": True}
+    )
+
+    assert proj.relations("analytics") == [("i", "VIEW"), ("t", "VIEW")]
+    pointers = "select model_name from analytics_physical._environments where environment = 'prod' order by 1"
+    assert proj.query(pointers) == [("i",), ("t",)]
+
+
 def test_unlisted_materializations_deploy_as_usual(tmp_path: Path) -> None:
     """Limit to incremental: the flagged table stays a table in the environment schema."""
     yml = LIMITED_YML.replace('["table", "incremental"]', '["incremental"]')

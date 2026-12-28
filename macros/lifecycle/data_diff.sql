@@ -526,7 +526,8 @@
     {{ log("dbt-virtual data diff: no candidate models found in " ~ cand_loc['schema'] ~ " (nothing was compared).", info=True) }}
   {%- endif -%}
   {%- if cand_rows -%}
-    {%- for row in cand_rows.rows -%}
+    {%- set excluded_names = dbt_virtual.excluded_by_materialization() -%}
+    {%- for row in cand_rows.rows if row[0] not in excluded_names -%}
       {%- set model_name = row[0] -%}
       {%- if (wanted | length) == 0 or model_name in wanted -%}
         {%- set base_ident = base_map.get(model_name, '') -%}
