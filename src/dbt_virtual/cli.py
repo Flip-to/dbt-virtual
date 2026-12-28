@@ -907,6 +907,7 @@ def _capture_state(
     Echoes dbt's output. Returns `(returncode, state)`; `state` is None on any failure.
     """
     dbt_args = ["run-operation", "virtual_export_state", "--args", json.dumps(op_args)]
+    target = target or _DEFAULT_TARGET
     if target:
         dbt_args.extend(["--target", target])
     result = subprocess.run(

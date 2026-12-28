@@ -815,11 +815,16 @@ def test_cli_operations_pass_the_requested_target(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("command", [["status", "--output", "state.json"], ["diff-data"]], ids=["status", "diff-data"])
-def test_commands_that_capture_output_find_dbt_without_path(tmp_path: Path, command: list[str]) -> None:
+def test_commands_that_capture_output_find_dbt_without_path_and_keep_the_target(
+    tmp_path: Path, command: list[str]
+) -> None:
+    """`status --output` ran on the profile's default target, whatever `--target` said."""
     done = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="")
     with (
         patch("dbt_virtual.cli.shutil.which", return_value=None),
         patch("dbt_virtual.cli.subprocess.run", return_value=done) as run,
     ):
-        assert main(["--project-dir", str(tmp_path), *command]) == 1
-    assert run.call_args.args[0][:3] == [sys.executable, "-m", "dbt.cli.main"]
+        assert main(["--project-dir", str(tmp_path), *command, "--target", "ci"]) == 1
+    called = run.call_args.args[0]
+    assert called[:3] == [sys.executable, "-m", "dbt.cli.main"]
+    assert called[called.index("--target") + 1] == "ci"

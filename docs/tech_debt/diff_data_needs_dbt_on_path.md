@@ -17,7 +17,7 @@ Every dbt call of the CLI goes through `_dbt_command()` (`src/dbt_virtual/cli.py
 
 ## Resolution (2026-12-28)
 
-Both calls use `_dbt_command()` (`test_commands_that_capture_output_find_dbt_without_path`). It did fail on Windows
+Both calls use `_dbt_command()` (`test_commands_that_capture_output_find_dbt_without_path_and_keep_the_target`). It did fail on Windows
 too: `status` could not start dbt from an unactivated virtualenv (`FileNotFoundError`, 2026-12-28).
 The rest of this file describes the code at `b17e1b2`.
 
