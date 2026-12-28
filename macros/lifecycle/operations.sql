@@ -125,7 +125,7 @@
   {%- do dbt_virtual.ensure_registry(location) -%}
   {%- do dbt_virtual.ensure_locks_unique_key(phys_schema, locks_rel) -%}
 
-  {%- do dbt_virtual.exec_sql_statement(dbt_virtual.lock_upsert_sql(locks_rel, env, owner, ttl_minutes)) -%}
+  {%- do dbt_virtual.exec_sql_statement(dbt_virtual.lock_upsert_sql(locks_rel, [env], owner, ttl_minutes)) -%}
 
   {%- set live_query -%}
     SELECT owner, expires_at
@@ -329,13 +329,15 @@
 {%- endmacro %}
 
 
-{% macro virtual_export_state(env='staging', base_env='prod') -%}
+{% macro virtual_export_state(env='staging', base_env=none) -%}
   {#-
     Live warehouse state introspection:
     Queries `_environments`, `_intervals`, and physical fingerprint tables, then logs a
     machine-readable `DBT_VIRTUAL_STATE_JSON:{...}` line that `dbt-virtual status` / `plan` can consume.
     With `physical_schemas_by_location` the state of every location's registry is merged.
+    `base_env` defaults to the `base_environment` config.
   -#}
+  {%- set base_env = base_env or dbt_virtual.get_config().get('base_environment', 'prod') -%}
   {%- set parts = [] -%}
   {%- for location in dbt_virtual.physical_locations() -%}
     {%- do parts.append(dbt_virtual.export_state_payload(env, base_env, dbt_virtual.physical_schema_for(location))) -%}
@@ -984,13 +986,14 @@
 {%- endmacro %}
 
 
-{% macro virtual_init_env(env='pr_env', from_env='prod') -%}
+{% macro virtual_init_env(env='pr_env', from_env=none) -%}
   {%- do dbt_virtual.warn_if_experimental_adapter() -%}
   {#-
     SQLMesh-style instant virtual environment bootstrap:
     Creates schema `<env_schema>` and points all virtual views at `from_env`'s active physical tables
-    in zero compute time.
+    in zero compute time. `from_env` defaults to the `base_environment` config.
   -#}
+  {%- set from_env = from_env or dbt_virtual.get_config().get('base_environment', 'prod') -%}
   {%- set env_schema = dbt_virtual.get_env_schema(env) -%}
 
   {#- A multi-location project creates each environment schema in its own location while promoting. -#}
@@ -1001,7 +1004,7 @@
 {%- endmacro %}
 
 
-{% macro virtual_drop_env(env, location=none) -%}
+{% macro virtual_drop_env(env, location=none, allow_listed=false) -%}
   {#-
     Tears down an ephemeral virtual environment's schemas (e.g. `pr_123`) and removes its pointers
     from `_environments` without touching shared `<physical_schema>` tables. Its unpromoted `candidate`
@@ -1013,9 +1016,17 @@
   {%- if env == base_env -%}
     {{ exceptions.raise_compiler_error("dbt-virtual drop-env: Refusing to drop base_environment '" ~ base_env ~ "'.") }}
   {%- endif -%}
+  {#- DECISION(listed_envs_are_persistent): an environment named in `env_schemas` (prod, when the base is
+      staging) serves readers; `gc --expire-env-days` keeps it too. -#}
+  {%- if env in (cfg.get('env_schemas', {}) or {}) and not allow_listed -%}
+    {{ exceptions.raise_compiler_error(
+      "dbt-virtual drop-env: Refusing to drop '" ~ env ~ "': it is listed in vars.dbt_virtual.env_schemas, which "
+      ~ "makes it a persistent environment. Pass --allow-listed (allow_listed: true) to drop it anyway."
+    ) }}
+  {%- endif -%}
   {%- if location is none and dbt_virtual.is_multi_location() -%}
     {%- for loc in dbt_virtual.physical_locations() -%}
-      {%- do dbt_virtual.virtual_drop_env(env, location=loc) -%}
+      {%- do dbt_virtual.virtual_drop_env(env, location=loc, allow_listed=allow_listed) -%}
     {%- endfor -%}
     {{ return('') }}
   {%- endif -%}
@@ -1084,6 +1095,8 @@
     "UPDATE " ~ dbt_virtual.registry_relation(phys_schema, '_releases')
     ~ " SET status = 'expired' WHERE status = 'candidate' AND target_environment IS NULL AND source_environment = '" ~ env ~ "'"
   ) -%}
+  {#- A killed build of this environment may have left table leases. -#}
+  {%- do dbt_virtual.delete_build_leases(phys_schema, env) -%}
 {%- endmacro %}
 
 
@@ -1580,7 +1593,7 @@
 
 
 {% macro virtual_seed_incremental_clones(model_names=[]) -%}
-  {#- run-operation entry point for `seed_incremental_clones` (called by `dbt-virtual build`). -#}
+  {#- run-operation entry point for `seed_incremental_clones` (manual use: the CLI seeds in on-run-start). -#}
   {%- do dbt_virtual.seed_incremental_clones(model_names=(model_names or [])) -%}
 {%- endmacro %}
 

@@ -25,6 +25,7 @@ dbt-virtual plan --env staging --state-file state.json
 | `--state-file` | `None` | JSON file from `dbt-virtual status --output state.json` with live warehouse pointers. Without it, nothing is classified `REUSE` or `SEED_INCREMENTAL`. A physical table is only `REUSE` when it exists **and** the registry points at it (`registered_physical_tables`), so a table left by a failed build is rebuilt. |
 | `--skip-compile` | `False` | Reuse the existing `target/manifest.json`. |
 | `--known-schema` | none | Repeatable. Extra schema names to strip from SQL before hashing. Rarely needed now that ref locations are stripped automatically; see [How It Works](how_it_works.md) for when it still is. |
+| `--defer`, `--state <dir>`, `--defer-state <dir>` | none | Same as on `build`, for the compile. |
 | `--format` | `"text"` | Output format: `"text"` or `"json"`. |
 
 The base environment for `SEED_INCREMENTAL` detection is the `base_env_state` of the state file (`status --base-env`); there is no `--base-env` flag on `plan`.
@@ -46,19 +47,24 @@ dbt-virtual build \
 What it runs, in order. Every dbt call gets `--target <env>` and the same `--vars` (`_dbt_virtual_fps`, `_dbt_virtual_env`, `_dbt_virtual_release`, and `_dbt_virtual_start` / `_dbt_virtual_end` when set), so node schemas and aliases match what dbt builds:
 
 1. `dbt compile` (unless `--skip-compile`), fingerprints, plan.
-2. `dbt run-operation virtual_sync_reused_views` for `REUSE` tables: re-points their environment views and pointers.
-3. `dbt run-operation virtual_seed_incremental_clones` for `SEED_INCREMENTAL` models: clones the base environment's table before dbt starts.
-4. `dbt build --select <models to build>` (or your `--select`).
-5. `dbt run-operation virtual_snapshot_release` when `--release` is set: adds every other virtual node's current pointer to the release, so the release describes the whole environment.
+2. Incremental seeding, in dbt's `on-run-start`: leases the new incremental tables and clones the base environment's table for every selected new incremental that has a complete one there. That includes a model planned as `FULL_BUILD` only because there was no `--state-file`; `--full-refresh` clones nothing. The build stops here, before any view changes, when another environment is building one of those tables (see [`build_lease_minutes`](configuration_reference.md#build_lease_minutes)).
+3. View sync for `REUSE` tables, also in `on-run-start`: re-points their environment views and pointers.
+4. `dbt build --select <models to build>`; steps 2, 3 and 5 are hooks of this one call. Your `--select` / `--exclude` only narrow the planned models.
+5. Release snapshot, in `on-run-end`, when `--release` is set and no node failed: adds every other virtual node's current pointer to the release, so the release describes the whole environment.
 
-If nothing needs building and no `--select` is given, step 4 is skipped (no unscoped `dbt build`).
+If nothing needs building, there is no `dbt build`: `dbt run-operation virtual_finalize_plan` does steps 3 and 5.
 
 | Flag | Default | Description |
 |---|---|---|
 | `--env` | `"staging"` | Target virtual environment to build (also used as the dbt `--target`). |
 | `--release` | `""` | Release identifier recorded in `_releases` and `_environments`. |
 | `--state-file` | `None` | Warehouse state from `dbt-virtual status --output`, used to skip `REUSE` models. |
-| `--select` | `None` | dbt `--select` expression that overrides the planned selection. |
+| `--select` | `None` | dbt `--select` expression that narrows the plan: only planned models it matches are built. State selectors (`state:modified+`) work with `--state`. |
+| `--exclude` | none | Repeatable. dbt `--exclude` expression, removed from the plan the same way. |
+| `--defer` | `False` | Passed to every dbt call (`compile`, `ls`, `build`). An unselected parent is read from the deferred environment or, when any environment has already built its current version, from the shared physical table. |
+| `--state <dir>`, `--defer-state <dir>` | `None` | Passed to every dbt call. A relative path starts at the project directory. |
+| `--indirect-selection` | dbt's default | Passed to `dbt build`. |
+| `--fail-fast` | `False` | Passed to `dbt build`. |
 | `--full-refresh` | `False` | Plan every table/incremental model as `FULL_BUILD` and pass `--full-refresh` to dbt. |
 | `--start` | `None` | Optional interval start timestamp/date recorded in `_intervals`. |
 | `--end` | `None` | Optional interval end timestamp/date recorded in `_intervals`. |
@@ -156,7 +162,7 @@ Executes zero-rebuild promotion from `--from` (`staging`) to `--to` (`prod`):
 1. Compiles the project for `--to` and passes the expected fingerprints to `virtual_promote` (see the guards below).
 2. Takes the lease lock on `--to` in `_locks` (skip with `--no-lock`); it is released when the promote finishes, is refused or fails (the CLI releases it after a failed run-operation, so a retry needs no `--no-lock`).
 3. **Refuses, before changing anything**, a release that is partial, unsealed or built from other code (guards below).
-4. Runs `virtual_audit` (row counts and, on BigQuery, partition coverage) when `--audit` is on; it is on by default when `--to` is the base environment.
+4. Runs `virtual_audit` (row counts and, on BigQuery, partition coverage) when `--audit` is on; it is on by default when `--to` is the base environment or is listed in `env_schemas`.
 5. Verifies all physical tables of the release exist in `physical_schema`.
 6. Skips objects whose fingerprint is already active in `--to` (partial promotion).
 7. Deploys **environment views first**, then **routines in DAG order** (each after the views and routines it reads; at equal depth UDFs, then table functions, then procedures), each into the target environment's schema for its custom schema.
@@ -182,7 +188,7 @@ dbt-virtual promote \
 |---|---|---|
 | `--from` / `--to` | `staging` / `prod` | Source and target environments. |
 | `--release` | required | Release to promote. |
-| `--audit` / `--no-audit` | on when `--to` is the base environment | Run the `audit` gate first. |
+| `--audit` / `--no-audit` | on when `--to` is the base environment or listed in `env_schemas` | Run the `audit` gate first. |
 | `--max-row-drop-pct` | `100.0` | Row-drop threshold for `--audit`. |
 | `--no-coverage-check` / `--coverage-ignore-before` | off / unset | Coverage part of the audit (BigQuery). |
 | `--skip-fingerprint-check` | `False` | **Dangerous**: do not compare fingerprints with the code of `--to`. A windowed, `--empty` or other-branch build can then be promoted. |
@@ -229,7 +235,7 @@ dbt-virtual init-env --env pr_42 --from prod
 dbt-virtual drop-env --env pr_42
 ```
 
-`drop-env` drops every schema the environment used (one per custom schema for a mapped environment) with `CASCADE`, and refuses to run when the environment is `base_environment` or when one of those schemas is `physical_schema` or belongs to another environment listed in `env_schemas`. Physical tables are never dropped; `gc` handles them. The environment's unpromoted releases become `expired` in `_releases`, so `gc` no longer keeps their tables; such a release can no longer be relied on for a later `promote`.
+`drop-env` drops every schema the environment used (one per custom schema for a mapped environment) with `CASCADE`, and refuses to run when the environment is `base_environment`, when it is listed in `env_schemas` (a persistent environment; `--allow-listed` overrides), or when one of those schemas is `physical_schema` or belongs to another environment listed in `env_schemas`. Physical tables are never dropped; `gc` handles them. The environment's unpromoted releases become `expired` in `_releases`, so `gc` no longer keeps their tables; such a release can no longer be relied on for a later `promote`.
 
 ---
 
@@ -275,6 +281,9 @@ dbt run-operation virtual_rollback --args '{env: prod, to_release: v0}'
 # Acquire & Release Concurrency Lock
 dbt run-operation virtual_acquire_lock --args '{env: prod, owner: ci_run_99, ttl_minutes: 30}'
 dbt run-operation virtual_release_lock --args '{env: prod, owner: ci_run_99}'
+
+# Remove the table leases of a killed build (only when no build of that environment is running)
+dbt run-operation virtual_release_build_leases --args '{env: pr_42}'
 
 # Init & Drop Ephemeral Environment
 dbt run-operation virtual_init_env --args '{env: pr_42, from_env: prod}'

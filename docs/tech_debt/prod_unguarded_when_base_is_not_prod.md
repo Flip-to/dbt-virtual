@@ -1,5 +1,6 @@
 ---
-status: open
+status: paid
+paid_by: Flip-to/dbt-virtual#PRNUM
 area: lifecycle
 impact: high
 effort: s
@@ -15,8 +16,11 @@ The guards that protect production are written for `base_environment`, not for p
 - `virtual_drop_env` refuses only `base_environment` (`macros/lifecycle/operations.sql:1010-1013`).
 - `promote` audits by default only when `--to` is `base_environment` (`src/dbt_virtual/cli.py:770-781`).
 
-The code marker `TECH_DEBT(prod_unguarded_when_base_is_not_prod)` is not in place yet: the review that wrote this
-file changed no package code (2026-12-28).
+## Resolution (2026-12-28)
+
+`drop-env` refuses an environment listed in `env_schemas` unless `--allow-listed` is passed, and `promote` audits by
+default into one (`docs/decisions/20261228_listed_envs_are_persistent.md`). Tested on the BigQuery emulator:
+`test_a_persistent_staging_as_base_environment`. The rest of this file describes the code at `b17e1b2`.
 
 ## Why it exists
 

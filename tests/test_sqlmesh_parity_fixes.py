@@ -222,7 +222,7 @@ def test_seeding_skips_clone_when_partitioning_or_clustering_changed() -> None:
     harness = _seed_harness(is_replaceable=lambda rel, partition, cluster: False, parse_partition_by=lambda raw: raw)
     harness.call_macro("seed_incremental_clones")
     assert not any("CLONE" in q for q in harness.executed_queries)
-    assert harness.cache_added_relations == []
+    assert [r.identifier for r in harness.cache_added_relations if r.identifier != "_locks"] == []
 
     same_shape = _seed_harness(is_replaceable=lambda rel, partition, cluster: True, parse_partition_by=lambda raw: raw)
     same_shape.call_macro("seed_incremental_clones")
