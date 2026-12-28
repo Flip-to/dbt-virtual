@@ -558,7 +558,6 @@ def cmd_build(ns: argparse.Namespace) -> int:
     if ns.end:
         dbt_vars["_dbt_virtual_end"] = ns.end
 
-    seed_names = sorted(a.name for a in actions.values() if a.action == "SEED_INCREMENTAL")
     # DECISION(single_dbt_build_invocation): REUSE view sync, incremental seeding (dbt decides
     # "new table" before model pre-hooks run, so it must precede the build) and the release
     # snapshot used to be three `dbt run-operation` calls around `dbt build`, each paying a full
@@ -566,12 +565,11 @@ def cmd_build(ns: argparse.Namespace) -> int:
     # (`dbt_virtual.run_start()`, `dbt_virtual.flush_registry(results)`), driven by these vars.
     if reused_models:
         dbt_vars["_dbt_virtual_reuse"] = reused_models
-    if seed_names:
-        dbt_vars["_dbt_virtual_seed"] = seed_names
-    if reused_models or seed_names:
-        # The seeding hook appends every model it clones, so a later hook of the same invocation
-        # does not mistake that clone for the leftover of a failed run.
-        dbt_vars["_dbt_virtual_seeded"] = []
+    # Its presence makes the package's hook lease and seed the selected incrementals. The hook appends every
+    # model it handled (cloned, or left for dbt to build in full), so a later hook of the same invocation
+    # neither leases it again nor mistakes its table for the leftover of a failed run.
+    dbt_vars["_dbt_virtual_seeded"] = []
+    dbt_vars["_dbt_virtual_retry"] = []  # on-run-end leaves the failed incrementals here for `dbt retry`
     if ns.release:
         # Record every current virtual node in the release, not only what dbt built, so that
         # promote/rollback of this release do not demote REUSE models and unchanged routines.
@@ -630,7 +628,9 @@ def cmd_build(ns: argparse.Namespace) -> int:
     build_args.extend(["--select", " ".join(models_to_build)])
     if ns.full_refresh:
         build_args.append("--full-refresh")
-    return _run_build(build_args, project_dir, env=ns.env, dbt_vars=dbt_vars)
+    return _run_build(
+        build_args, project_dir, target=_dbt_target(ns), env=ns.env, dbt_vars=dbt_vars
+    )
 
 
 def _release_build_leases(
@@ -648,13 +648,12 @@ def _release_build_leases(
 
 
 def _run_build(
-    build_args: list[str], project_dir: Path, *, env: str, dbt_vars: dict[str, object]
+    build_args: list[str], project_dir: Path, *, target: str, env: str, dbt_vars: dict[str, object]
 ) -> int:
     """Run `dbt build`; release its leases when dbt stops before on-run-end. That is exit code 2: an error
     raised by a macro in on-run-start. With 1 (a failed model, or a failed SQL hook) on-run-end did run."""
     rc = _run_dbt(build_args, project_dir)
     if rc == 2:
-        target = build_args[build_args.index("--target") + 1]
         _release_build_leases(target, project_dir, env=env, dbt_vars=dbt_vars)
     return rc
 
@@ -778,6 +777,7 @@ def cmd_run(ns: argparse.Namespace) -> int:
             return rc
         # Seeded by that process: the build's on-run-start must not treat the clones as orphans.
         dbt_vars["_dbt_virtual_seeded"] = list(seed_names)
+        dbt_vars["_dbt_virtual_retry"] = []
 
     build_args = [
         "build",
@@ -790,7 +790,7 @@ def cmd_run(ns: argparse.Namespace) -> int:
     ]
     if ns.full_refresh:
         build_args.append("--full-refresh")
-    return _run_build(build_args, project_dir, env=ns.env, dbt_vars=dbt_vars)
+    return _run_build(build_args, project_dir, target=ns.env, env=ns.env, dbt_vars=dbt_vars)
 
 
 def cmd_promote(ns: argparse.Namespace) -> int:

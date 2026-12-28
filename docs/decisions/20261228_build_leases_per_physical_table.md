@@ -52,7 +52,11 @@ cancelled run's lease.
   warehouse error in on-run-start (`dbt-virtual build` and `run` release it), blocks other environments from the same new table until its lease ends.
 - A base table marked `partial` is no longer cloned by the seeding hook: seeding now runs for every selected
   incremental, and the plan already refused such a base.
-- Not covered: `--full-refresh`, `table` models, two builds of one environment at once.
+- `dbt-virtual build` always seeds through the package's hook, also when its plan says only `FULL_BUILD` (for example
+  without `--state-file`): a new incremental is then cloned when the base environment has a full table of it.
+- `dbt retry` after `dbt-virtual build` leases again: on-run-end leaves the failed incrementals in the var
+  `_dbt_virtual_retry`, because dbt gives hooks an empty `selected_resources` in a retry (dbt 1.12.6, 2026-12-28).
+- Not covered: a retry of a plain `dbt build` or of a partly successful microbatch model, `--full-refresh`, `table` models, two builds of one environment at once.
 
 ## Who
 

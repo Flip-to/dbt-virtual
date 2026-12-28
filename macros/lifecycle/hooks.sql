@@ -193,7 +193,11 @@
 
 
 {% macro selected_virtual_incrementals(model_names=none) -%}
-  {#- The virtual incremental models named in `model_names`, or else the ones this run selected. -#}
+  {#- The virtual incremental models named in `model_names`, or else the ones this run selected. Under
+      `dbt retry` dbt gives hooks an empty selection; the run being retried left the names in a var. -#}
+  {%- if model_names is none and selected_resources is defined and (selected_resources | length) == 0 -%}
+    {%- set model_names = var('_dbt_virtual_retry', none) or [] -%}
+  {%- endif -%}
   {%- set found = [] -%}
   {%- set nodes = graph.nodes.values() if (graph is defined and graph.nodes is defined) else [] -%}
   {%- for node in nodes -%}

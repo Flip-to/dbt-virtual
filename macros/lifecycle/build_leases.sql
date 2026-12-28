@@ -97,13 +97,13 @@
 {%- endmacro %}
 
 
-{% macro release_build_leases() -%}
+{% macro release_build_leases(incrementals) -%}
   {#- on-run-end: the registry rows are written, so the leases of this run are no longer needed. The schemas
       come from the selection, not from `results`: dbt leaves the nodes it never started out of those. A run
       with a virtual incremental model sends the DELETE even when it leased nothing: it also clears what a
       killed build of the same environment left. -#}
   {%- set schemas = [] -%}
-  {%- for node in dbt_virtual.selected_virtual_incrementals() -%}
+  {%- for node in incrementals -%}
     {%- do schemas.append(dbt_virtual.physical_schema_for_node(node)) -%}
   {%- endfor -%}
   {%- do dbt_virtual.release_leases_in(schemas) -%}

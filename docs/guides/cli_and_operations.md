@@ -48,17 +48,17 @@ What it runs, in order. Every dbt call gets `--target <env>` and the same `--var
 1. `dbt compile` (unless `--skip-compile`), fingerprints, plan.
 2. Incremental seeding, in dbt's `on-run-start`: leases the new incremental tables and clones the base environment's tables for `SEED_INCREMENTAL` models. The build stops here, before any view changes, when another environment is building one of those tables (see [`build_lease_minutes`](configuration_reference.md#build_lease_minutes)).
 3. View sync for `REUSE` tables, also in `on-run-start`: re-points their environment views and pointers.
-4. `dbt build --select <models to build>` (or your `--select`).
-5. `dbt run-operation virtual_snapshot_release` when `--release` is set: adds every other virtual node's current pointer to the release, so the release describes the whole environment.
+4. `dbt build --select <models to build>`; steps 2, 3 and 5 are hooks of this one call. Your `--select` only narrows the planned models.
+5. Release snapshot, in `on-run-end`, when `--release` is set and no node failed: adds every other virtual node's current pointer to the release, so the release describes the whole environment.
 
-If nothing needs building and no `--select` is given, step 4 is skipped (no unscoped `dbt build`).
+If nothing needs building, there is no `dbt build`: `dbt run-operation virtual_finalize_plan` does steps 3 and 5.
 
 | Flag | Default | Description |
 |---|---|---|
 | `--env` | `"staging"` | Target virtual environment to build (also used as the dbt `--target`). |
 | `--release` | `""` | Release identifier recorded in `_releases` and `_environments`. |
 | `--state-file` | `None` | Warehouse state from `dbt-virtual status --output`, used to skip `REUSE` models. |
-| `--select` | `None` | dbt `--select` expression that overrides the planned selection. |
+| `--select` | `None` | dbt `--select` expression that narrows the planned selection. |
 | `--full-refresh` | `False` | Plan every table/incremental model as `FULL_BUILD` and pass `--full-refresh` to dbt. |
 | `--start` | `None` | Optional interval start timestamp/date recorded in `_intervals`. |
 | `--end` | `None` | Optional interval end timestamp/date recorded in `_intervals`. |
@@ -275,6 +275,9 @@ dbt run-operation virtual_rollback --args '{env: prod, to_release: v0}'
 # Acquire & Release Concurrency Lock
 dbt run-operation virtual_acquire_lock --args '{env: prod, owner: ci_run_99, ttl_minutes: 30}'
 dbt run-operation virtual_release_lock --args '{env: prod, owner: ci_run_99}'
+
+# Remove the table leases of a killed build (only when no build of that environment is running)
+dbt run-operation virtual_release_build_leases --args '{env: pr_42}'
 
 # Init & Drop Ephemeral Environment
 dbt run-operation virtual_init_env --args '{env: pr_42, from_env: prod}'

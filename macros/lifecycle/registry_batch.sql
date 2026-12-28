@@ -255,10 +255,35 @@
   {%- if execute and results is not none
         and (flags.WHICH is not defined or flags.WHICH in ['run', 'build', 'retry'])
         and dbt_virtual.get_config().get('enabled', true) -%}
+    {%- set incrementals = dbt_virtual.selected_virtual_incrementals() -%}
+    {%- do dbt_virtual.leave_vars_for_retry(incrementals, results) -%}
     {%- do dbt_virtual.flush_registry_rows(results) -%}
-    {%- do dbt_virtual.release_build_leases() -%}
+    {%- do dbt_virtual.release_build_leases(incrementals) -%}
   {%- endif -%}
   {{ return('') }}
+{%- endmacro %}
+
+
+{% macro leave_vars_for_retry(incrementals, results) -%}
+  {#- dbt saves the vars in `run_results.json` after on-run-end, and `dbt retry` starts from them. This run gives
+      its leases back, so nothing counts as handled any more, and the retry must lease and seed the
+      incrementals that failed or were skipped. A partly successful microbatch model is left out: its retry
+      runs only the failed batches, so its table must not be taken for a leftover and dropped. -#}
+  {%- set handled = var('_dbt_virtual_seeded', none) -%}
+  {%- set retry = var('_dbt_virtual_retry', none) -%}
+  {%- if handled is not none -%}
+    {%- do handled.clear() -%}
+  {%- endif -%}
+  {%- if retry is not none -%}
+    {%- set failed = [] -%}
+    {%- for r in results if (r.status | string | lower).split('.')[-1] in ['error', 'skipped'] -%}
+      {%- do failed.append(dbt_virtual.node_attr(r.node, 'unique_id', '')) -%}
+    {%- endfor -%}
+    {%- do retry.clear() -%}
+    {%- for node in incrementals if dbt_virtual.node_attr(node, 'unique_id', '') in failed -%}
+      {%- do retry.append(dbt_virtual.node_attr(node, 'name', '')) -%}
+    {%- endfor -%}
+  {%- endif -%}
 {%- endmacro %}
 
 
@@ -305,19 +330,19 @@
 
 {% macro run_start() -%}
   {#-
-    `on-run-start` hook for `dbt-virtual build`: clones the base tables of the selected new
-    incremental models (when the plan has REUSE or SEED_INCREMENTAL models) and syncs the views of REUSE models
-    (`_dbt_virtual_reuse`, `{name: fingerprint}`) so the CLI needs no separate `dbt run-operation` (each one parses the project).
+    `on-run-start` hook for the CLI: leases and seeds the selected new incremental models (when
+    `_dbt_virtual_seeded` is set, even to an empty list) and syncs the views of REUSE models (`_dbt_virtual_reuse`,
+    `{name: fingerprint}`), so `build` needs no separate `dbt run-operation` (each one parses the project).
     No-op unless those vars are set.
   -#}
   {%- if not execute or (flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry']) -%}
     {{ return('') }}
   {%- endif -%}
   {#- Seeding first, for every selected incremental and not only the planned ones: it stops the run when another build holds a table, before any view is re-pointed. -#}
-  {%- set reuse = var('_dbt_virtual_reuse', {}) -%}
-  {%- if reuse or var('_dbt_virtual_seed', []) -%}
+  {%- if var('_dbt_virtual_seeded', none) is not none -%}
     {%- do dbt_virtual.seed_incremental_clones() -%}
   {%- endif -%}
+  {%- set reuse = var('_dbt_virtual_reuse', {}) -%}
   {%- if reuse -%}
     {%- do dbt_virtual.virtual_sync_reused_views(env=dbt_virtual.get_current_env(), release_id=var('_dbt_virtual_release', ''), models_json=reuse) -%}
   {%- endif -%}

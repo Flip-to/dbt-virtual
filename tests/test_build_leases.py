@@ -166,7 +166,7 @@ def test_the_cli_releases_the_leases_when_dbt_stops_before_on_run_end(tmp_path, 
         return rc if args[0] == "build" else 0
 
     with patch("dbt_virtual.cli._run_dbt", side_effect=fake):
-        assert _run_build(["build", "--target", "ci"], tmp_path, env="pr_b", dbt_vars={}) == rc
+        assert _run_build(["build"], tmp_path, target="ci", env="pr_b", dbt_vars={}) == rc
     ops = [c for c in calls if "virtual_release_build_leases" in c]
     assert bool(ops) is released
     assert not released or (ops[0][ops[0].index("--target") + 1] == "ci" and '{"env": "pr_b"}' in ops[0])
@@ -215,8 +215,6 @@ def test_a_partial_base_table_is_leased_but_not_cloned(quality: str | None, clon
         (base, ["model_name", "physical_identifier", "fingerprint", "build_quality"])
         if "SELECT model_name, physical_identifier, fingerprint" in sql else answer(sql)
     )
-    harness.vars_dict["_dbt_virtual_reuse"] = {}
-    harness.vars_dict["_dbt_virtual_seed"] = ["another_model"]
     harness.vars_dict["_dbt_virtual_seeded"] = []
     harness.call_macro("run_start")
     assert sum("CLONE" in q for q in harness.executed_queries) == clones
@@ -226,3 +224,15 @@ def test_a_partial_base_table_is_leased_but_not_cloned(quality: str | None, clon
     sent = len(harness.executed_queries)
     harness.call_macro("seed_incremental_clones")
     assert len(harness.executed_queries) == sent
+
+
+@pytest.mark.parametrize(("status", "again"), [("error", True), ("skipped", True), ("success", False), ("partial success", False)])
+def test_on_run_end_leaves_the_failed_incrementals_for_dbt_retry(status: str, again: bool) -> None:
+    """`dbt retry` starts from the vars dbt saves after on-run-end, and by then the leases are gone."""
+    harness = _harness()
+    harness.vars_dict["_dbt_virtual_seeded"] = ["events"]
+    harness.vars_dict["_dbt_virtual_retry"] = []
+    _answers(harness, held=None)
+    harness.call_macro("flush_registry", [type("R", (), {"node": NODE, "status": status})()])
+    assert harness.vars_dict["_dbt_virtual_seeded"] == []
+    assert harness.vars_dict["_dbt_virtual_retry"] == (["events"] if again else [])

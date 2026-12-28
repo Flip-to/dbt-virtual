@@ -76,3 +76,24 @@ def test_the_cli_releases_the_lease_of_a_build_that_failed_in_on_run_start(make_
     assert cli.main(["--project-dir", str(proj.dir), "build", "--env", "staging"]) == 2
     assert len(released) == 1 and released[0][0][0].startswith("table:events__")
     assert proj.query("SELECT * FROM analytics_physical._locks") == []
+
+
+def test_dbt_retry_does_not_write_a_table_another_build_took_meanwhile(make_project, monkeypatch) -> None:  # noqa: F811
+    proj = make_project({"events": INCREMENTAL_V1.replace("select", "select error('stop') as e,", 1)})
+    monkeypatch.setenv("DBT_PROFILES_DIR", str(proj.dir))
+    assert cli.main(["--project-dir", str(proj.dir), "build", "--env", "staging"]) == 1
+    assert proj.query("SELECT * FROM analytics_physical._locks") == []
+    saved = json.loads((proj.dir / "target" / "run_results.json").read_text("utf-8"))["args"]["vars"]
+    assert (saved["_dbt_virtual_seeded"], saved["_dbt_virtual_retry"]) == ([], ["events"])
+
+    key = f"table:events__{saved['_dbt_virtual_fps']['events']}"
+    _write(proj, f"INSERT INTO analytics_physical._locks VALUES ('{key}', 'env:pr_a', "
+                 "now()::timestamp, now()::timestamp + INTERVAL 1 DAY)")  # fmt: skip
+    retried = proj.dbt("retry", expect_ok=False)
+    assert retried.returncode != 0
+    assert "another build is creating the same physical table" in retried.stdout
+
+    # The other build is gone: a retry of the fixed model builds and registers the table.
+    _write(proj, "DELETE FROM analytics_physical._locks")
+    assert "Invalid Input Error: stop" in proj.dbt("retry", expect_ok=False).stdout
+    assert proj.query("SELECT * FROM analytics_physical._locks") == []

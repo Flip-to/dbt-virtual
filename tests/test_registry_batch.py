@@ -202,7 +202,7 @@ def test_cli_build_is_compile_plus_one_build_with_hook_payloads(tmp_path: Path) 
     assert [c[0] for c in cmds] == ["compile", "build"]
     build_vars = _vars(cmds[1])
     assert build_vars["_dbt_virtual_reuse"] == {"orders_metrics": reuse_fp}
-    assert "_dbt_virtual_seed" not in build_vars
+    assert build_vars["_dbt_virtual_seeded"] == []
     assert build_vars["_dbt_virtual_snapshot"] is True
     assert build_vars["_dbt_virtual_release"] == "r1"
 
@@ -211,14 +211,14 @@ def test_cli_build_is_compile_plus_one_build_with_hook_payloads(tmp_path: Path) 
     )
     # Before the change: compile, run-operation (seed), build, run-operation (snapshot).
     assert [c[0] for c in seed_cmds] == ["compile", "build"]
-    assert _vars(seed_cmds[1])["_dbt_virtual_seed"] == ["orders_metrics"]
+    assert _vars(seed_cmds[1])["_dbt_virtual_seeded"] == []
 
 
 def test_cli_build_without_release_or_reuse_passes_no_hook_payloads(tmp_path: Path) -> None:
     cmds = _build_cmds(tmp_path, [], None)
     assert [c[0] for c in cmds] == ["compile", "build"]
     build_vars = _vars(cmds[1])
-    assert not {"_dbt_virtual_reuse", "_dbt_virtual_seed", "_dbt_virtual_snapshot"} & set(build_vars)
+    assert not {"_dbt_virtual_reuse", "_dbt_virtual_snapshot"} & set(build_vars)
 
 
 def test_cli_build_with_nothing_to_build_uses_one_run_operation(tmp_path: Path) -> None:
