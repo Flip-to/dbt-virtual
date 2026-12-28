@@ -25,6 +25,15 @@ pointers was not traced.
 
 A REUSE pointer from a `--empty` run cannot be promoted although its table is a full build.
 
+## Status 2026-12-28: reported symptom not seen at 0.2.3
+
+Probe with dbt-duckdb at `b17e1b2`: `pr_1` built `up` and `other` in full; `pr_2` then ran `build --release r2
+--state-file ...` with `DBT_EMPTY=true` and a changed `other`. The release rows were right (`up` = full, `other` =
+partial). The `pr_2` pointer of the reused `up` had `build_quality` NULL, not `partial`: the REUSE sync
+(`virtual_sync_reused_views`) does not write the column at all. Open question, not tested: a pointer that was
+`partial` and then becomes a REUSE of a full table may keep the old value, since the upsert does not reset it
+(`macros/adapters/dispatch.sql:619-642`). Promotion was not run in this probe.
+
 ## Fix
 
 A REUSE pointer keeps the `build_quality` of the release row of the reused table. Needs a test
