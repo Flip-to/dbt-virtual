@@ -283,16 +283,21 @@
       {%- do to_lease.update({phys_schema: []}) -%}
     {%- endif -%}
     {%- set identifier = dbt_virtual.node_attr(node, 'alias', dbt_virtual.node_attr(node, 'name', '')) -%}
-    {%- if identifier not in seed_info[phys_schema]['registered'] -%}
+    {#- `_dbt_virtual_seeded`: an earlier pass of this build (the seeding hook runs twice in a CLI build)
+        already leased and seeded it. -#}
+    {%- if identifier not in seed_info[phys_schema]['registered']
+          and dbt_virtual.node_attr(node, 'name', '') not in (var('_dbt_virtual_seeded', none) or []) -%}
       {%- do to_lease[phys_schema].append(identifier) -%}
     {%- endif -%}
   {%- endfor -%}
 
   {#- DECISION(build_leases_per_physical_table): lease the tables this run will create, then read the
       registry again: a build that held the lease has registered its table by the time it lets go. -#}
+  {%- set leased = [] -%}
   {%- for phys_schema, identifiers in to_lease.items() -%}
     {%- if (identifiers | length) > 0 and dbt_virtual.build_lease_minutes() > 0 -%}
-      {%- do dbt_virtual.acquire_build_leases(phys_schema, identifiers) -%}
+      {%- do dbt_virtual.acquire_build_leases(phys_schema, identifiers, leased) -%}
+      {%- do leased.append(phys_schema) -%}
       {%- do seed_info[phys_schema].update({'registered': dbt_virtual.registered_physical_tables(phys_schema)}) -%}
     {%- endif -%}
   {%- endfor -%}
@@ -313,8 +318,10 @@
       type='table'
     ) -%}
     {%- set existing_target = adapter.get_relation(database=target_rel.database, schema=target_rel.schema, identifier=target_rel.identifier) -%}
-    {%- if existing_target is none and target_rel.identifier in registered and target_rel.identifier in to_lease[phys_schema] -%}
-      {#- Another build finished it after dbt cached the schema listing: it is there, use it. -#}
+    {%- if existing_target is none and target_rel.identifier in registered
+          and adapter.get_columns_in_relation is defined
+          and (adapter.get_columns_in_relation(target_rel) | length) > 0 -%}
+      {#- Not in the schema listing dbt cached at the start, but there: another build finished it since. -#}
       {%- do adapter.cache_added(target_rel) -%}
       {%- set existing_target = target_rel -%}
     {%- endif -%}
@@ -398,6 +405,7 @@
     {%- endif -%}
   {%- endfor -%}
   {%- if (full_builds | length) > 0 -%}
+    {%- do dbt_virtual.release_leases_in(leased) -%}
     {%- do dbt_virtual.raise_companion_full_build(full_builds, env_name) -%}
   {%- endif -%}
   {{ return('') }}

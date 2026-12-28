@@ -125,7 +125,7 @@
   {%- do dbt_virtual.ensure_registry(location) -%}
   {%- do dbt_virtual.ensure_locks_unique_key(phys_schema, locks_rel) -%}
 
-  {%- do dbt_virtual.exec_sql_statement(dbt_virtual.lock_upsert_sql(locks_rel, env, owner, ttl_minutes)) -%}
+  {%- do dbt_virtual.exec_sql_statement(dbt_virtual.lock_upsert_sql(locks_rel, [env], owner, ttl_minutes)) -%}
 
   {%- set live_query -%}
     SELECT owner, expires_at

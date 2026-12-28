@@ -16,7 +16,7 @@ Item 1 of the ranked list in `docs/findings/20261228_ci_only_readiness_review.md
 |---|---|---|---|---|
 | Asked | Developer: Yuri Olive | a PR can delete a table another PR is using, with both jobs green | chat request: open the PRs, review, merge | 2026-12-28 |
 | Built | Agent: Claude (session 063ef052-160e-4993-bb03-b089ee12c219), approved by Yuri Olive | lease per physical table in _locks | Flip-to/dbt-virtual#46 | 2026-12-28 |
-| Proven | CI | L3: test_two_overlapping_builds_never_drop_each_others_table (real dbt-bigquery on the emulator) | pending: CI run | |
+| Proven | CI | two overlapping builds: the second is refused, the first keeps its table | L3: `test_two_overlapping_builds_never_drop_each_others_table`, real dbt-bigquery on the emulator, passed locally | 2026-12-28 |
 | Reviewed | pending | | pending | |
 | Shipped | pending | | pending | |
 | Verified | pending | | pending: first downstream use of a release with this fix | |

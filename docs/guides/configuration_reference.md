@@ -54,7 +54,7 @@ Always set the keys you rely on: `vars` are not deep-merged, so a `vars.dbt_virt
   2. **State registry tables** are stored:
      - `analytics_physical._environments` (active model/routine pointers per environment, with the object's custom schema in `schema_key`)
      - `analytics_physical._releases` (immutable release history and routine DDL templates for promotion & rollback)
-     - `analytics_physical._locks` (TTL-based concurrency leases per environment)
+     - `analytics_physical._locks` (TTL-based concurrency leases: one row per environment being promoted, and one `table:<physical table>` row per incremental table a build is creating)
      - `analytics_physical._intervals` (processed `[start_ts, end_ts]` backfill intervals per fingerprint)
   The registry is created the first time it is needed. A registry created before `schema_key` existed gets the column added (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS schema_key`) on the next run; rows without it mean "the environment's default schema".
 - **Best Practice**:
@@ -247,7 +247,8 @@ The same layout, run on DuckDB, is covered by `tests/test_dbt_duckdb_multi_schem
 - **Type**: `integer`
 - **Default**: `120`
 - **What it does**:
-  Before a run seeds or builds a new incremental table, it takes a lease on the physical table name in `_locks`. If another environment's build holds a live lease on the same table, the run fails in `on-run-start`, before anything is changed, and names that build. `on-run-end` removes the leases (`flush_registry`). A killed build leaves its lease until this many minutes have passed; the next build of the same environment, or `drop-env`, clears it at once. Set it above your longest build. `0` turns the leases off. See `docs/decisions/20261228_build_leases_per_physical_table.md`.
+  Before a run seeds or builds a new incremental table, it takes a lease on the physical table name in `_locks`. If another environment's build holds a live lease on the same table, the run fails in `on-run-start`, before it touches any of those tables, and names that build. `on-run-end` removes the leases (`flush_registry`). A killed build, or a plain `dbt build` (not `dbt-virtual build`) whose `on-run-start` failed on a warehouse error, leaves its lease until this many minutes have passed. It never blocks the next build of the same environment, which removes it when it ends if it built an incremental in that physical schema. `drop-env` removes it at once. Set it above your longest build. `0` turns the leases off. See `docs/decisions/20261228_build_leases_per_physical_table.md`.
+- **Requires** the package's `on-run-start` hook: either `"{{ dbt_virtual.seed_incremental_clones() }}"` or `"{{ dbt_virtual.on_run_start() }}"`. Without it, tables are leased only by a `dbt-virtual build` whose plan has `REUSE` or `SEED_INCREMENTAL` models.
 - **Does not cover**: `table` models (each build replaces the table with the same SQL), `--full-refresh`, and two builds of the same environment at once (serialize those with a CI concurrency group).
 
 ---

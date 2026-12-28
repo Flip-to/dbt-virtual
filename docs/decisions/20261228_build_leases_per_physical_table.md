@@ -25,7 +25,7 @@ live. All tables go in one conditional statement, with the read-back of
 `docs/decisions/20261105_lease_lock_single_statement_acquire.md`. Then it reads the registry again. on-run-end
 deletes the leases after the registry rows are written.
 
-- Another environment holds a live lease: the run fails before changing anything and names the holder.
+- Another environment holds a live lease: the run fails before it touches any table it wanted to create, and names the holder.
 - The table is registered by the time the lease is taken: it is used, not dropped.
 - Unregistered and leased by this run: a real leftover, dropped and seeded again as before.
 
@@ -40,14 +40,16 @@ cancelled run's lease.
 - Register a `building` row in `_environments` first: every reader of the registry (promote, gc, status) would have
   to learn to skip it.
 - Wait for the other build: Jinja has no sleep, and a waiting job costs CI minutes. The run fails and is retried.
-- Build into a private table and rename: BigQuery cannot rename a clone into an existing name in one step, and the
-  second build would still do all the work.
+- Build into a private table and rename: the second build would still do all the work. Whether BigQuery can
+  swap a clone into an existing name in one step was not verified.
 
 ## Impact
 
-- One `MERGE`, two `SELECT`s and one `DELETE` more per physical schema, only in runs that create a new incremental
-  table (the `DELETE` runs whenever a virtual incremental was built).
-- A build killed without on-run-end blocks other environments from the same new table until its lease ends.
+- Per physical schema, counted from the code and not timed: one `MERGE` and two `SELECT`s in runs that create a new
+  incremental table, and one `DELETE` in every run that builds a virtual incremental (it also clears what a killed
+  build of the same environment left).
+- A build killed without on-run-end, or a plain `dbt build` stopped by a warehouse error in on-run-start (the CLI
+  releases on dbt's exit code 2), blocks other environments from the same new table until its lease ends.
 - Not covered: `--full-refresh`, `table` models, two builds of one environment at once.
 
 ## Who

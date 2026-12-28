@@ -3,8 +3,11 @@ filling is told apart from a leftover (`docs/decisions/20261228_build_leases_per
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 
+from dbt_virtual.cli import _run_build
 from tests.test_macros_execution import MacroTestHarness
 
 TABLE = "events__newfp"
@@ -25,20 +28,22 @@ def _harness(adapter: str = "bigquery", **cfg) -> MacroTestHarness:
     return harness
 
 
-def _answers(harness: MacroTestHarness, held: list[tuple], registered_after: list[tuple] | None = None) -> None:
+def _answers(harness: MacroTestHarness, held: list[tuple] | None, registered_after: list[tuple] | None = None) -> None:
     """Answers per query text, so the test does not depend on how many queries the macro sends."""
     state = {"leased": False}
 
     def run(sql: str):
         if "MERGE INTO" in sql and "table:" in sql:
             state["leased"] = True
-        if "owner <>" in sql:
-            return held, ["environment", "owner", "expires_at"]
+        if "SELECT environment, owner, expires_at" in sql:
+            rows = [(f"table:{TABLE}", "env:pr_b", "later")] if held is None else held
+            return rows, ["environment", "owner", "expires_at"]
         if "SELECT DISTINCT physical_identifier" in sql and state["leased"]:
             return registered_after or [], ["physical_identifier"]
         return [], []
 
     harness.query_executor = run
+    harness.existing_relations.add(("test_proj", "analytics_physical", "_locks"))
 
 
 def test_a_table_leased_by_another_build_is_not_dropped() -> None:
@@ -49,12 +54,21 @@ def test_a_table_leased_by_another_build_is_not_dropped() -> None:
     assert not any("DROP TABLE" in q for q in harness.executed_queries)
     # It gives back what it took, and only its own leases.
     deletes = [q for q in harness.executed_queries if q.startswith("DELETE FROM")]
-    assert len(deletes) == 1 and "owner = 'env:pr_b'" in deletes[0] and f"'table:{TABLE}'" in deletes[0]
+    assert len(deletes) == 1 and "owner = 'env:pr_b'" in deletes[0] and "LIKE 'table:%'" in deletes[0]
+
+
+def test_a_lease_that_neither_build_holds_is_a_conflict() -> None:
+    """The holder let go between the upsert (which then wrote nothing) and the read-back."""
+    harness = _harness()
+    _answers(harness, held=[])
+    with pytest.raises(Exception, match="another build is creating.*held by a build that just ended"):
+        harness.call_macro("seed_incremental_clones", model_names=["events"])
+    assert not any("DROP TABLE" in q for q in harness.executed_queries)
 
 
 def test_a_leftover_is_leased_before_it_is_dropped() -> None:
     harness = _harness()
-    _answers(harness, held=[])
+    _answers(harness, held=None)
     harness.call_macro("seed_incremental_clones", model_names=["events"])
     queries = harness.executed_queries
     lease = next(i for i, q in enumerate(queries) if "MERGE INTO" in q and f"'table:{TABLE}'" in q)
@@ -64,17 +78,35 @@ def test_a_leftover_is_leased_before_it_is_dropped() -> None:
 
 def test_a_table_registered_while_waiting_for_the_lease_is_kept() -> None:
     harness = _harness()
-    _answers(harness, held=[], registered_after=[(f"analytics_physical.{TABLE}",)])
+    _answers(harness, held=None, registered_after=[(f"analytics_physical.{TABLE}",)])
     harness.call_macro("seed_incremental_clones", model_names=["events"])
     assert not any("DROP TABLE" in q for q in harness.executed_queries)
 
 
-def test_a_table_finished_after_dbt_cached_the_schema_is_added_to_the_cache() -> None:
+@pytest.mark.parametrize("registered_first", [False, True], ids=["during the lease", "before the first read"])
+@pytest.mark.parametrize("still_there", [True, False])
+def test_a_registered_table_missing_from_dbts_cache_is_looked_up(registered_first: bool, still_there: bool) -> None:
+    """Another build finished it after dbt listed the schema; a table that was dropped stays unknown."""
     harness = _harness()
     harness.existing_relations.discard(("test_proj", "analytics_physical", TABLE))
-    _answers(harness, held=[], registered_after=[(f"analytics_physical.{TABLE}",)])
+    harness.adapter_extras["get_columns_in_relation"] = lambda rel: ["id"] if still_there else []
+    _answers(harness, held=None, registered_after=[(f"analytics_physical.{TABLE}",)])
+    if registered_first:
+        answer = harness.query_executor
+        harness.query_executor = lambda sql: (
+            ([(f"analytics_physical.{TABLE}",)], ["physical_identifier"])
+            if "SELECT DISTINCT physical_identifier" in sql else answer(sql)
+        )
     harness.call_macro("seed_incremental_clones", model_names=["events"])
-    assert TABLE in [r.identifier for r in harness.cache_added_relations]
+    assert (TABLE in [r.identifier for r in harness.cache_added_relations]) is still_there
+
+
+def test_a_table_seeded_earlier_in_the_same_build_is_not_leased_again() -> None:
+    harness = _harness()
+    harness.vars_dict["_dbt_virtual_seeded"] = ["events"]
+    _answers(harness, held=None)
+    harness.call_macro("seed_incremental_clones", model_names=["events"])
+    assert not any("table:" in q or "DROP TABLE" in q for q in harness.executed_queries)
 
 
 def test_zero_minutes_turns_the_leases_off() -> None:
@@ -86,7 +118,7 @@ def test_zero_minutes_turns_the_leases_off() -> None:
 
 @pytest.mark.parametrize("adapter", ["bigquery", "snowflake", "databricks", "duckdb", "postgres"])
 def test_many_tables_are_leased_in_one_statement(adapter: str) -> None:
-    sql = _harness(adapter).call_macro("build_lease_upsert_sql", "x._locks", ["table:a", "table:b"], "env:pr_b", 30)
+    sql = _harness(adapter).call_macro("lock_upsert_sql", "x._locks", ["table:a", "table:b"], "env:pr_b", 30)
     assert "'table:a'" in sql and "'table:b'" in sql
     if adapter in ("duckdb", "postgres"):
         assert sql.count("INSERT INTO") == 1 and "ON CONFLICT (environment)" in sql
@@ -100,6 +132,9 @@ def test_leases_are_released_after_the_registry_rows_are_written() -> None:
     harness = _harness(environment="pr_b", registry_write_mode="batch")
     harness.existing_relations.add(("test_proj", "analytics_physical", "_locks"))
     node = {**NODE, "compiled_code": "select 1"}
+    # `skipped` has no result: dbt leaves out what `--fail-fast` never started.
+    skipped = {**NODE, "unique_id": "model.pkg.skipped", "name": "skipped", "schema": "analytics_physical"}
+    harness.graph = {"nodes": {"model.pkg.events": node, "model.pkg.skipped": skipped}}
     harness.call_macro("flush_registry", [type("R", (), {"node": node, "status": "success"})()])
     queries = harness.executed_queries
     pointer = max(i for i, q in enumerate(queries) if "_environments" in q)
@@ -112,3 +147,25 @@ def test_drop_env_removes_the_leases_of_a_killed_build() -> None:
     harness.existing_relations.add(("test_proj", "analytics_physical", "_locks"))
     harness.call_macro("virtual_drop_env", "pr_a")
     assert any("_locks" in q and "owner = 'env:pr_a'" in q and "LIKE 'table:%'" in q for q in harness.executed_queries)
+
+
+def test_a_run_that_built_nothing_still_releases_its_leases() -> None:
+    harness = _harness(registry_write_mode="batch")
+    harness.existing_relations.add(("test_proj", "analytics_physical", "_locks"))
+    harness.call_macro("flush_registry", [])
+    assert any(q.startswith("DELETE FROM") and "owner = 'env:pr_b'" in q for q in harness.executed_queries)
+
+
+@pytest.mark.parametrize(("rc", "released"), [(0, False), (1, False), (2, True)])
+def test_the_cli_releases_the_leases_when_dbt_stops_before_on_run_end(tmp_path, rc: int, released: bool) -> None:
+    calls: list[list[str]] = []
+
+    def fake(args: list[str], _dir) -> int:
+        calls.append(args)
+        return rc if args[0] == "build" else 0
+
+    with patch("dbt_virtual.cli._run_dbt", side_effect=fake):
+        assert _run_build(["build", "--target", "ci"], tmp_path, env="pr_b", dbt_vars={}) == rc
+    ops = [c for c in calls if "virtual_release_build_leases" in c]
+    assert bool(ops) is released
+    assert not released or (ops[0][ops[0].index("--target") + 1] == "ci" and '{"env": "pr_b"}' in ops[0])

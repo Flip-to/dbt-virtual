@@ -156,6 +156,11 @@ class MacroTestHarness:
             if self.query_executor is not None:
                 rows, column_names = self.query_executor(sql)
                 return FakeResult(rows, column_names)
+            if "table:" in sql and "SELECT environment, owner, expires_at" in sql:
+                # Build leases: nobody else holds one, so every key asked for is this environment's.
+                env = self.vars_dict.get("dbt_virtual", {}).get("environment") or self.target["name"]
+                keys = re.findall(r"'(table:[^']+)'", sql)
+                return FakeResult([(k, f"env:{env}", "later") for k in keys], ["environment", "owner", "expires_at"])
             if self.query_responses:
                 return self.query_responses.pop(0)
             # Routine existence checks see routines whose CREATE statement already ran, like a warehouse.

@@ -252,11 +252,11 @@
 {% macro flush_registry(results=none) -%}
   {#- `on-run-end` hook: registers what this run built, then releases its table leases (in this order: a
       build waiting for a lease must find the registry rows). -#}
-  {%- do dbt_virtual.flush_registry_rows(results) -%}
   {%- if execute and results is not none
         and (flags.WHICH is not defined or flags.WHICH in ['run', 'build', 'retry'])
         and dbt_virtual.get_config().get('enabled', true) -%}
-    {%- do dbt_virtual.release_build_leases(results) -%}
+    {%- do dbt_virtual.flush_registry_rows(results) -%}
+    {%- do dbt_virtual.release_build_leases() -%}
   {%- endif -%}
   {{ return('') }}
 {%- endmacro %}
@@ -271,15 +271,6 @@
     the release with the objects this run did not build (`virtual_snapshot_release`).
     No-op for `dbt compile`/`dbt test` and when `registry_write_mode` is `per_model`.
   -#}
-  {%- if not execute or results is none -%}
-    {{ return('') }}
-  {%- endif -%}
-  {%- if flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry'] -%}
-    {{ return('') }}
-  {%- endif -%}
-  {%- if not dbt_virtual.get_config().get('enabled', true) -%}
-    {{ return('') }}
-  {%- endif -%}
   {#- Companion state is repaired in both registry write modes. -#}
   {%- do dbt_virtual.companion_repair_failed(results, dbt_virtual.get_current_env()) -%}
   {%- if dbt_virtual.registry_write_mode() != 'batch' -%}
@@ -315,21 +306,21 @@
 
 {% macro run_start() -%}
   {#-
-    `on-run-start` hook for `dbt-virtual build`: syncs the views of REUSE models (`_dbt_virtual_reuse`,
-    `{name: fingerprint}`) and clones the base tables of SEED_INCREMENTAL models (`_dbt_virtual_seed`,
-    a list of model names) so the CLI needs no separate `dbt run-operation` (each one parses the project).
+    `on-run-start` hook for `dbt-virtual build`: clones the base tables of the selected new
+    incremental models (when the plan has SEED_INCREMENTAL models, `_dbt_virtual_seed`) and syncs the views of REUSE models
+    (`_dbt_virtual_reuse`, `{name: fingerprint}`) so the CLI needs no separate `dbt run-operation` (each one parses the project).
     No-op unless those vars are set.
   -#}
   {%- if not execute or (flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry']) -%}
     {{ return('') }}
   {%- endif -%}
+  {#- Seeding first, for every selected incremental and not only the planned ones: it stops the run when another build holds a table, before any view is re-pointed. -#}
   {%- set reuse = var('_dbt_virtual_reuse', {}) -%}
+  {%- if reuse or var('_dbt_virtual_seed', []) -%}
+    {%- do dbt_virtual.seed_incremental_clones() -%}
+  {%- endif -%}
   {%- if reuse -%}
     {%- do dbt_virtual.virtual_sync_reused_views(env=dbt_virtual.get_current_env(), release_id=var('_dbt_virtual_release', ''), models_json=reuse) -%}
-  {%- endif -%}
-  {%- set seed = var('_dbt_virtual_seed', []) -%}
-  {%- if seed -%}
-    {%- do dbt_virtual.seed_incremental_clones(model_names=seed) -%}
   {%- endif -%}
   {{ return('') }}
 {%- endmacro %}

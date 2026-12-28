@@ -568,6 +568,7 @@ def cmd_build(ns: argparse.Namespace) -> int:
         dbt_vars["_dbt_virtual_reuse"] = reused_models
     if seed_names:
         dbt_vars["_dbt_virtual_seed"] = seed_names
+    if reused_models or seed_names:
         # The seeding hook appends every model it clones, so a later hook of the same invocation
         # does not mistake that clone for the leftover of a failed run.
         dbt_vars["_dbt_virtual_seeded"] = []
@@ -629,7 +630,25 @@ def cmd_build(ns: argparse.Namespace) -> int:
     build_args.extend(["--select", " ".join(models_to_build)])
     if ns.full_refresh:
         build_args.append("--full-refresh")
-    return _run_dbt(build_args, project_dir)
+    return _run_build(build_args, project_dir, env=ns.env, dbt_vars=dbt_vars)
+
+
+def _run_build(
+    build_args: list[str], project_dir: Path, *, env: str, dbt_vars: dict[str, object]
+) -> int:
+    """Run `dbt build`. When dbt stops before on-run-end (exit code 2, e.g. a failed on-run-start hook),
+    release the table leases it took: they would block other environments until they expire."""
+    rc = _run_dbt(build_args, project_dir)
+    if rc == 2:
+        target = build_args[build_args.index("--target") + 1]
+        _run_dbt(
+            [
+                "run-operation", "virtual_release_build_leases", "--target", target,
+                "--args", json.dumps({"env": env}), "--vars", json.dumps(dbt_vars),
+            ],
+            project_dir,
+        )  # fmt: skip
+    return rc
 
 
 def _selected_model_names(
@@ -762,7 +781,7 @@ def cmd_run(ns: argparse.Namespace) -> int:
     ]
     if ns.full_refresh:
         build_args.append("--full-refresh")
-    return _run_dbt(build_args, project_dir)
+    return _run_build(build_args, project_dir, env=ns.env, dbt_vars=dbt_vars)
 
 
 def cmd_promote(ns: argparse.Namespace) -> int:

@@ -20,61 +20,11 @@
 {%- endmacro %}
 
 
-{% macro build_lease_upsert_sql(locks_rel, keys, owner, ttl_minutes) -%}
-  {#- `lock_upsert_sql` for several keys in one statement: writes or refreshes `owner`'s lease on each key
-      unless another owner's lease on it is live. -#}
-  {{ return(adapter.dispatch('build_lease_upsert_sql', 'dbt_virtual')(locks_rel, keys, owner, ttl_minutes)) }}
-{%- endmacro %}
-
-{% macro default__build_lease_upsert_sql(locks_rel, keys, owner, ttl_minutes) -%}
-  INSERT INTO {{ locks_rel }} AS l (environment, owner, acquired_at, expires_at)
-  VALUES
-  {%- for key in keys %}
-    ({{ dbt_virtual.sql_string_literal(key) }}, {{ dbt_virtual.sql_string_literal(owner) }}, {{ dbt_virtual.current_timestamp_sql() }}, {{ dbt_virtual.timestamp_add_minutes_sql(ttl_minutes) }}){{ ',' if not loop.last }}
-  {%- endfor %}
-  ON CONFLICT (environment) DO UPDATE
-    SET owner = EXCLUDED.owner, acquired_at = EXCLUDED.acquired_at, expires_at = EXCLUDED.expires_at
-    WHERE l.owner = EXCLUDED.owner OR l.expires_at <= EXCLUDED.acquired_at
-{%- endmacro %}
-
-{% macro build_lease_merge_sql(locks_rel, keys, owner, ttl_minutes) -%}
-  MERGE INTO {{ locks_rel }} AS t
-  USING (
-  {%- for key in keys %}
-    {{ 'UNION ALL ' if not loop.first }}SELECT {{ dbt_virtual.sql_string_literal(key) }} AS environment, {{ dbt_virtual.sql_string_literal(owner) }} AS owner,
-           {{ dbt_virtual.current_timestamp_sql() }} AS acquired_at,
-           {{ dbt_virtual.timestamp_add_minutes_sql(ttl_minutes) }} AS expires_at
-  {%- endfor %}
-  ) AS s
-  ON t.environment = s.environment
-  WHEN MATCHED AND (t.owner = s.owner OR t.expires_at <= s.acquired_at) THEN
-    UPDATE SET owner = s.owner, acquired_at = s.acquired_at, expires_at = s.expires_at
-  WHEN NOT MATCHED THEN
-    INSERT (environment, owner, acquired_at, expires_at)
-    VALUES (s.environment, s.owner, s.acquired_at, s.expires_at)
-{%- endmacro %}
-
-{% macro bigquery__build_lease_upsert_sql(locks_rel, keys, owner, ttl_minutes) -%}
-  {{ return(dbt_virtual.build_lease_merge_sql(locks_rel, keys, owner, ttl_minutes)) }}
-{%- endmacro %}
-
-{% macro snowflake__build_lease_upsert_sql(locks_rel, keys, owner, ttl_minutes) -%}
-  {#- TECH_DEBT(snowflake_lock_not_constraint_enforced): as `lock_upsert_sql`. -#}
-  {{ return(dbt_virtual.build_lease_merge_sql(locks_rel, keys, owner, ttl_minutes)) }}
-{%- endmacro %}
-
-{% macro databricks__build_lease_upsert_sql(locks_rel, keys, owner, ttl_minutes) -%}
-  {{ return(dbt_virtual.build_lease_merge_sql(locks_rel, keys, owner, ttl_minutes)) }}
-{%- endmacro %}
-
-
-{% macro acquire_build_leases(phys_schema, identifiers) -%}
-  {#- Leases `identifiers` (physical table names in `phys_schema`) or stops the run, naming the other build.
+{% macro acquire_build_leases(phys_schema, identifiers, leased_schemas=[]) -%}
+  {#- Leases `identifiers` (physical table names in `phys_schema`) or stops the run, naming the other build
+      (then it also releases what this run leased in `leased_schemas`).
       Same two steps as `virtual_acquire_lock`: one conditional write, then read the live leases back. -#}
   {%- set ttl = dbt_virtual.build_lease_minutes() -%}
-  {%- if ttl <= 0 or (identifiers | length) == 0 -%}
-    {{ return('') }}
-  {%- endif -%}
   {%- set owner = dbt_virtual.build_lease_owner() -%}
   {%- set locks_rel = dbt_virtual.registry_relation(phys_schema, '_locks') -%}
   {%- set keys = [] -%}
@@ -88,30 +38,36 @@
     {#- Created earlier in this run, after dbt cached the schema: `delete_build_leases` looks it up. -#}
     {%- do adapter.cache_added(api.Relation.create(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_locks', type='table')) -%}
   {%- endif -%}
-  {%- do dbt_virtual.exec_sql_statement(dbt_virtual.build_lease_upsert_sql(locks_rel, keys, owner, ttl)) -%}
-  {%- set held_query -%}
+  {%- do dbt_virtual.exec_sql_statement(dbt_virtual.lock_upsert_sql(locks_rel, keys, owner, ttl)) -%}
+  {%- set live_query -%}
     SELECT environment, owner, expires_at
     FROM {{ locks_rel }}
     WHERE environment IN ({{ literals | join(', ') }})
-      AND owner <> {{ dbt_virtual.sql_string_literal(owner) }}
       AND expires_at > {{ dbt_virtual.current_timestamp_sql() }}
     ORDER BY environment
   {%- endset -%}
-  {%- set held = run_query(held_query) -%}
+  {%- set live = run_query(live_query) -%}
+  {%- set mine = [] -%}
   {%- set conflicts = [] -%}
-  {%- if held -%}
-    {%- for row in held.rows -%}
-      {%- do conflicts.append(row[0][6:] ~ " (" ~ row[1] ~ ", until " ~ row[2] ~ ")") -%}
+  {%- if live -%}
+    {%- for row in live.rows -%}
+      {%- if row[1] == owner -%}
+        {%- do mine.append(row[0]) -%}
+      {%- else -%}
+        {%- do conflicts.append(row[0][6:] ~ " (" ~ row[1] ~ ", until " ~ row[2] ~ ")") -%}
+      {%- endif -%}
     {%- endfor -%}
   {%- endif -%}
+  {%- for key in keys if key not in mine and (conflicts | length) == 0 -%}
+    {#- The other build let go between the two statements, so neither holds it now. -#}
+    {%- do conflicts.append(key[6:] ~ " (held by a build that just ended)") -%}
+  {%- endfor -%}
   {%- if (conflicts | length) > 0 -%}
-    {%- do dbt_virtual.exec_sql_statement(
-      "DELETE FROM " ~ locks_rel ~ " WHERE owner = " ~ dbt_virtual.sql_string_literal(owner)
-      ~ " AND environment IN (" ~ (literals | join(', ')) ~ ")"
-    ) -%}
+    {#- on-run-end does not run after an on-run-start error: give back every lease of this run here. -#}
+    {%- do dbt_virtual.release_leases_in(leased_schemas + [phys_schema]) -%}
     {{ exceptions.raise_compiler_error(
       "dbt-virtual: another build is creating the same physical table(s) in " ~ phys_schema ~ ": "
-      ~ (conflicts | join(', ')) ~ ". Nothing was changed. Run again when it finishes: the table is then "
+      ~ (conflicts | join(', ')) ~ ". None of them was touched. Run again when it finishes: the table is then "
       ~ "reused. If that build was killed, its lease ends at the time shown (vars.dbt_virtual.build_lease_minutes)."
     ) }}
   {%- endif -%}
@@ -130,25 +86,36 @@
 {%- endmacro %}
 
 
-{% macro release_build_leases(results) -%}
-  {#- on-run-end: the registry rows are written, so the leases of this run are no longer needed. Runs that
-      had no virtual incremental model took none and send no statement. -#}
-  {%- if dbt_virtual.build_lease_minutes() <= 0 -%}
-    {{ return('') }}
+{% macro release_leases_in(phys_schemas) -%}
+  {%- if dbt_virtual.build_lease_minutes() > 0 -%}
+    {%- for phys_schema in phys_schemas | unique -%}
+      {%- do dbt_virtual.delete_build_leases(phys_schema, dbt_virtual.get_current_env()) -%}
+    {%- endfor -%}
   {%- endif -%}
+{%- endmacro %}
+
+
+{% macro release_build_leases() -%}
+  {#- on-run-end: the registry rows are written, so the leases of this run are no longer needed. The schemas
+      come from the selection, not from `results`: dbt leaves the nodes it never started out of those. A run
+      with a virtual incremental model sends the DELETE even when it leased nothing: it also clears what a
+      killed build of the same environment left. -#}
   {%- set schemas = [] -%}
-  {%- for r in results -%}
-    {%- set node = r.node -%}
-    {%- if (dbt_virtual.node_attr(node, 'resource_type', '') | string) == 'model'
-          and (dbt_virtual.node_attr(dbt_virtual.node_attr(node, 'config', {}), 'materialized', '') | string) == 'incremental'
-          and dbt_virtual.is_virtual_node(node) -%}
-      {%- set phys_schema = dbt_virtual.physical_schema_for_node(node) -%}
-      {%- if phys_schema not in schemas -%}
-        {%- do schemas.append(phys_schema) -%}
-      {%- endif -%}
+  {%- set nodes = graph.nodes.values() if (graph is defined and graph.nodes is defined) else [] -%}
+  {%- for node in nodes -%}
+    {%- if dbt_virtual.is_virtual_node(node)
+          and dbt_virtual.node_attr(dbt_virtual.node_attr(node, 'config', {}), 'materialized', '') == 'incremental'
+          and (selected_resources is not defined or dbt_virtual.node_attr(node, 'unique_id', '') in selected_resources) -%}
+      {%- do schemas.append(dbt_virtual.physical_schema_for_node(node)) -%}
     {%- endif -%}
   {%- endfor -%}
-  {%- for phys_schema in schemas -%}
-    {%- do dbt_virtual.delete_build_leases(phys_schema, dbt_virtual.get_current_env()) -%}
+  {%- do dbt_virtual.release_leases_in(schemas) -%}
+{%- endmacro %}
+
+
+{% macro virtual_release_build_leases(env) -%}
+  {#- run-operation: the CLI calls it when dbt stopped before on-run-end (exit code 2). -#}
+  {%- for phys_schema in dbt_virtual.physical_schemas() -%}
+    {%- do dbt_virtual.delete_build_leases(phys_schema, env) -%}
   {%- endfor -%}
 {%- endmacro %}
