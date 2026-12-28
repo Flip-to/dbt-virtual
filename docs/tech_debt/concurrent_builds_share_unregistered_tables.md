@@ -1,6 +1,6 @@
 ---
 status: paid
-paid_by: Flip-to/dbt-virtual#45
+paid_by: Flip-to/dbt-virtual#46
 area: lifecycle
 impact: high
 effort: m
