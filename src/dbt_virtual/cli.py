@@ -637,6 +637,9 @@ def cmd_build(ns: argparse.Namespace) -> int:
     build_args.extend(["--select", " ".join(models_to_build)])
     if ns.full_refresh:
         build_args.append("--full-refresh")
+    if ns.exclude:
+        # `dbt ls` above resolves models only: dbt also has to leave out the excluded tests.
+        build_args.extend(["--exclude", *ns.exclude])
     if ns.indirect_selection:
         build_args.extend(["--indirect-selection", ns.indirect_selection])
     if ns.fail_fast:
@@ -1232,16 +1235,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--fail-fast", action="store_true", help="Pass --fail-fast to dbt build.")
     for p in (p_plan, p_build):
         p.add_argument(
-            "--defer", action="store_true", help="Pass --defer to every dbt call (compile, ls, build)."
+            "--defer", action="store_true", help="Pass --defer to dbt compile, ls and build."
         )
         p.add_argument(
             "--state",
             default=None,
-            help="Pass --state <dir> to every dbt call, for --defer and state: selectors. "
+            help="Pass --state <dir> to dbt compile, ls and build, for --defer and state: selectors. "
             "A relative path starts at the project directory.",
         )
         p.add_argument(
-            "--defer-state", default=None, help="Pass --defer-state <dir> to every dbt call."
+            "--defer-state", default=None, help="Pass --defer-state <dir> to dbt compile, ls and build."
         )
     p_build.set_defaults(func=cmd_build)
 

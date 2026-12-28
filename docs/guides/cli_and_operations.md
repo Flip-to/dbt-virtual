@@ -60,9 +60,9 @@ If nothing needs building, there is no `dbt build`: `dbt run-operation virtual_f
 | `--release` | `""` | Release identifier recorded in `_releases` and `_environments`. |
 | `--state-file` | `None` | Warehouse state from `dbt-virtual status --output`, used to skip `REUSE` models. |
 | `--select` | `None` | dbt `--select` expression that narrows the plan: only planned models it matches are built. State selectors (`state:modified+`) work with `--state`. |
-| `--exclude` | none | Repeatable. dbt `--exclude` expression, removed from the plan the same way. |
-| `--defer` | `False` | Passed to every dbt call (`compile`, `ls`, `build`). An unselected parent is read from the deferred environment or, when any environment has already built its current version, from the shared physical table. |
-| `--state <dir>`, `--defer-state <dir>` | `None` | Passed to every dbt call. A relative path starts at the project directory. |
+| `--exclude` | none | Repeatable. dbt `--exclude` expression, removed from the plan the same way and passed to `dbt build`, so it can also leave out tests. |
+| `--defer` | `False` | Passed to `dbt compile`, `ls` and `build`. An unselected parent is read from the shared physical table when any environment has finished a full build of its current version, through this environment's view when that view shows the same table, and otherwise from the relation the `--state` manifest names. A table that is still being built, or was built over a window or with `--empty`, is not read. `dbt retry` does not defer this way: run `build` again. |
+| `--state <dir>`, `--defer-state <dir>` | `None` | Passed to `dbt compile`, `ls` and `build`. A relative path starts at the project directory. |
 | `--indirect-selection` | dbt's default | Passed to `dbt build`. |
 | `--fail-fast` | `False` | Passed to `dbt build`. |
 | `--full-refresh` | `False` | Plan every table/incremental model as `FULL_BUILD` and pass `--full-refresh` to dbt. |

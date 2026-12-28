@@ -783,13 +783,16 @@ def test_cli_build_target_vars_and_defer_are_separate_from_env(tmp_path: Path) -
             [
                 "--project-dir", str(tmp_path), "build", "--env", "pr_42", "--target", "ci",
                 "--vars", json.dumps({"enable_prod_hooks": False, "_dbt_virtual_env": "spoofed"}),
-                "--defer", "--state", "/tmp/prodstate", "--skip-compile",
+                "--defer", "--state", "/tmp/prodstate", "--defer-state", "/tmp/deferstate", "--skip-compile",
+                "--indirect-selection", "cautious", "--fail-fast",
             ]
         )
     assert rc == 0
     build_cmd = next(cmd for cmd in recorded if cmd[0] == "build")
     assert build_cmd[build_cmd.index("--target") + 1] == "ci"
     assert "--defer" in build_cmd and build_cmd[build_cmd.index("--state") + 1] == "/tmp/prodstate"
+    assert build_cmd[build_cmd.index("--defer-state") + 1] == "/tmp/deferstate"
+    assert build_cmd[build_cmd.index("--indirect-selection") + 1] == "cautious" and "--fail-fast" in build_cmd
     build_vars = json.loads(build_cmd[build_cmd.index("--vars") + 1])
     assert build_vars["enable_prod_hooks"] is False
     # dbt-virtual's own vars cannot be overridden by --vars.

@@ -1281,31 +1281,46 @@ def test_databricks_logs_an_experimental_warning_and_other_adapters_do_not() -> 
 
 
 @pytest.mark.parametrize(
-    ("change", "deferred"),
+    ("change", "expected"),
     [
-        ({}, True),
-        ({"invocation_args_dict": {"defer": False}}, False),
-        ({"selected_resources": ["model.p.up"]}, False),
-        ({"reuse": {"up": "fp1"}}, False),
-        ({"view": True}, False),
+        ({}, "shared"),
+        ({"defer": False}, "view"),
+        ({"selected": "model.p.up"}, "view"),
+        ({"selected": "model.p.up", "which": "compile"}, "shared"),
+        ({"reuse": {"up": "abcdef123456"}}, "view"),
+        ({"pointer": "up__abcdef123456"}, "view"),
+        ({"pointer": "up__000000000000"}, "shared"),
+        ({"quality": "partial"}, "state"),
+        ({"quality": None}, "state"),
+        ({"quality": "partial", "pointer": "up__abcdef123456"}, "view"),
     ],
-    ids=["no view here", "no --defer", "parent is built", "parent is REUSE", "view exists"],
-)
-def test_a_deferred_parent_without_a_view_is_read_from_its_physical_table(change: dict, deferred: bool) -> None:
+    ids=["other env built it", "no --defer", "parent is built", "compile selects all", "parent is REUSE", "own view",
+         "own view is older", "partial", "not registered", "own partial view"],
+)  # fmt: skip
+def test_where_a_deferred_parent_is_read(change: dict, expected: str) -> None:
     harness = _bq_harness()
     up = {"unique_id": "model.p.up", "name": "up", "resource_type": "model", "database": "test_proj",
           "schema": "analytics_physical", "alias": "up__abcdef123456",
+          "defer_relation": {"database": "test_proj", "schema": "analytics", "alias": "up"},
           "config": {"materialized": "table", "virtual_env": True}}  # fmt: skip
     harness.graph = {"nodes": {"model.p.up": up}}
     harness.vars_dict["_dbt_virtual_env"] = "pr_9"
     harness.vars_dict["_dbt_virtual_reuse"] = change.get("reuse", {})
+    harness.flags.WHICH = change.get("which", "build")
     harness.context_extras = {
-        "selected_resources": change.get("selected_resources", ["model.p.down"]),
-        "invocation_args_dict": change.get("invocation_args_dict", {"defer": True}),
+        "selected_resources": [change.get("selected", "model.p.down")],
+        "invocation_args_dict": {"defer": change.get("defer", True)},
     }
+    harness.existing_relations.add(("test_proj", "analytics_physical", "_environments"))
+    table = "analytics_physical.up__abcdef123456"
+    quality = change.get("quality", "full")
+    pointer = change.get("pointer")
+    harness.query_responses = [
+        FakeResult([(table, quality, "t")] if quality else []),
+        FakeResult([("up", f"analytics_physical.{pointer}")] if pointer else []),
+    ]
     env_schema = harness.call_macro("get_env_schema")
-    if change.get("view"):
-        harness.existing_relations.add(("test_proj", env_schema, "up"))
-    resolved = str(harness.call_macro("virtual_ref", "up"))
-    assert ("analytics_physical" in resolved) is deferred
-    assert (env_schema in resolved) is not deferred
+    where = {"shared": "`analytics_physical`.`up__abcdef123456`", "state": "`analytics`.`up`", "view": f"`{env_schema}`.`up`"}
+    for _ in range(2):  # the second ref() reads the registry from `graph`
+        assert where[expected] in str(harness.call_macro("virtual_ref", "up"))
+    assert len(harness.executed_queries) in (0, 2)

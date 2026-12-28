@@ -412,21 +412,7 @@
   {%- endif -%}
 
   {#- Tables whose latest registration is a windowed / `--empty` build: never reuse or clone them. -#}
-  {%- set quality_query -%}
-    SELECT physical_identifier, build_quality, ts FROM (
-      SELECT physical_identifier, build_quality, updated_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments') }} WHERE resource_type = 'model'
-      UNION ALL
-      SELECT physical_identifier, build_quality, created_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_releases') }} WHERE resource_type = 'model'
-    ) AS q
-    ORDER BY ts ASC
-  {%- endset -%}
-  {%- set quality_rows = run_query(quality_query) if registry_exists else none -%}
-  {%- set latest_quality = {} -%}
-  {%- if quality_rows -%}
-    {%- for r in quality_rows.rows -%}
-      {%- do latest_quality.update({r[0].split('.')[-1]: r[1]}) -%}
-    {%- endfor -%}
-  {%- endif -%}
+  {%- set latest_quality = dbt_virtual.physical_table_quality(phys_schema) if registry_exists else {} -%}
   {%- set partial_tables = [] -%}
   {%- for tbl, quality in latest_quality.items() -%}
     {%- if quality == 'partial' -%}

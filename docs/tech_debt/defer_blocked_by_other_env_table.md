@@ -17,9 +17,15 @@ deferring. `virtual_ref` then routes the ref to this environment's view, which n
 
 ## Resolution (2026-12-28)
 
-Under `--defer`, `virtual_ref` reads the shared physical table when the parent is not selected and this environment
-has no view of it (`is_deferred_without_view`, `macros/routing/virtual_routing.sql`). Its fingerprint is the one the
-project compiles to, so the data is that of the current code. Both orders are tested with real dbt on DuckDB
+Under `--defer`, a parent that is not selected is read (`deferred_parent_relation`,
+`macros/routing/virtual_routing.sql`):
+
+1. through this environment's view, when it points at the table dbt resolved;
+2. else from that shared physical table, when a finished full build registered it;
+3. else from the relation the `--state` manifest names, or the model stops with an error when there is none.
+
+The table dbt resolves is the version this project compiles to when some environment built it, and otherwise the one
+the state names, which can be older. Both orders are tested with real dbt on DuckDB
 (`tests/test_dbt_duckdb_defer.py`) and on the BigQuery emulator
 (`test_defer_with_state_selectors_and_a_parent_another_environment_built`). Limit: a *view* built this way points at
 a table no pointer of this environment protects, so `gc` can drop it once no other environment uses it. The rest of this file describes the code at `b17e1b2`.
