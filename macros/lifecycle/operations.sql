@@ -1573,7 +1573,7 @@
 
 
 {% macro virtual_seed_incremental_clones(model_names=[]) -%}
-  {#- run-operation entry point for `seed_incremental_clones` (called by `dbt-virtual build`). -#}
+  {#- run-operation entry point for `seed_incremental_clones` (manual use: the CLI seeds in on-run-start). -#}
   {%- do dbt_virtual.seed_incremental_clones(model_names=(model_names or [])) -%}
 {%- endmacro %}
 

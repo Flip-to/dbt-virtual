@@ -224,16 +224,14 @@
 
     Run it from `on-run-start` (`"{{ dbt_virtual.on_run_start() }}"` or
     `"{{ dbt_virtual.seed_incremental_clones() }}"`, scoped to the selected resources) or as
-    `dbt run-operation virtual_seed_incremental_clones` (the CLI does this for SEED_INCREMENTAL
-    plan actions).
+    `dbt run-operation virtual_seed_incremental_clones`. The CLI's builds run it through `run_start()`.
 
     It cannot be a model pre-hook: dbt's incremental materializations (dbt-core and dbt-bigquery
     1.12) load `existing_relation` before `run_hooks(pre_hooks)`, so a clone made in a pre-hook is
     ignored and then replaced (`create or replace table` on BigQuery, "already exists" elsewhere).
   -#}
   {#- As an on-run-start hook (no `model_names`), also enforce `require_cli_fingerprints`, so
-      projects configured with this hook before `on_run_start()` existed are protected too. The
-      CLI's run-operation passes `model_names` and its own `_dbt_virtual_fps`. -#}
+      projects configured with this hook before `on_run_start()` existed are protected too. -#}
   {%- if model_names is none -%}
     {%- do dbt_virtual.assert_cli_fingerprints() -%}
     {%- do dbt_virtual.assert_shared_tables_safe() -%}
@@ -246,8 +244,7 @@
     {{ return('') }}
   {%- endif -%}
   {#- `_dbt_virtual_seeded`: models an earlier pass of this build leased and seeded (or left for dbt to build
-      in full). The hook runs twice in a CLI build of a project that lists it, and `dbt-virtual run` seeds in
-      an earlier process. A second look would take a fresh clone for the leftover of a failed run. -#}
+      in full). The hook runs twice in a CLI build of a project that lists it. A second look would take a fresh clone for the leftover of a failed run. -#}
   {%- set handled = var('_dbt_virtual_seeded', none) -%}
   {%- set candidates = [] -%}
   {%- for node in dbt_virtual.selected_virtual_incrementals(model_names) -%}

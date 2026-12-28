@@ -2,8 +2,8 @@
   DECISION(build_leases_per_physical_table): a build leases the incremental tables it is about to create.
 
   A physical table that exists but is in no registry row is either a leftover of a failed build (drop and
-  re-seed it) or a table another build is still filling (never touch it): registry rows are only written in
-  on-run-end. The lease tells the two apart. It is a row of `<physical_schema>._locks` whose `environment`
+  re-seed it) or a table another build is still filling (never touch it): a table gets its registry row when it
+  is complete (in on-run-end, or after the model in `per_model` mode). The lease tells the two apart. It is a row of `<physical_schema>._locks` whose `environment`
   is `table:<physical table>` and whose owner is `env:<environment>`, taken in on-run-start before anything
   is seeded and deleted in on-run-end after the registry rows are written. A killed build leaves its lease
   until `build_lease_minutes` pass; the next build of the SAME environment takes it over at once.
@@ -111,8 +111,8 @@
 
 
 {% macro virtual_release_build_leases(env) -%}
-  {#- run-operation: the CLI calls it when dbt stopped before on-run-end (exit code 2), and when
-      its separate seeding operation (`dbt-virtual run --allow-changes`) failed. -#}
+  {#- run-operation: the CLI calls it when dbt stopped before on-run-end (exit code 2). By hand: only
+      when no build of `env` is running. -#}
   {%- for phys_schema in dbt_virtual.physical_schemas() -%}
     {%- do dbt_virtual.delete_build_leases(phys_schema, env) -%}
   {%- endfor -%}

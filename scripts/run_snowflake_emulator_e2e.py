@@ -26,6 +26,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -97,16 +98,18 @@ def run_snowflake_emulator_e2e(endpoint: str) -> None:
             source = stmt.split("USING (", 1)[1].split(") AS s", 1)[0]
             for row in source.split("UNION ALL"):
                 key, owner = re.search(r"'([^']*)' AS environment, '([^']*)' AS owner", row).groups()
+                minutes = int(re.search(r"DATEADD\(minute, (\d+), CURRENT_TIMESTAMP", row).group(1))
+                expires = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M:%S")
                 sf_exec(
                     f"DELETE FROM {table} WHERE environment = '{key}' "
                     f"AND (owner = '{owner}' OR expires_at <= CURRENT_TIMESTAMP)"
                 )
-                # One filtered `INSERT ... SELECT` would do, but the emulator reads a FROM-less subquery as
-                # `FROM dual` there ("Table with name dual does not exist", CI run 52399926802).
+                # The emulator has neither `DATEADD` nor FROM-less subqueries (read as `FROM dual`), so the
+                # row is inserted from literals.
                 if not sf_exec(f"SELECT owner FROM {table} WHERE environment = '{key}'"):
                     sf_exec(
                         f"INSERT INTO {table} (environment, owner, acquired_at, expires_at) "
-                        f"SELECT environment, owner, acquired_at, expires_at FROM ({row})"
+                        f"VALUES ('{key}', '{owner}', CURRENT_TIMESTAMP, '{expires}')"
                     )
             merges_translated.append(stmt)
             return

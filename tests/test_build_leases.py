@@ -3,12 +3,11 @@ filling is told apart from a leftover (`docs/decisions/20261228_build_leases_per
 
 from __future__ import annotations
 
-import json
 from unittest.mock import patch
 
 import pytest
 
-from dbt_virtual.cli import _run_build, main
+from dbt_virtual.cli import _run_build
 from tests.test_macros_execution import MacroTestHarness
 
 TABLE = "events__newfp"
@@ -170,25 +169,6 @@ def test_the_cli_releases_the_leases_when_dbt_stops_before_on_run_end(tmp_path, 
     ops = [c for c in calls if "virtual_release_build_leases" in c]
     assert bool(ops) is released
     assert not released or (ops[0][ops[0].index("--target") + 1] == "ci" and '{"env": "pr_b"}' in ops[0])
-
-
-def test_run_releases_the_leases_when_its_seeding_operation_fails(tmp_path) -> None:
-    (tmp_path / "target").mkdir()
-    node = {**NODE, "alias": "events", "raw_code": "select 1 as id", "compiled_code": "select 1 as id", "depends_on": {"nodes": []}}
-    (tmp_path / "target" / "manifest.json").write_text(json.dumps({"nodes": {NODE["unique_id"]: node}}), "utf-8")
-    state = {"env_state": {"events": "oldfp"}, "existing_physical_tables": []}
-    (tmp_path / "state.json").write_text(json.dumps(state), "utf-8")
-    calls: list[list[str]] = []
-
-    def fake(args: list[str], _dir) -> int:
-        calls.append(args)
-        return 1 if "virtual_seed_incremental_clones" in args else 0
-
-    with patch("dbt_virtual.cli._run_dbt", side_effect=fake):
-        rc = main(["--project-dir", str(tmp_path), "run", "--env", "pr_b", "--allow-changes", "--skip-compile",
-                   "--state-file", str(tmp_path / "state.json")])  # fmt: skip
-    assert rc == 1
-    assert [c[1] for c in calls] == ["virtual_seed_incremental_clones", "virtual_release_build_leases"]
 
 
 def test_a_conflict_stops_run_start_before_any_view_moves() -> None:

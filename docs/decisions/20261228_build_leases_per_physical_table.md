@@ -12,8 +12,8 @@ prs: [46]
 ## Context
 
 `seed_incremental_clones` drops an incremental physical table that exists but is in no registry row: it is what a
-failed build leaves behind (a clone without its delta). Registry rows are written in on-run-end, so the table of a
-build that is still running looks the same. With one `physical_schema` shared by several environments, a second
+failed build leaves behind (a clone without its delta). A table gets its registry row when it is complete (in
+on-run-end; after the model in `per_model` mode), so the table of a build that is still running looks the same. With one `physical_schema` shared by several environments, a second
 build of the same fingerprint dropped the first one's table, and both exited 0 (reproduced on the BigQuery emulator,
 2026-12-28, `docs/findings/20261228_ci_only_readiness_review.md`).
 
@@ -45,7 +45,8 @@ cancelled run's lease.
 
 ## Impact
 
-- Per physical schema, counted from the code and not timed: one `MERGE` and two `SELECT`s in runs that create a new
+- Per physical schema, counted from the code and not timed, on BigQuery, Snowflake and Databricks (DuckDB and
+  PostgreSQL send `INSERT ... ON CONFLICT` and one more `SELECT`): one `MERGE` and two `SELECT`s in runs that create a new
   incremental table (once per run: a second seeding hook skips what the first one handled), and one `DELETE` in every run that builds a virtual incremental (it also clears what a killed
   build of the same environment left).
 - A build killed without on-run-end, or a `dbt build` (plain, or through `dbt-virtual dbt`) stopped by a
@@ -56,6 +57,7 @@ cancelled run's lease.
   without `--state-file`): a new incremental is then cloned when the base environment has a full table of it.
 - `dbt retry` after `dbt-virtual build` leases again: on-run-end leaves the failed incrementals in the var
   `_dbt_virtual_retry`, because dbt gives hooks an empty `selected_resources` in a retry (dbt 1.12.6, 2026-12-28).
+- `dbt-virtual run --allow-changes` no longer seeds in a dbt call of its own; the build's hook does it.
 - Not covered: a retry of a plain `dbt build` or of a partly successful microbatch model, `--full-refresh`, `table` models, two builds of one environment at once.
 
 ## Who

@@ -759,24 +759,10 @@ def cmd_run(ns: argparse.Namespace) -> int:
     if ns.end:
         dbt_vars["_dbt_virtual_end"] = ns.end
 
-    # A changed incremental gets a new physical table: seed it from the base environment first,
-    # like `build` does for SEED_INCREMENTAL.
-    seed_names = [fp.name for fp in changed if fp.materialized == "incremental"]
-    if seed_names and not ns.full_refresh:
-        rc = _run_dbt(
-            [
-                "run-operation", "virtual_seed_incremental_clones",
-                "--target", ns.env,
-                "--args", json.dumps({"model_names": seed_names}),
-                "--vars", json.dumps(dbt_vars),
-            ],
-            project_dir,
-        )
-        if rc != 0:
-            _release_build_leases(ns.env, project_dir, env=ns.env, dbt_vars=dbt_vars)
-            return rc
-        # Seeded by that process: the build's on-run-start must not treat the clones as orphans.
-        dbt_vars["_dbt_virtual_seeded"] = list(seed_names)
+    # A changed incremental gets a new physical table: the build's own hook leases it and seeds it from the
+    # base environment, as in `build`.
+    if any(fp.materialized == "incremental" for fp in changed) and not ns.full_refresh:
+        dbt_vars["_dbt_virtual_seeded"] = []
         dbt_vars["_dbt_virtual_retry"] = []
 
     build_args = [
