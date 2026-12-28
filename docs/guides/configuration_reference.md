@@ -119,11 +119,11 @@ Always set the keys you rely on: `vars` are not deep-merged, so a `vars.dbt_virt
 - **Type**: `string`
 - **Default**: `"prod"`
 - **What it does**:
-  Specifies the canonical production environment name. It serves four purposes:
+  Names the environment new ones start from: production, or a persistent staging that PR environments branch off. It serves four purposes:
   1. **Incremental Clone Source (`seed_incremental_clones`)**: When a model's SQL changes in `staging` or `pr_123`, `seed_incremental_clones()` (run by `dbt-virtual build` and by the `on-run-start` hook, before dbt materializes anything) looks up the active physical table for `base_environment` (`prod`) in `_environments` and clones it (`CREATE TABLE new_fp CLONE prod_fp`) so your incremental model starts with full production history.
   2. **Planner Baseline (`dbt-virtual plan`)**: `base_env_state` in the state file (`dbt-virtual status --base-env prod --output state.json`) decides whether a modified incremental model is `SEED_INCREMENTAL` (base table exists) or `FULL_BUILD`.
   3. **Schema of unmapped environments**: an environment not listed in `env_schemas` gets `<base_environment default schema>_<env>` (see below).
-  4. **Teardown Guardrail (`virtual_drop_env`)**: `dbt-virtual drop-env` refuses to drop `base_environment`, `physical_schema`, or any schema that belongs to another environment listed in `env_schemas`.
+  4. **Teardown Guardrail (`virtual_drop_env`)**: `dbt-virtual drop-env` refuses to drop `base_environment`, an environment listed in `env_schemas` (unless `--allow-listed`), `physical_schema`, or any schema that belongs to another environment listed in `env_schemas`.
 
 ---
 

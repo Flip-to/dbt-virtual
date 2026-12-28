@@ -739,7 +739,6 @@ def test_virtual_promote_rollback_init_drop_and_gc_operations() -> None:
                 "env_schemas": {
                     "staging": "analytics_staging",
                     "prod": "analytics",
-                    "pr_42": "analytics_pr_42",
                 },
             }
         }
@@ -1187,11 +1186,27 @@ def test_get_config_renders_jinja_nested_in_the_vars_mapping() -> None:
     assert harness.call_macro("get_env_schema", "staging") == "stg_staging"
 
 
+def test_drop_env_refuses_an_environment_listed_in_env_schemas() -> None:
+    """With `base_environment: staging`, prod is only a listed environment: it must not be droppable."""
+    harness = _bq_harness()
+    harness.vars_dict["dbt_virtual"]["base_environment"] = "staging"
+    harness.vars_dict["dbt_virtual"]["env_schemas"] = {"staging": "analytics_staging", "prod": "analytics"}
+    try:
+        harness.call_macro("virtual_drop_env", env="prod")
+    except RuntimeError as exc:
+        assert "listed in vars.dbt_virtual.env_schemas" in str(exc) and "--allow-listed" in str(exc)
+    else:
+        raise AssertionError("drop-env must refuse a listed environment")
+    assert not any("DROP SCHEMA" in q or "DELETE FROM" in q for q in harness.executed_queries)
+    harness.call_macro("virtual_drop_env", env="prod", allow_listed=True)
+    assert any("DROP SCHEMA" in q and "`analytics`" in q for q in harness.executed_queries)
+
+
 def test_drop_env_refuses_schemas_of_other_environments() -> None:
     harness = _bq_harness()
     harness.vars_dict["dbt_virtual"]["env_schemas"]["oops"] = "analytics_physical"
     try:
-        harness.call_macro("virtual_drop_env", env="oops")
+        harness.call_macro("virtual_drop_env", env="oops", allow_listed=True)
     except RuntimeError as exc:
         assert "Refusing to drop schema 'analytics_physical'" in str(exc)
     else:

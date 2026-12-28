@@ -32,7 +32,6 @@ def test_duckdb_full_virtual_lifecycle_e2e() -> None:
                 "env_schemas": {
                     "staging": "analytics_staging",
                     "prod": "analytics",
-                    "pr_42": "analytics_pr_42",
                 },
             },
             "_dbt_virtual_release": "v1",

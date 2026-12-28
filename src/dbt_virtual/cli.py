@@ -102,6 +102,17 @@ def _source_location_args(value: str | None) -> dict[str, object]:
     return {"source_database": database, "source_schema": schema}
 
 
+def _package_vars(project_dir: Path) -> dict[str, object]:
+    """`vars.dbt_virtual` of dbt_project.yml, unrendered; empty when it cannot be read."""
+    try:
+        import yaml
+
+        project = yaml.safe_load((project_dir / "dbt_project.yml").read_text(encoding="utf-8")) or {}
+        return dict((project.get("vars") or {}).get("dbt_virtual") or {})
+    except Exception:  # noqa: BLE001 - no project file / unparsable: use the defaults
+        return {}
+
+
 def _base_environment(project_dir: Path) -> str | None:
     """`vars.dbt_virtual.base_environment` (default `prod`), rendered like the macros render it.
 
@@ -109,13 +120,7 @@ def _base_environment(project_dir: Path) -> str | None:
     `dbt run-operation virtual_print_base_environment` (same target the promote operation uses).
     Returns None when a Jinja value cannot be rendered.
     """
-    try:
-        import yaml
-
-        project = yaml.safe_load((project_dir / "dbt_project.yml").read_text(encoding="utf-8")) or {}
-        value = ((project.get("vars") or {}).get("dbt_virtual") or {}).get("base_environment")
-    except Exception:  # noqa: BLE001 - no project file / unparsable: use the default
-        value = None
+    value = _package_vars(project_dir).get("base_environment")
     if not isinstance(value, str) or not value:
         return "prod"
     if "{{" not in value and "{%" not in value:
@@ -678,7 +683,10 @@ def cmd_run(ns: argparse.Namespace) -> int:
     """
     project_dir = Path(ns.project_dir).resolve()
     if not ns.skip_compile:
-        rc = _run_dbt(["compile", "--target", ns.env], project_dir)
+        compile_args = ["compile", "--target", _dbt_target(ns)]
+        if _user_vars(ns):
+            compile_args.extend(["--vars", json.dumps(_user_vars(ns))])
+        rc = _run_dbt(compile_args, project_dir)
         if rc != 0:
             return rc
 
@@ -691,8 +699,8 @@ def cmd_run(ns: argparse.Namespace) -> int:
     else:
         rc, state = _capture_state(
             project_dir,
-            {"env": ns.env, "base_env": ns.base_env},
-            target=ns.env,
+            {"env": ns.env, **({"base_env": ns.base_env} if ns.base_env else {})},
+            target=_dbt_target(ns),
         )
         if state is None:
             return rc or 1
@@ -703,7 +711,9 @@ def cmd_run(ns: argparse.Namespace) -> int:
         key=lambda fp: fp.name,
     )
     if ns.select:
-        selected = _selected_model_names(project_dir, ns.env, ns.select)
+        selected = _selected_model_names(
+            project_dir, _dbt_target(ns), ns.select, user_vars=_user_vars(ns)
+        )
         if selected is None:
             return 1
         candidates = [fp for fp in candidates if fp.name in selected]
@@ -727,7 +737,11 @@ def cmd_run(ns: argparse.Namespace) -> int:
         return 2
 
     by_name = {fp.name: fp.fingerprint for fp in fps.values()}
-    dbt_vars: dict[str, object] = {"_dbt_virtual_fps": by_name, "_dbt_virtual_env": ns.env}
+    dbt_vars: dict[str, object] = {
+        **_user_vars(ns),
+        "_dbt_virtual_fps": by_name,
+        "_dbt_virtual_env": ns.env,
+    }
     if ns.start:
         dbt_vars["_dbt_virtual_start"] = ns.start
     if ns.end:
@@ -740,7 +754,7 @@ def cmd_run(ns: argparse.Namespace) -> int:
         rc = _run_dbt(
             [
                 "run-operation", "virtual_seed_incremental_clones",
-                "--target", ns.env,
+                "--target", _dbt_target(ns),
                 "--args", json.dumps({"model_names": seed_names}),
                 "--vars", json.dumps(dbt_vars),
             ],
@@ -754,7 +768,7 @@ def cmd_run(ns: argparse.Namespace) -> int:
     build_args = [
         "build",
         "--target",
-        ns.env,
+        _dbt_target(ns),
         "--vars",
         json.dumps(dbt_vars),
         "--select",
@@ -767,9 +781,12 @@ def cmd_run(ns: argparse.Namespace) -> int:
 
 def cmd_promote(ns: argparse.Namespace) -> int:
     project_dir = Path(ns.project_dir).resolve()
-    # Auditing is on by default when promoting into the base environment (usually prod).
+    # DECISION(listed_envs_are_persistent): auditing is on by default when promoting into the base
+    # environment or into one listed in `env_schemas` (prod, when the base is staging).
     if ns.audit is not None:
         audit = ns.audit
+    elif ns.to_env in (_package_vars(project_dir).get("env_schemas") or {}):
+        audit = True
     else:
         base_env = _base_environment(project_dir)
         if base_env is None:
@@ -950,7 +967,7 @@ def cmd_status(ns: argparse.Namespace) -> int:
     project_dir = Path(ns.project_dir).resolve()
     op_args = {
         "env": ns.env,
-        "base_env": ns.base_env,
+        **({"base_env": ns.base_env} if ns.base_env else {}),
     }
     if not ns.output:
         return _run_dbt(
@@ -1018,7 +1035,7 @@ def cmd_init_env(ns: argparse.Namespace) -> int:
     project_dir = Path(ns.project_dir).resolve()
     op_args = {
         "env": ns.env,
-        "from_env": ns.from_env,
+        **({"from_env": ns.from_env} if ns.from_env else {}),
     }
     return _run_dbt(
         ["run-operation", "virtual_init_env", "--args", json.dumps(op_args)],
@@ -1030,6 +1047,7 @@ def cmd_drop_env(ns: argparse.Namespace) -> int:
     project_dir = Path(ns.project_dir).resolve()
     op_args = {
         "env": ns.env,
+        **({"allow_listed": True} if ns.allow_listed else {}),
     }
     return _run_dbt(
         ["run-operation", "virtual_drop_env", "--args", json.dumps(op_args)],
@@ -1201,7 +1219,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Refresh table/incremental models in place (same fingerprint, same physical table).",
     )
     p_run.add_argument("--env", default="prod", help="Virtual environment to refresh.")
-    p_run.add_argument("--base-env", default="prod", help="Base environment incremental clones are seeded from.")
+    p_run.add_argument(
+        "--base-env", default=None, help="Base environment for the state query (default: the base_environment config)."
+    )
+    p_run.add_argument(
+        "--target", default=None, help="dbt profile target (default: the --env name), as on `build`."
+    )
+    p_run.add_argument(
+        "--vars", default=None, help="Extra dbt vars as a JSON object; pass the ones `build` was given."
+    )
     p_run.add_argument("--select", default=None, help="Only run the matching models (dbt --select expression).")
     p_run.add_argument("--start", default=None, help="Interval start; recorded in _intervals and passed as a var.")
     p_run.add_argument("--end", default=None, help="Interval end; recorded in _intervals and passed as a var.")
@@ -1352,7 +1378,9 @@ def build_parser() -> argparse.ArgumentParser:
     # status
     p_status = sub.add_parser("status", help="Export live warehouse virtual environment state JSON.")
     p_status.add_argument("--env", default="staging", help="Target environment to inspect.")
-    p_status.add_argument("--base-env", default="prod", help="Base environment to compare.")
+    p_status.add_argument(
+        "--base-env", default=None, help="Base environment to compare (default: the base_environment config)."
+    )
     p_status.add_argument("--output", default=None, help="Optional path to write the exported warehouse state JSON.")
     p_status.set_defaults(func=cmd_status)
 
@@ -1383,12 +1411,22 @@ def build_parser() -> argparse.ArgumentParser:
     # init-env
     p_init = sub.add_parser("init-env", help="Bootstrap an ephemeral PR environment from base_environment in 0 compute.")
     p_init.add_argument("--env", required=True, help="New virtual environment name (e.g. pr_123).")
-    p_init.add_argument("--from", dest="from_env", default="prod", help="Base environment to point initial views at.")
+    p_init.add_argument(
+        "--from",
+        dest="from_env",
+        default=None,
+        help="Environment to point initial views at (default: the base_environment config).",
+    )
     p_init.set_defaults(func=cmd_init_env)
 
     # drop-env
     p_drop = sub.add_parser("drop-env", help="Tear down an ephemeral virtual environment schema and registry pointers.")
     p_drop.add_argument("--env", required=True, help="Virtual environment name to drop (e.g. pr_123).")
+    p_drop.add_argument(
+        "--allow-listed",
+        action="store_true",
+        help="Drop the environment even though it is listed in env_schemas (persistent environments are refused).",
+    )
     p_drop.set_defaults(func=cmd_drop_env)
 
     # gc
