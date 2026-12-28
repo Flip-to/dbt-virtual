@@ -853,6 +853,34 @@
 {%- endmacro %}
 
 
+{% macro physical_table_quality(phys_schema) -%}
+  {#- {physical table: `build_quality` of its latest registration}, for every table an environment or release
+      points at. The value is none in rows older than the column, and when the registry lacks it. -#}
+  {%- set has_quality = true -%}
+  {%- set env_rel = adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_environments') -%}
+  {%- if env_rel is not none and adapter.get_columns_in_relation is defined -%}
+    {%- set has_quality = 'build_quality' in (adapter.get_columns_in_relation(env_rel) | map(attribute='name') | map('lower') | list) -%}
+  {%- endif -%}
+  {%- set quality = 'build_quality' if has_quality else 'NULL AS build_quality' -%}
+  {%- set quality_query -%}
+    SELECT physical_identifier, build_quality, ts FROM (
+      SELECT physical_identifier, {{ quality }}, updated_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments') }} WHERE resource_type = 'model'
+      UNION ALL
+      SELECT physical_identifier, {{ quality }}, created_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_releases') }} WHERE resource_type = 'model'
+    ) AS q
+    ORDER BY ts ASC
+  {%- endset -%}
+  {%- set quality_rows = run_query(quality_query) -%}
+  {%- set latest = {} -%}
+  {%- if quality_rows -%}
+    {%- for r in quality_rows.rows -%}
+      {%- do latest.update({r[0].split('.')[-1]: r[1]}) -%}
+    {%- endfor -%}
+  {%- endif -%}
+  {{ return(latest) }}
+{%- endmacro %}
+
+
 {% macro registered_physical_tables(phys_schema) -%}
   {#- Names of the physical tables some environment or release points at. -#}
   {%- set registered_query -%}

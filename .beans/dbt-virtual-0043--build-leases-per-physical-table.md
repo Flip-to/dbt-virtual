@@ -1,3 +1,4 @@
+---
 # dbt-virtual-0043
 title: "Two builds of the same new incremental no longer drop each other's table"
 status: completed
