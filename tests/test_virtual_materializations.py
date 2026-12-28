@@ -13,6 +13,7 @@ import pytest
 from dbt_virtual.cli import _virtual_materializations
 from dbt_virtual.fingerprint import is_virtual_node, set_virtual_materializations
 from tests.test_dbt_duckdb_regressions import PROJECT_YML, Project
+from tests.test_macros_execution import MacroTestHarness
 
 LIMITED_YML = PROJECT_YML.replace(
     '    base_environment: "prod"\n',
@@ -41,6 +42,18 @@ def test_python_limit() -> None:
     set_virtual_materializations(["TABLE", "incremental"])
     assert is_virtual_node(_node("table"))
     assert not is_virtual_node(_node("view"))
+
+
+@pytest.mark.parametrize("limit", [None, [], ["table"], ["Table", "incremental"]])
+@pytest.mark.parametrize("materialized", ["table", "incremental", "view", "table_function", "TABLE"])
+def test_macro_and_python_agree(limit: list[str] | None, materialized: str) -> None:
+    package_vars = {} if limit is None else {"virtual_materializations": limit}
+    harness = MacroTestHarness(vars_dict={"dbt_virtual": package_vars})
+    set_virtual_materializations(limit)
+
+    assert str(harness.call_macro("is_virtual_node", _node(materialized))) == str(
+        is_virtual_node(_node(materialized))
+    )
 
 
 def test_var_is_read_from_cli_vars_then_project(tmp_path: Path) -> None:
