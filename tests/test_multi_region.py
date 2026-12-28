@@ -236,3 +236,24 @@ def test_single_location_projects_are_unchanged() -> None:
     assert harness.call_macro("physical_locations") == [None]
     assert harness.call_macro("virtual_schema_name", None, _table_node("m", "US")) == "analytics_physical"
     assert harness.call_macro("create_location_for", "EU") is None
+
+
+def test_gc_expires_an_environment_only_when_it_is_idle_in_every_location() -> None:
+    harness = _harness()
+    idle = {"rt_virtual_physical": ["pr_1", "pr_2", "staging"], "rt_virtual_physical_us": ["pr_1", "pr_3"]}
+    known = {"rt_virtual_physical": ["pr_1", "pr_2", "staging"], "rt_virtual_physical_us": ["pr_1", "pr_2", "pr_3"]}
+
+    def answer(sql: str):
+        schema = "rt_virtual_physical_us" if "rt_virtual_physical_us" in sql else "rt_virtual_physical"
+        if "INTERVAL 3 DAY" in sql:
+            return [(e,) for e in idle[schema]], ["environment"]
+        if sql.startswith("SELECT DISTINCT environment FROM"):
+            return [(e,) for e in known[schema]], ["environment"]
+        return [], []
+
+    harness.query_executor = answer
+    harness.call_macro("virtual_gc", dry_run=False, expire_env_days=3)
+    dropped = [m.split("environment ")[1].split(" ")[0] for m in harness.logs if "Dropping expired" in m]
+    assert dropped == ["pr_1", "pr_3"]  # pr_2 is active in the US, staging is listed in `env_schemas`
+    expired = [q for q in harness.executed_queries if "SET status = 'expired'" in q and "'pr_1'" in q]
+    assert len(expired) == 2  # one registry per location

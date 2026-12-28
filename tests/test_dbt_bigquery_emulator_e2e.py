@@ -301,3 +301,24 @@ def test_adopt_clones_legacy_tables_through_the_real_clone_script(proj: BqProjec
     )
     assert pointers["orders"].endswith(f"orders__{fp['orders']}"), pointers
     assert pointers["events"].endswith(f"events__{fp['events']}"), pointers
+
+
+def test_drop_env_frees_the_tables_of_its_releases_once_they_are_old_enough(tmp_path: Path) -> None:
+    """Built with two dbt threads and `--release`, dropped, then collected; a fresh table is kept."""
+    model = "{{ config(materialized='table') }}\nselect %d as n\n"
+    p = BqProject(tmp_path, {"one": model % 1, "two": model % 2}, extra_targets=("pr_a",), threads=2)
+    try:
+        assert p.cli("build", "--env", "pr_a", "--release", "pr1-sha") == 0
+        tables = p.tables(p.physical)
+        assert len([t for t, _ in tables if t.startswith(("one__", "two__"))]) == 2
+        assert p.cli("drop-env", "--env", "pr_a") == 0
+        releases = _fq(p, p.physical, "_releases")
+        assert p.query(f"select distinct status from {releases}") == [("expired",)]
+
+        # Nothing refers to the tables any more, but they are younger than `--retention-days`.
+        assert p.cli("gc", "--retention-days", "1", "--retention-releases", "1") == 0
+        assert p.tables(p.physical) == tables
+        assert p.cli("gc", "--retention-days", "0", "--retention-releases", "1") == 0
+        assert not [t for t, _ in p.tables(p.physical) if t.startswith(("one__", "two__"))]
+    finally:
+        p.drop_everything()

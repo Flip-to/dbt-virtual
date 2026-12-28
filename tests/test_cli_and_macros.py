@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import jinja2
+import pytest
 
 from dbt_virtual.cli import _load_state_file, main
 from dbt_virtual.fingerprint import compute_manifest_fingerprints
@@ -810,3 +812,14 @@ def test_cli_operations_pass_the_requested_target(tmp_path: Path) -> None:
         assert main(["--project-dir", str(tmp_path), "gc", "--dry-run", "--target", "ci"]) == 0
         assert main(["--project-dir", str(tmp_path), "drop-env", "--env", "pr_1", "--target", "ci"]) == 0
     assert all(cmd[cmd.index("--target") + 1] == "ci" for cmd in recorded)
+
+
+@pytest.mark.parametrize("command", [["status", "--output", "state.json"], ["diff-data"]], ids=["status", "diff-data"])
+def test_commands_that_capture_output_find_dbt_without_path(tmp_path: Path, command: list[str]) -> None:
+    done = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="")
+    with (
+        patch("dbt_virtual.cli.shutil.which", return_value=None),
+        patch("dbt_virtual.cli.subprocess.run", return_value=done) as run,
+    ):
+        assert main(["--project-dir", str(tmp_path), *command]) == 1
+    assert run.call_args.args[0][:3] == [sys.executable, "-m", "dbt.cli.main"]

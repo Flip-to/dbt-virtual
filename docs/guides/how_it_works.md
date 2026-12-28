@@ -159,7 +159,7 @@ Tracks the currently active fingerprint and physical identifier for every model/
 | `schema_key` | `STRING` | `'gold'` (the object's custom schema; `NULL` = default schema) |
 
 ### `analytics_physical._releases`
-Immutable audit log of every release built or promoted, with `status` (`candidate`, `promoted`, `rolled_back`), `schema_key`, a `dependency_tier` (`1` function, `2` model, `3` table function, `4` procedure), and parameterized `routine_ddl_template` strings so any release can be promoted or rolled back without running `dbt compile` again. Templates use one placeholder per referenced object's custom schema (`__DBT_VIRTUAL_ENV_SCHEMA_<schema_key>__`, or `__DBT_VIRTUAL_ENV_SCHEMA__` for the default schema).
+Immutable audit log of every release built or promoted, with `status` (`candidate`, `promoted`, `rolled_back`, `expired`), `schema_key`, a `dependency_tier` (`1` function, `2` model, `3` table function, `4` procedure), and parameterized `routine_ddl_template` strings so any release can be promoted or rolled back without running `dbt compile` again. Templates use one placeholder per referenced object's custom schema (`__DBT_VIRTUAL_ENV_SCHEMA_<schema_key>__`, or `__DBT_VIRTUAL_ENV_SCHEMA__` for the default schema).
 
 ### `analytics_physical._locks`
 TTL-backed concurrency lease table (`environment`, `owner`, `acquired_at`, `expires_at`) used by `virtual_acquire_lock` / `virtual_release_lock` (and by CLI `promote` / `rollback`) to prevent concurrent jobs from mutating the same environment simultaneously. A runner drops expired leases, writes its own, then reads all live leases: the oldest one wins and the others remove theirs and fail, so two runners cannot both hold the lock.

@@ -61,6 +61,7 @@ class BqProject:
         models: dict[str, str],
         extra_targets: tuple[str, ...] = ("pr_1",),
         prod_datasets: dict[str, str] | None = None,
+        threads: int = 1,
     ) -> None:
         """`prod_datasets` maps each custom schema of prod to a dataset suffix (`default` is the
         dbt target schema); by default prod is one dataset."""
@@ -125,7 +126,7 @@ class BqProject:
             f"      dataset: {schema}\n"
             "      location: US\n"
             f"      api_endpoint: {EMULATOR}\n"
-            "      threads: 1\n"
+            f"      threads: {threads}\n"
             "      job_retries: 0\n"
             for name, schema in self.schemas.items()
         )

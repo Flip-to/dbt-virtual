@@ -1,5 +1,6 @@
 ---
-status: open
+status: paid
+paid_by: Flip-to/dbt-virtual#PRNUM
 area: ci
 impact: low
 effort: s
@@ -14,8 +15,11 @@ Every dbt call of the CLI goes through `_dbt_command()` (`src/dbt_virtual/cli.py
 `python -m dbt.cli.main` when `dbt` is not on `PATH`, except two: `cmd_diff_data` (`cli.py:884`) and
 `_capture_state` (`cli.py:913`) start `"dbt"` directly.
 
-The code marker `TECH_DEBT(diff_data_needs_dbt_on_path)` is not in place yet: the review that wrote this file was
-not allowed to change package code (2026-12-28). Add it at `cli.py:884` with the fix.
+## Resolution (2026-12-28)
+
+Both calls use `_dbt_command()` (`test_commands_that_capture_output_find_dbt_without_path`). It did fail on Windows
+too: `status` could not start dbt from an unactivated virtualenv (`FileNotFoundError`, 2026-12-28).
+The rest of this file describes the code at `b17e1b2`.
 
 ## Why it exists
 

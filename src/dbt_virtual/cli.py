@@ -881,7 +881,7 @@ def cmd_diff_data(ns: argparse.Namespace) -> int:
         "window_days": ns.window_days,
         "max_mismatch_pct": ns.max_mismatch_pct,
     }
-    cmd = ["dbt", "run-operation", "virtual_data_diff", "--args", json.dumps(op_args)]
+    cmd = [*_dbt_command(), "run-operation", "virtual_data_diff", "--args", json.dumps(op_args)]
     if ns.target:
         cmd.extend(["--target", ns.target])
     result = subprocess.run(cmd, cwd=project_dir, check=False, capture_output=True, text=True)
@@ -910,7 +910,7 @@ def _capture_state(
     if target:
         dbt_args.extend(["--target", target])
     result = subprocess.run(
-        ["dbt", *dbt_args],
+        [*_dbt_command(), *dbt_args],
         cwd=project_dir,
         check=False,
         capture_output=True,
