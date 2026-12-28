@@ -78,6 +78,8 @@ JINJA_BASE_YML = PROJECT_YML.replace(
     'base_environment: "prod"',
     "base_environment: \"{{ 'shared_with_prod' if target.name == 'staging' else 'other' }}\"",
 )
+# Not listed: a listed target is audited whatever the base is.
+JINJA_BASE_YML = JINJA_BASE_YML.replace('      shared_with_prod: "analytics"\n', "")
 assert JINJA_BASE_YML != PROJECT_YML
 
 _TABLE_M = "{{{{ config(materialized='table') }}}}" + chr(10) + "{sql}" + chr(10)

@@ -1,3 +1,4 @@
+---
 # dbt-virtual-0044
 title: 'dbt-virtual build works with --defer, --state and state selectors'
 status: in-progress

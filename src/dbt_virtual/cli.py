@@ -102,6 +102,10 @@ def _source_location_args(value: str | None) -> dict[str, object]:
     return {"source_database": database, "source_schema": schema}
 
 
+# Same default as `get_config()` in macros/fingerprint/get_fingerprint.sql.
+_DEFAULT_ENV_SCHEMAS = {"staging": "staging", "prod": "prod"}
+
+
 def _package_vars(project_dir: Path) -> dict[str, object]:
     """`vars.dbt_virtual` of dbt_project.yml, unrendered; empty when it cannot be read."""
     try:
@@ -649,6 +653,9 @@ def cmd_build(ns: argparse.Namespace) -> int:
     build_args.extend(["--select", " ".join(models_to_build)])
     if ns.full_refresh:
         build_args.append("--full-refresh")
+    if ns.exclude:
+        # `dbt ls` above resolves models only: dbt also has to leave out the excluded tests.
+        build_args.extend(["--exclude", *ns.exclude])
     if ns.indirect_selection:
         build_args.extend(["--indirect-selection", ns.indirect_selection])
     if ns.fail_fast:
@@ -747,7 +754,7 @@ def cmd_run(ns: argparse.Namespace) -> int:
     else:
         rc, state = _capture_state(
             project_dir,
-            {"env": ns.env, **({"base_env": ns.base_env} if ns.base_env else {})},
+            {"env": ns.env},
             target=_dbt_target(ns),
         )
         if state is None:
@@ -823,7 +830,7 @@ def cmd_promote(ns: argparse.Namespace) -> int:
     # environment or into one listed in `env_schemas` (prod, when the base is staging).
     if ns.audit is not None:
         audit = ns.audit
-    elif ns.to_env in (_package_vars(project_dir).get("env_schemas") or {}):
+    elif ns.to_env in (_package_vars(project_dir).get("env_schemas", _DEFAULT_ENV_SCHEMAS) or {}):
         audit = True
     else:
         base_env = _base_environment(project_dir)
@@ -993,7 +1000,7 @@ def cmd_status(ns: argparse.Namespace) -> int:
     project_dir = Path(ns.project_dir).resolve()
     op_args = {
         "env": ns.env,
-        **({"base_env": ns.base_env} if ns.base_env else {}),
+        "base_env": ns.base_env,
     }
     if not ns.output:
         return _run_dbt(
@@ -1061,7 +1068,7 @@ def cmd_init_env(ns: argparse.Namespace) -> int:
     project_dir = Path(ns.project_dir).resolve()
     op_args = {
         "env": ns.env,
-        **({"from_env": ns.from_env} if ns.from_env else {}),
+        "from_env": ns.from_env,
     }
     return _run_dbt(
         ["run-operation", "virtual_init_env", "--args", json.dumps(op_args)],
@@ -1247,16 +1254,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--fail-fast", action="store_true", help="Pass --fail-fast to dbt build.")
     for p in (p_plan, p_build):
         p.add_argument(
-            "--defer", action="store_true", help="Pass --defer to every dbt call (compile, ls, build)."
+            "--defer", action="store_true", help="Pass --defer to dbt compile, ls and build."
         )
         p.add_argument(
             "--state",
             default=None,
-            help="Pass --state <dir> to every dbt call, for --defer and state: selectors. "
+            help="Pass --state <dir> to dbt compile, ls and build, for --defer and state: selectors. "
             "A relative path starts at the project directory.",
         )
         p.add_argument(
-            "--defer-state", default=None, help="Pass --defer-state <dir> to every dbt call."
+            "--defer-state", default=None, help="Pass --defer-state <dir> to dbt compile, ls and build."
         )
     p_build.set_defaults(func=cmd_build)
 
@@ -1267,7 +1274,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument("--env", default="prod", help="Virtual environment to refresh.")
     p_run.add_argument(
-        "--base-env", default=None, help="Base environment for the state query (default: the base_environment config)."
+        "--base-env", default=None, help="Ignored; kept so that existing commands still parse."
     )
     p_run.add_argument(
         "--target", default=None, help="dbt profile target (default: the --env name), as on `build`."
@@ -1304,7 +1311,8 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Run the virtual_audit gate (row counts, BigQuery partition coverage) before promoting. "
-        "Default: on when --to is the base environment (vars.dbt_virtual.base_environment, default prod).",
+        "Default: on when --to is the base environment (vars.dbt_virtual.base_environment, default prod) "
+        "or is listed in vars.dbt_virtual.env_schemas.",
     )
     p_promote.add_argument(
         "--no-coverage-check",

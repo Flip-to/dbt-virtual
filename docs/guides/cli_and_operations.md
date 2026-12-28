@@ -4,8 +4,8 @@
 
 Every subcommand accepts the global flag `--project-dir <path>` (default: current directory) before the subcommand name, e.g. `dbt-virtual --project-dir ./analytics plan --env staging`.
 
-!!! note "`--env` is also the dbt target for `plan` and `build`"
-    `plan` and `build` pass `--target <env>` to every dbt command they run, so `profiles.yml` needs an output with the environment's name (`staging`, `prod`, `pr_42`, ...). The other subcommands run `dbt run-operation` with your profile's default target. For a PR environment, write an output named after it in the CI job's `profiles.yml`.
+!!! note "`--env` is also the dbt target for `plan`, `build` and `run`"
+    `plan`, `build` and `run` pass `--target <env>` to every dbt command they run, so `profiles.yml` needs an output with the environment's name (`staging`, `prod`, `pr_42`, ...). The other subcommands run `dbt run-operation` with your profile's default target. For a PR environment, write an output named after it in the CI job's `profiles.yml`.
 
 ---
 
@@ -60,9 +60,9 @@ If nothing needs building, there is no `dbt build`: `dbt run-operation virtual_f
 | `--release` | `""` | Release identifier recorded in `_releases` and `_environments`. |
 | `--state-file` | `None` | Warehouse state from `dbt-virtual status --output`, used to skip `REUSE` models. |
 | `--select` | `None` | dbt `--select` expression that narrows the plan: only planned models it matches are built. State selectors (`state:modified+`) work with `--state`. |
-| `--exclude` | none | Repeatable. dbt `--exclude` expression, removed from the plan the same way. |
-| `--defer` | `False` | Passed to every dbt call (`compile`, `ls`, `build`). An unselected parent is read from the deferred environment or, when any environment has already built its current version, from the shared physical table. |
-| `--state <dir>`, `--defer-state <dir>` | `None` | Passed to every dbt call. A relative path starts at the project directory. |
+| `--exclude` | none | Repeatable. dbt `--exclude` expression, removed from the plan the same way and passed to `dbt build`, so it can also leave out tests. |
+| `--defer` | `False` | Passed to `dbt compile`, `ls` and `build`. An unselected parent is read from the shared physical table when any environment has finished a full build of its current version, through this environment's view when that view shows the same table, and otherwise from the relation the `--state` manifest names. A table that is still being built, or was built over a window or with `--empty`, is not read. `dbt retry` does not defer this way: run `build` again. |
+| `--state <dir>`, `--defer-state <dir>` | `None` | Passed to `dbt compile`, `ls` and `build`. A relative path starts at the project directory. |
 | `--indirect-selection` | dbt's default | Passed to `dbt build`. |
 | `--fail-fast` | `False` | Passed to `dbt build`. |
 | `--full-refresh` | `False` | Plan every table/incremental model as `FULL_BUILD` and pass `--full-refresh` to dbt. |
@@ -235,6 +235,8 @@ dbt-virtual init-env --env pr_42 --from prod
 dbt-virtual drop-env --env pr_42
 ```
 
+`init-env` refuses `base_environment` and an environment listed in `env_schemas` once it has objects: it promotes with no audit, lock or seal check, so use `promote` there.
+
 `drop-env` drops every schema the environment used (one per custom schema for a mapped environment) with `CASCADE`, and refuses to run when the environment is `base_environment`, when it is listed in `env_schemas` (a persistent environment; `--allow-listed` overrides), or when one of those schemas is `physical_schema` or belongs to another environment listed in `env_schemas`. Physical tables are never dropped; `gc` handles them. The environment's unpromoted releases become `expired` in `_releases`, so `gc` no longer keeps their tables; such a release can no longer be relied on for a later `promote`.
 
 ---
@@ -266,7 +268,7 @@ dbt-virtual adopt --env prod --release v_initial_adopt [--keep-existing-table] [
 Every lifecycle operation can also be called directly via `dbt run-operation` without the Python CLI:
 
 ```bash
-# Promote (the macro takes the lock only when asked: lock: true, lock_owner: <name>)
+# Promote (the macro audits and takes the lock only when asked: audit: true, lock: true, lock_owner: <name>)
 dbt run-operation virtual_promote --args '{from_env: staging, to_env: prod, release_id: v1, audit: true, lock: true}'
 
 # Audit

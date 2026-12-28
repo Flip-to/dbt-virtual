@@ -196,7 +196,7 @@
   -#}
   {%- if location is none and dbt_virtual.is_multi_location() -%}
     {%- for loc in dbt_virtual.physical_locations() -%}
-      {%- do dbt_virtual.virtual_audit(from_env=from_env, to_env=to_env, release_id=release_id, allow_empty=allow_empty, max_row_drop_pct=max_row_drop_pct, location=loc, source_database=source_database, source_schema=source_schema) -%}
+      {%- do dbt_virtual.virtual_audit(from_env=from_env, to_env=to_env, release_id=release_id, allow_empty=allow_empty, max_row_drop_pct=max_row_drop_pct, location=loc, check_coverage=check_coverage, coverage_ignore_before=coverage_ignore_before, source_database=source_database, source_schema=source_schema) -%}
     {%- endfor -%}
     {{ return('') }}
   {%- endif -%}
@@ -414,21 +414,7 @@
   {%- endif -%}
 
   {#- Tables whose latest registration is a windowed / `--empty` build: never reuse or clone them. -#}
-  {%- set quality_query -%}
-    SELECT physical_identifier, build_quality, ts FROM (
-      SELECT physical_identifier, build_quality, updated_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments') }} WHERE resource_type = 'model'
-      UNION ALL
-      SELECT physical_identifier, build_quality, created_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_releases') }} WHERE resource_type = 'model'
-    ) AS q
-    ORDER BY ts ASC
-  {%- endset -%}
-  {%- set quality_rows = run_query(quality_query) if registry_exists else none -%}
-  {%- set latest_quality = {} -%}
-  {%- if quality_rows -%}
-    {%- for r in quality_rows.rows -%}
-      {%- do latest_quality.update({r[0].split('.')[-1]: r[1]}) -%}
-    {%- endfor -%}
-  {%- endif -%}
+  {%- set latest_quality = dbt_virtual.physical_table_quality(phys_schema) if registry_exists else {} -%}
   {%- set partial_tables = [] -%}
   {%- for tbl, quality in latest_quality.items() -%}
     {%- if quality == 'partial' -%}
@@ -535,7 +521,7 @@
 {%- endmacro %}
 
 
-{% macro virtual_promote(from_env='staging', to_env='prod', release_id='', audit=false, max_row_drop_pct=100.0, lock=false, lock_owner='', location=none, skip_empty=false, expected_fps_json='', allow_unsealed=false, require_sealed=false, check_coverage=true, coverage_ignore_before='', data_diff=false, data_diff_max_mismatch_pct=none, source_database='', source_schema='') -%}
+{% macro virtual_promote(from_env='staging', to_env='prod', release_id='', audit=false, max_row_drop_pct=100.0, lock=false, lock_owner='', location=none, skip_empty=false, expected_fps_json='', allow_unsealed=false, require_sealed=false, check_coverage=true, coverage_ignore_before='', data_diff=false, data_diff_max_mismatch_pct=none, source_database='', source_schema='', check_only=false) -%}
   {%- do dbt_virtual.warn_if_experimental_adapter() -%}
   {#-
     Zero-rebuild promotion:
@@ -563,10 +549,15 @@
     4. Validates promoted routines via `validate_routine_exists_sql` and updates `_environments` / `_releases`.
   -#}
   {%- if location is none and dbt_virtual.is_multi_location() -%}
-    {#- One job per location: each registry holds the objects of its own location. -#}
+    {#- One job per location: each registry holds the objects of its own location. Every location passes
+        the gates and guards (`check_only`) before the first one changes, so a refusal in one location
+        does not leave another promoted. The guards run again under the lock. -#}
+    {%- for loc in dbt_virtual.physical_locations() -%}
+      {%- do dbt_virtual.virtual_promote(from_env=from_env, to_env=to_env, release_id=release_id, audit=audit, max_row_drop_pct=max_row_drop_pct, location=loc, skip_empty=true, expected_fps_json=expected_fps_json, allow_unsealed=allow_unsealed, require_sealed=require_sealed, check_coverage=check_coverage, coverage_ignore_before=coverage_ignore_before, data_diff=data_diff, data_diff_max_mismatch_pct=data_diff_max_mismatch_pct, source_database=source_database, source_schema=source_schema, check_only=true) -%}
+    {%- endfor -%}
     {%- set outcomes = [] -%}
     {%- for loc in dbt_virtual.physical_locations() -%}
-      {%- do outcomes.append(dbt_virtual.virtual_promote(from_env=from_env, to_env=to_env, release_id=release_id, audit=audit, max_row_drop_pct=max_row_drop_pct, lock=lock, lock_owner=lock_owner, location=loc, skip_empty=true) | trim) -%}
+      {%- do outcomes.append(dbt_virtual.virtual_promote(from_env=from_env, to_env=to_env, release_id=release_id, lock=lock, lock_owner=lock_owner, location=loc, skip_empty=true, expected_fps_json=expected_fps_json, allow_unsealed=allow_unsealed, require_sealed=require_sealed, source_database=source_database, source_schema=source_schema) | trim) -%}
     {%- endfor -%}
     {%- if (outcomes | select('equalto', 'skipped') | list | length) == (outcomes | length) -%}
       {{ exceptions.raise_compiler_error("dbt-virtual promote: nothing found in any location (" ~ (dbt_virtual.physical_locations() | join(', ')) ~ ") for env=" ~ from_env ~ " release=" ~ release_id) }}
@@ -594,7 +585,7 @@
 
   {%- if data_diff -%}
     {#- Row-level diff against `to_env`; fails above `data_diff_max_mismatch_pct` (report only when none). -#}
-    {%- do dbt_virtual.virtual_data_diff(from_env=from_env, to_env=to_env, release_id=release_id, max_mismatch_pct=data_diff_max_mismatch_pct, source_database=(src_db if cross else ''), source_schema=(src_schema if cross else '')) -%}
+    {%- do dbt_virtual.virtual_data_diff(from_env=from_env, to_env=to_env, release_id=release_id, max_mismatch_pct=data_diff_max_mismatch_pct, location=location, source_database=(src_db if cross else ''), source_schema=(src_schema if cross else '')) -%}
   {%- endif -%}
 
   {%- if release_id != '' -%}
@@ -678,6 +669,10 @@
       {%- endif -%}
     {%- endif -%}
   {%- endfor -%}
+
+  {%- if check_only -%}
+    {{ return('checked') }}
+  {%- endif -%}
 
   {#- Phase 1.5: Query existing pointers in `to_env` for partial promotion & demotion detection -#}
   {%- set existing_env_query -%}
@@ -992,9 +987,27 @@
     SQLMesh-style instant virtual environment bootstrap:
     Creates schema `<env_schema>` and points all virtual views at `from_env`'s active physical tables
     in zero compute time. `from_env` defaults to the `base_environment` config.
+    A persistent environment (the base, or one listed in `env_schemas`) can only be bootstrapped while it has
+    no pointers: this promotes without audit, lock or seal check. DECISION(listed_envs_are_persistent).
   -#}
   {%- set from_env = from_env or dbt_virtual.get_config().get('base_environment', 'prod') -%}
   {%- set env_schema = dbt_virtual.get_env_schema(env) -%}
+
+  {%- set cfg = dbt_virtual.get_config() -%}
+  {%- if env == cfg.get('base_environment', 'prod') or env in (cfg.get('env_schemas', {}) or {}) -%}
+    {%- for loc in (dbt_virtual.physical_locations() if dbt_virtual.is_multi_location() else [none]) -%}
+      {%- set phys_schema = dbt_virtual.physical_schema_for(loc) -%}
+      {%- if adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_environments') is not none -%}
+        {%- set pointers = run_query("SELECT model_name FROM " ~ dbt_virtual.registry_relation(phys_schema, '_environments') ~ " WHERE environment = '" ~ env ~ "' LIMIT 1") -%}
+        {%- if pointers and (pointers.rows | length) > 0 -%}
+          {{ exceptions.raise_compiler_error(
+            "dbt-virtual init-env: Refusing to repoint '" ~ env ~ "': it is a persistent environment and already has objects. "
+            ~ "Use `dbt-virtual promote --from " ~ from_env ~ " --to " ~ env ~ "`, which audits it and takes the lock."
+          ) }}
+        {%- endif -%}
+      {%- endif -%}
+    {%- endfor -%}
+  {%- endif -%}
 
   {#- A multi-location project creates each environment schema in its own location while promoting. -#}
   {%- if not dbt_virtual.is_multi_location() -%}

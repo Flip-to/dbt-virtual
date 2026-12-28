@@ -107,11 +107,10 @@ def test_create_schema_sql_carries_the_location_on_bigquery_only() -> None:
 def test_promote_runs_once_per_location_and_skips_a_location_without_the_release() -> None:
     harness = _harness()
     harness.existing_relations.add(("test_proj", "rt_virtual_physical_us", "us_model__fpus"))
-    # EU registry: the release is not there. US registry: it is.
-    harness.query_responses.append(FakeResult([]))
-    harness.query_responses.append(
-        FakeResult([("us_model", "model", "fpus", "rt_virtual_physical_us.us_model__fpus", None, 2, "us")])
-    )
+    # EU registry: the release is not there. US registry: it is. Read once to check, once to promote.
+    us_row = ("us_model", "model", "fpus", "rt_virtual_physical_us.us_model__fpus", None, 2, "us")
+    for _ in range(2):
+        harness.query_responses += [FakeResult([]), FakeResult([us_row])]
     harness.query_responses.append(FakeResult([]))
     harness.call_macro("virtual_promote", from_env="staging", to_env="prod", release_id="r1")
     joined = "\n".join(harness.executed_queries)
@@ -127,6 +126,48 @@ def test_promote_fails_when_no_location_has_the_release() -> None:
     harness = _harness()
     with pytest.raises(RuntimeError, match="nothing found in any location"):
         harness.call_macro("virtual_promote", from_env="staging", to_env="prod", release_id="nope")
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"expected_fps_json": '{"eu_model": "fpeu", "us_model": "other"}'}, "fingerprint differs from the prod code"),
+        ({"require_sealed": True}, "has no seal"),
+    ],
+)
+def test_a_refusal_in_one_location_changes_no_location(kwargs: dict, message: str) -> None:
+    """The per-location calls used to drop these arguments, so nothing was refused."""
+    harness = _harness()
+    harness.existing_relations |= {
+        ("test_proj", "rt_virtual_physical", "eu_model__fpeu"),
+        ("test_proj", "rt_virtual_physical_us", "us_model__fpus"),
+    }
+    harness.query_responses.append(
+        FakeResult([("eu_model", "model", "fpeu", "rt_virtual_physical.eu_model__fpeu", None, 2, None, "full", "2026-01-01")])
+    )
+    harness.query_responses.append(
+        FakeResult([("us_model", "model", "fpus", "rt_virtual_physical_us.us_model__fpus", None, 2, "us", None, None)])
+    )
+    with pytest.raises(RuntimeError, match=message):
+        harness.call_macro("virtual_promote", from_env="staging", to_env="prod", release_id="r1", lock=True, **kwargs)
+    joined = "\n".join(harness.executed_queries)
+    assert "CREATE OR REPLACE VIEW" not in joined
+    assert "status = 'promoted'" not in joined
+
+
+def test_gates_run_in_every_location_with_their_arguments() -> None:
+    harness = _harness()
+    seen: dict[str, list[dict]] = {"virtual_audit": [], "virtual_data_diff": []}
+    for name, calls in seen.items():
+        harness.macro_overrides[name] = lambda _calls=calls, **kwargs: _calls.append(kwargs) or ""
+    with pytest.raises(RuntimeError, match="nothing found in any location"):
+        harness.call_macro(
+            "virtual_promote", from_env="staging", to_env="prod", release_id="r1", audit=True, check_coverage=False,
+            coverage_ignore_before="2026-01-01", data_diff=True, data_diff_max_mismatch_pct=1.5,
+        )  # fmt: skip
+    assert [c["location"] for c in seen["virtual_audit"]] == ["EU", "US"]
+    assert {(c["check_coverage"], c["coverage_ignore_before"]) for c in seen["virtual_audit"]} == {(False, "2026-01-01")}
+    assert [(c["location"], c["max_mismatch_pct"]) for c in seen["virtual_data_diff"]] == [("EU", 1.5), ("US", 1.5)]
 
 
 def test_promote_with_an_explicit_location_touches_only_that_registry() -> None:

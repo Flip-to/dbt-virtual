@@ -19,8 +19,11 @@ assumed the base is production. With a persistent staging that PR environments s
 ## Decision
 
 An environment listed in `vars.dbt_virtual.env_schemas` is persistent. `drop-env` refuses it unless
-`--allow-listed` is passed, and `promote` audits by default when it is the target. The base environment is still
-refused, with no flag. `init-env --from`, `status --base-env` and `run --base-env` default to `base_environment`.
+`--allow-listed` is passed, and `dbt-virtual promote` audits by default when it is the target. The base environment is
+still refused, with no flag. `init-env` refuses both once they have objects, because it promotes with no audit, lock or
+seal check. `init-env --from` and `status --base-env` default to `base_environment`.
+
+The audit default belongs to the CLI. `dbt run-operation virtual_promote` still audits only with `audit: true`, as before.
 
 ## Why
 
@@ -35,6 +38,7 @@ so production is covered without a new setting. PR environments get their schema
 ## Impact
 
 - A project that lists throwaway environments must pass `--allow-listed` to drop them.
+- Pointing an existing `staging` at `prod` again needs `promote --from prod --to staging`, not `init-env`.
 - `promote` into a listed `staging` now audits by default; `--no-audit` turns it off.
 
 ## Who

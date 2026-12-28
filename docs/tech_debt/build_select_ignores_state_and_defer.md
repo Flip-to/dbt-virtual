@@ -18,8 +18,10 @@ fingerprints (`src/dbt_virtual/cli.py:524-529`) and the `dbt ls` that resolves `
 
 ## Resolution (2026-12-28)
 
-`plan` and `build` pass `--defer` / `--state` / `--defer-state` to every dbt call, and `build` has `--exclude`,
-`--indirect-selection` and `--fail-fast`. Tested as in `defer_blocked_by_other_env_table.md`. `--profiles-dir` was
+`plan` and `build` pass `--defer` / `--state` / `--defer-state` to `dbt compile`, `ls` and `build`, and `build` has `--exclude`,
+`--indirect-selection` and `--fail-fast`. `--defer`, `--state` and `--exclude` are tested with real dbt
+(`defer_blocked_by_other_env_table.md`); for the other flags the test checks the command line
+(`test_cli_build_target_vars_and_defer_are_separate_from_env`). `--profiles-dir` was
 not added: `DBT_PROFILES_DIR` already reaches every dbt call. The rest of this file describes the code at `b17e1b2`.
 
 ## Why it exists
