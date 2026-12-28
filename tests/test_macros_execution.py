@@ -111,6 +111,7 @@ class MacroTestHarness:
             REPO / "macros" / "routing" / "locations.sql",
             REPO / "macros" / "adapters" / "dispatch.sql",
             REPO / "macros" / "lifecycle" / "hooks.sql",
+            REPO / "macros" / "lifecycle" / "build_leases.sql",
             REPO / "macros" / "lifecycle" / "registry_batch.sql",
             REPO / "macros" / "lifecycle" / "guards.sql",
             REPO / "macros" / "lifecycle" / "operations.sql",
@@ -158,6 +159,11 @@ class MacroTestHarness:
             if self.query_executor is not None:
                 rows, column_names = self.query_executor(sql)
                 return FakeResult(rows, column_names)
+            if "table:" in sql and "SELECT environment, owner, expires_at" in sql:
+                # Build leases: nobody else holds one, so every key asked for is this environment's.
+                env = self.vars_dict.get("dbt_virtual", {}).get("environment") or self.target["name"]
+                keys = re.findall(r"'(table:[^']+)'", sql)
+                return FakeResult([(k, f"env:{env}", "later") for k in keys], ["environment", "owner", "expires_at"])
             if self.query_responses:
                 return self.query_responses.pop(0)
             # Routine existence checks see routines whose CREATE statement already ran, like a warehouse.
@@ -546,7 +552,7 @@ def test_seed_incremental_clones_seeds_before_materialization() -> None:
     assert "ADD COLUMN IF NOT EXISTS discount_amount NUMERIC" in executed
     assert "ADD COLUMN IF NOT EXISTS coupon_code STRING" in executed
     # The clone is registered in dbt's relation cache so the materialization treats it as existing.
-    assert [str(r) for r in harness.cache_added_relations] == [
+    assert [str(r) for r in harness.cache_added_relations if r.identifier != "_locks"] == [
         "`test_proj`.`analytics_physical`.`orders_metrics__newfp123456`"
     ]
 

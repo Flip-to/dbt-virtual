@@ -117,7 +117,7 @@ def test_per_model_mode_still_writes_from_the_post_hooks(tmp_path: Path) -> None
 
 
 def test_run_start_hook_seeds_the_clones_the_cli_passes(tmp_path: Path) -> None:
-    # No project-level `seed_incremental_clones()`: only the package hook reads `_dbt_virtual_seed`.
+    # No project-level `seed_incremental_clones()`: only the package hook, which `_dbt_virtual_seeded` turns on.
     yml = PROJECT_YML.replace(
         'on-run-start:\n  - "{{ dbt_virtual.seed_incremental_clones() }}"\n', ""
     )
@@ -131,7 +131,7 @@ def test_run_start_hook_seeds_the_clones_the_cli_passes(tmp_path: Path) -> None:
         "_dbt_virtual_fps": fps,
         "_dbt_virtual_env": "staging",
         "_dbt_virtual_release": "r2",
-        "_dbt_virtual_seed": ["events"],
+        "_dbt_virtual_seeded": [],
     }
     proj.dbt("build", "--target", "staging", "--vars", json.dumps(dbt_vars))
     # History from the prod clone (lower case); only the new row ran through v2.

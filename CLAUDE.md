@@ -14,6 +14,7 @@ macros/
     get_fingerprint.sql       # get_fingerprint() (with 3-level Merkle parent walk fallback), get_config(), is_virtual_node()
   lifecycle/
     hooks.sql                 # Pre/post hooks: clone_if_new_fp() (with virtual_add_columns), sync_env_view() (with _intervals), register_routine_deployment()
+    build_leases.sql          # Lease per physical table: a build never drops a table another live build is creating
     operations.sql            # run-operation macros: virtual_promote, virtual_audit, virtual_rollback, virtual_acquire_lock, virtual_release_lock, virtual_export_state, virtual_init_env, virtual_drop_env, virtual_gc
   materializations/
     routines.sql              # table_function, function, and procedure materializations
@@ -48,6 +49,8 @@ tests/
   test_dbt_bigquery_emulator_e2e.py # Real dbt-core + dbt-bigquery lifecycle against the BigQuery emulator (needs DBT_VIRTUAL_BQ_EMULATOR; skipped otherwise)
   bq_emulator_project.py      # Helper: throwaway dbt project + profile (`api_endpoint`) for the emulator tests
   test_sqlmesh_parity_fixes.py # Gaps found by comparing with SQLMesh (unregistered tables, DAG-depth deploy order, GC-ed rollback)
+  test_build_leases.py        # Build leases, BigQuery dialect and lease SQL per adapter
+  test_dbt_duckdb_build_leases.py # Real dbt-duckdb: a live build's table is kept, a leftover is rebuilt
   test_require_cli_fingerprints.py # `require_cli_fingerprints` guard against bare dbt runs
   test_check_docs_layout.py   # Unit tests for docs/tech-debt/decision/bean layout guard
   test_version.py             # `__version__` matches pyproject.toml

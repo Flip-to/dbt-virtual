@@ -125,7 +125,7 @@
   {%- do dbt_virtual.ensure_registry(location) -%}
   {%- do dbt_virtual.ensure_locks_unique_key(phys_schema, locks_rel) -%}
 
-  {%- do dbt_virtual.exec_sql_statement(dbt_virtual.lock_upsert_sql(locks_rel, env, owner, ttl_minutes)) -%}
+  {%- do dbt_virtual.exec_sql_statement(dbt_virtual.lock_upsert_sql(locks_rel, [env], owner, ttl_minutes)) -%}
 
   {%- set live_query -%}
     SELECT owner, expires_at
@@ -1078,6 +1078,8 @@
     {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.drop_schema_cascade_sql(schema_name)) -%}
   {%- endfor -%}
   {%- do dbt_virtual.exec_ddl_dml("DELETE FROM " ~ env_rel ~ " WHERE environment = '" ~ env ~ "'") -%}
+  {#- A killed build of this environment may have left table leases. -#}
+  {%- do dbt_virtual.delete_build_leases(phys_schema, env) -%}
 {%- endmacro %}
 
 
