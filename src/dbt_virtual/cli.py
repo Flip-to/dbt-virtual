@@ -175,6 +175,16 @@ def _state_args(ns: argparse.Namespace) -> list[str]:
         args.append("--defer")
     if getattr(ns, "state", None):
         args.extend(["--state", ns.state])
+    if getattr(ns, "defer_state", None):
+        args.extend(["--defer-state", ns.defer_state])
+    return args
+
+
+def _compile_args(ns: argparse.Namespace) -> list[str]:
+    """The `dbt compile` behind `plan` and `build`: same target, vars and deferral as the build."""
+    args = ["compile", "--target", _dbt_target(ns), *_state_args(ns)]
+    if _user_vars(ns):
+        args.extend(["--vars", json.dumps(_user_vars(ns))])
     return args
 
 
@@ -441,11 +451,8 @@ def _passthrough_index(args: list[str]) -> int | None:
 def cmd_plan(ns: argparse.Namespace) -> int:
     project_dir = Path(ns.project_dir).resolve()
     if not ns.skip_compile:
-        compile_args = ["compile", "--target", _dbt_target(ns)]
-        if _user_vars(ns):
-            compile_args.extend(["--vars", json.dumps(_user_vars(ns))])
         # `--print-fps` output feeds `export DBT_VIRTUAL_FPS=$(...)`: keep dbt's output off stdout.
-        rc = (_compile_quietly if ns.print_fps else _run_dbt)(compile_args, project_dir)
+        rc = (_compile_quietly if ns.print_fps else _run_dbt)(_compile_args(ns), project_dir)
         if rc != 0:
             return rc
 
@@ -521,10 +528,7 @@ def cmd_plan(ns: argparse.Namespace) -> int:
 def cmd_build(ns: argparse.Namespace) -> int:
     project_dir = Path(ns.project_dir).resolve()
     if not ns.skip_compile:
-        compile_args = ["compile", "--target", _dbt_target(ns)]
-        if _user_vars(ns):
-            compile_args.extend(["--vars", json.dumps(_user_vars(ns))])
-        rc = _run_dbt(compile_args, project_dir)
+        rc = _run_dbt(_compile_args(ns), project_dir)
         if rc != 0:
             return rc
 
@@ -580,9 +584,14 @@ def cmd_build(ns: argparse.Namespace) -> int:
     # selection runs no hooks, so REUSE sync and the snapshot take one `run-operation` instead.
     # A user `--select` narrows the plan, it never widens it: REUSE nodes only get a view pointer,
     # whatever the selector matches. Resolve the selector with `dbt ls` and intersect.
-    if ns.select:
+    if ns.select or ns.exclude:
         selected = _selected_model_names(
-            project_dir, _dbt_target(ns), ns.select, user_vars=_user_vars(ns)
+            project_dir,
+            _dbt_target(ns),
+            ns.select,
+            exclude=ns.exclude,
+            user_vars=_user_vars(ns),
+            state_args=_state_args(ns),
         )
         if selected is None:
             return 1
@@ -628,6 +637,13 @@ def cmd_build(ns: argparse.Namespace) -> int:
     build_args.extend(["--select", " ".join(models_to_build)])
     if ns.full_refresh:
         build_args.append("--full-refresh")
+    if ns.exclude:
+        # `dbt ls` above resolves models only: dbt also has to leave out the excluded tests.
+        build_args.extend(["--exclude", *ns.exclude])
+    if ns.indirect_selection:
+        build_args.extend(["--indirect-selection", ns.indirect_selection])
+    if ns.fail_fast:
+        build_args.append("--fail-fast")
     return _run_build(
         build_args, project_dir, target=_dbt_target(ns), env=ns.env, dbt_vars=dbt_vars
     )
@@ -661,17 +677,19 @@ def _run_build(
 def _selected_model_names(
     project_dir: Path,
     env: str,
-    select: str,
+    select: str | None,
     *,
     exclude: Sequence[str] = (),
     user_vars: dict[str, object] | None = None,
+    state_args: Sequence[str] = (),
 ) -> set[str] | None:
-    """Names of the models a dbt `--select` expression matches (via `dbt ls`), or None on failure."""
+    """Names of the models dbt's `--select` / `--exclude` match (via `dbt ls`), or None on failure."""
     args = [
         *_dbt_command(), "ls", "--quiet", "--target", env,
-        "--resource-type", "model", "--select", select,
-        "--output", "json", "--output-keys", "name",
+        "--resource-type", "model", "--output", "json", "--output-keys", "name", *state_args,
     ]  # fmt: skip
+    if select:
+        args.extend(["--select", select])
     if exclude:
         args.extend(["--exclude", *exclude])
     if user_vars:
@@ -1205,8 +1223,29 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Extra dbt vars as a JSON object, merged under dbt-virtual's own vars (e.g. window vars).",
     )
-    p_build.add_argument("--defer", action="store_true", help="Pass --defer to dbt build.")
-    p_build.add_argument("--state", default=None, help="Pass --state <path> to dbt build (with --defer).")
+    p_build.add_argument(
+        "--exclude", action="append", default=[], help="dbt --exclude expression (repeatable)."
+    )
+    p_build.add_argument(
+        "--indirect-selection",
+        choices=["eager", "cautious", "buildable", "empty"],
+        default=None,
+        help="Pass --indirect-selection to dbt build.",
+    )
+    p_build.add_argument("--fail-fast", action="store_true", help="Pass --fail-fast to dbt build.")
+    for p in (p_plan, p_build):
+        p.add_argument(
+            "--defer", action="store_true", help="Pass --defer to the dbt compile, ls and build this command runs."
+        )
+        p.add_argument(
+            "--state",
+            default=None,
+            help="Pass --state <dir> to the same dbt calls as --defer, for --defer and state: selectors. "
+            "A relative path starts at the project directory.",
+        )
+        p.add_argument(
+            "--defer-state", default=None, help="Pass --defer-state <dir> to the same dbt calls as --defer."
+        )
     p_build.set_defaults(func=cmd_build)
 
     # run

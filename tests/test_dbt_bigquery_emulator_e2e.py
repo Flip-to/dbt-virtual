@@ -305,6 +305,33 @@ def test_adopt_clones_legacy_tables_through_the_real_clone_script(proj: BqProjec
     assert pointers["events"].endswith(f"events__{fp['events']}"), pointers
 
 
+def test_defer_with_state_selectors_and_a_parent_another_environment_built(tmp_path: Path) -> None:
+    """A CI selection (`state:modified` with `--defer`) builds the same whether or not another environment
+    has already built the unselected parent."""
+    up = "{{ config(materialized='table') }}\nselect 1 as a\n"
+    down = "{{ config(materialized='table') }}\nselect a from {{ ref('up') }}\n"
+    p = BqProject(tmp_path, {"up": up, "down": down}, extra_targets=("pr_a", "pr_b"))
+    try:
+        # Production runs without the package; its manifest is the comparison state.
+        p.dbt("run", "--target", "prod", "--target-path", "prodstate",
+              "--vars", json.dumps({"dbt_virtual": {"enabled": False}}))  # fmt: skip
+        p.query(f"update {_fq(p, p.schemas['prod'], 'up')} set a = 100 where true")
+        ci = ["--select", "state:modified.body", "--exclude", "up",
+              "--defer", "--state", str(p.dir / "prodstate")]  # fmt: skip
+
+        p.write_models({"down": down.replace("select a ", "select a + 1 as a ")})
+        assert p.cli("build", "--env", "pr_a", *ci) == 0
+        assert p.query(f"select a from {_fq(p, p.schemas['pr_a'], 'down')}") == [(101,)]  # deferred to prod
+
+        assert p.cli("build", "--env", "pr_b", "--select", "up") == 0  # now the shared table exists
+        p.write_models({"down": down.replace("select a ", "select a + 2 as a ")})
+        assert p.cli("build", "--env", "pr_a", *ci) == 0
+        assert p.query(f"select a from {_fq(p, p.schemas['pr_a'], 'down')}") == [(3,)]
+        assert [t for t, _ in p.tables(p.schemas["pr_a"])] == ["down"]
+    finally:
+        p.drop_everything()
+
+
 def test_two_overlapping_builds_never_drop_each_others_table(tmp_path: Path) -> None:
     """`pr_b` builds the same new incremental while `pr_a` is still running a later model. Before the build
     leases, `pr_b` took the unregistered table for a leftover, dropped it and both builds exited 0."""

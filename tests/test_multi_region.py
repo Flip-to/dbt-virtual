@@ -166,17 +166,15 @@ def test_export_state_merges_every_location() -> None:
     for schema in ("rt_virtual_physical", "rt_virtual_physical_us"):
         for registry in ("_environments", "_releases"):
             harness.existing_relations.add((harness.target["database"], schema, registry))
-    # Per location: environment rows, physical tables, registered tables, build quality.
+    # Per location: environment rows, physical tables, registered tables with their build quality.
     harness.query_responses.extend(
         [
             FakeResult([("staging", "eu_model", "fpeu"), ("prod", "eu_model", "fpeu0")]),
             FakeResult([("eu_model__fpeu",)]),
-            FakeResult([("rt_virtual_physical.eu_model__fpeu",)]),
-            FakeResult([]),  # build_quality rows (promotion guards)
+            FakeResult([("rt_virtual_physical.eu_model__fpeu", "full")]),
             FakeResult([("staging", "us_model", "fpus")]),
             FakeResult([("us_model__fpus",)]),
-            FakeResult([("rt_virtual_physical_us.us_model__fpus",)]),
-            FakeResult([]),
+            FakeResult([("rt_virtual_physical_us.us_model__fpus", "full")]),
         ]
     )
     harness.call_macro("virtual_export_state", env="staging", base_env="prod")

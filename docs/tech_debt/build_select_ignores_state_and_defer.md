@@ -1,5 +1,6 @@
 ---
-status: open
+status: paid
+paid_by: Flip-to/dbt-virtual#47
 area: ci
 impact: medium
 effort: s
@@ -15,8 +16,13 @@ fingerprints (`src/dbt_virtual/cli.py:524-529`) and the `dbt ls` that resolves `
 (`_selected_model_names`, `cli.py:635-666`) get neither. The `build` parser (`cli.py:1168-1196`) also has no
 `--exclude`, `--indirect-selection`, `--fail-fast`, `--defer-state` or `--profiles-dir`.
 
-The code marker `TECH_DEBT(build_select_ignores_state_and_defer)` is not in place yet: the review that wrote this
-file was not allowed to change package code (2026-12-28). Add it at `_selected_model_names` with the fix.
+## Resolution (2026-12-28)
+
+`plan` and `build` pass `--defer` / `--state` / `--defer-state` to `dbt compile`, `ls` and `build`, and `build` has `--exclude`,
+`--indirect-selection` and `--fail-fast`. `--defer`, `--state` and `--exclude` are tested with real dbt
+(`defer_blocked_by_other_env_table.md`); for the other flags the test checks the command line
+(`test_cli_build_target_vars_and_defer_are_separate_from_env`). `--profiles-dir` was
+not added: `DBT_PROFILES_DIR` already reaches every dbt call. The rest of this file describes the code at `b17e1b2`.
 
 ## Why it exists
 

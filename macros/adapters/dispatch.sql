@@ -1165,13 +1165,19 @@ $$
 {% macro env_placeholders_sql(sql_text, env_name=none) -%}
   {#- Replace references to virtual objects in `env_name`'s schemas with a placeholder naming the
       object's custom schema, so promotion can point each reference at the right schema of the
-      target environment. Several custom schemas may share one schema in `env_name` (e.g. a
+      target environment. A parent that `--defer` resolved to a table is mapped back too: the promoted object
+      must read the target environment's own view of it. Several custom schemas may share one schema in `env_name` (e.g. a
       single-dataset staging), so this goes object by object, not schema by schema. -#}
   {%- set result = namespace(sql=sql_text) -%}
+  {%- set deferring = invocation_args_dict is defined and invocation_args_dict.get('defer')
+    and dbt_virtual.get_config().get('ref_resolution', 'env_view') != 'physical' -%}
   {%- if graph is defined and graph.nodes is defined -%}
     {%- for node in graph.nodes.values() -%}
       {%- if dbt_virtual.is_virtual_node(node) -%}
         {%- set key = dbt_virtual.node_schema_key(node) -%}
+        {%- if deferring -%}
+          {%- set result.sql = dbt_virtual.undefer_parent_sql(result.sql, node, dbt_virtual.env_placeholder_token(key)) -%}
+        {%- endif -%}
         {%- set schema = dbt_virtual.env_schema_for(env_name, key) -%}
         {%- set ident = dbt_virtual.env_object_identifier(node) -%}
         {%- set pattern = '(?<![0-9A-Za-z_$])' ~ modules.re.escape(schema) ~ '(?=[`"]?\\.[`"]?' ~ modules.re.escape(ident) ~ '(?![0-9A-Za-z_$]))' -%}
@@ -1181,6 +1187,32 @@ $$
   {%- endif -%}
   {#- Other references qualified with the environment's default schema: previous behaviour. -#}
   {{ return(dbt_virtual.env_schema_placeholder_sql(result.sql, dbt_virtual.env_schema_for(env_name, none))) }}
+{%- endmacro %}
+
+
+{% macro undefer_parent_sql(sql_text, node, env_schema) -%}
+  {#- Point references to the tables `deferred_parent_relation` can return for `node` at its view in `env_schema`.
+      TECH_DEBT(promote_does_not_check_deferred_parents): nothing checks that the target has that view. -#}
+  {%- set tables = [{
+    'database': dbt_virtual.node_attr(node, 'database'),
+    'schema': dbt_virtual.node_attr(node, 'schema'),
+    'alias': dbt_virtual.node_attr(node, 'alias')
+  }] -%}
+  {%- if dbt_virtual.node_attr(node, 'defer_relation', none) -%}
+    {%- do tables.append(dbt_virtual.node_attr(node, 'defer_relation')) -%}
+  {%- endif -%}
+  {%- set view = api.Relation.create(
+    database=dbt_virtual.active_database(), schema=env_schema, identifier=dbt_virtual.env_object_identifier(node)
+  ) | string -%}
+  {%- set result = namespace(sql=sql_text) -%}
+  {%- for table in tables if table['database'] and table['schema'] and table['alias'] -%}
+    {%- set parts = [] -%}
+    {%- for part in [table['database'], table['schema'], table['alias']] -%}
+      {%- do parts.append('[`"]?' ~ modules.re.escape(part) ~ '[`"]?') -%}
+    {%- endfor -%}
+    {%- set result.sql = modules.re.sub('(?<![0-9A-Za-z_$`"-])' ~ parts | join('[.]') ~ '(?![0-9A-Za-z_$])', view, result.sql) -%}
+  {%- endfor -%}
+  {{ return(result.sql) }}
 {%- endmacro %}
 
 

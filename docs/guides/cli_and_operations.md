@@ -25,6 +25,7 @@ dbt-virtual plan --env staging --state-file state.json
 | `--state-file` | `None` | JSON file from `dbt-virtual status --output state.json` with live warehouse pointers. Without it, nothing is classified `REUSE` or `SEED_INCREMENTAL`. A physical table is only `REUSE` when it exists **and** the registry points at it (`registered_physical_tables`), so a table left by a failed build is rebuilt. |
 | `--skip-compile` | `False` | Reuse the existing `target/manifest.json`. |
 | `--known-schema` | none | Repeatable. Extra schema names to strip from SQL before hashing. Rarely needed now that ref locations are stripped automatically; see [How It Works](how_it_works.md) for when it still is. |
+| `--defer`, `--state <dir>`, `--defer-state <dir>` | none | Same as on `build`, for the compile. |
 | `--format` | `"text"` | Output format: `"text"` or `"json"`. |
 
 The base environment for `SEED_INCREMENTAL` detection is the `base_env_state` of the state file (`status --base-env`); there is no `--base-env` flag on `plan`.
@@ -48,7 +49,7 @@ What it runs, in order. Every dbt call gets `--target <env>` and the same `--var
 1. `dbt compile` (unless `--skip-compile`), fingerprints, plan.
 2. Incremental seeding, in dbt's `on-run-start`: leases the new incremental tables and clones the base environment's table for every selected new incremental that has a complete one there. That includes a model planned as `FULL_BUILD` only because there was no `--state-file`; `--full-refresh` clones nothing, and on BigQuery a model whose partitioning or clustering changed is built in full. The build stops here, before any view changes, when another environment is building one of those tables (see [`build_lease_minutes`](configuration_reference.md#build_lease_minutes)).
 3. View sync for `REUSE` tables, also in `on-run-start`: re-points their environment views and pointers.
-4. `dbt build --select <models to build>`; steps 2, 3 and 5 are hooks of this one call. Your `--select` only narrows the planned models.
+4. `dbt build --select <models to build>`; steps 2, 3 and 5 are hooks of this one call. Your `--select` / `--exclude` only narrow the planned models.
 5. Release snapshot, in `on-run-end`, when `--release` is set and no node failed: adds every other virtual node's current pointer to the release, so the release describes the whole environment.
 
 If nothing needs building, there is no `dbt build`: `dbt run-operation virtual_finalize_plan` does steps 3 and 5.
@@ -58,7 +59,12 @@ If nothing needs building, there is no `dbt build`: `dbt run-operation virtual_f
 | `--env` | `"staging"` | Target virtual environment to build (also used as the dbt `--target`). |
 | `--release` | `""` | Release identifier recorded in `_releases` and `_environments`. |
 | `--state-file` | `None` | Warehouse state from `dbt-virtual status --output`, used to skip `REUSE` models. |
-| `--select` | `None` | dbt `--select` expression that narrows the planned selection. |
+| `--select` | `None` | dbt `--select` expression that narrows the plan: only planned models it matches are built. State selectors (`state:modified+`) work with `--state`. |
+| `--exclude` | none | Repeatable. dbt `--exclude` expression, removed from the plan the same way and passed to `dbt build`, so it can also leave out tests. |
+| `--defer` | `False` | Passed to `dbt compile`, `ls` and `build`. An unselected parent is read from the shared physical table when any environment has finished a full build of its current version, through this environment's view when that view shows the same table, and otherwise from the relation the `--state` manifest names. A table that is still being built, or was built over a window or with `--empty`, is read only when this environment's own view already shows it; with no other relation to read, the model stops with an error. A *view* built this way can break later: `gc` may drop the parent's table once no other environment uses it. Before you `promote` a view or routine built this way, the target must already have the parent in a compatible version, because the release does not contain it. `dbt retry` does not defer this way: run `build` again. |
+| `--state <dir>`, `--defer-state <dir>` | `None` | Passed to `dbt compile`, `ls` and `build`. A relative path starts at the project directory. |
+| `--indirect-selection` | dbt's default | Passed to `dbt build`. |
+| `--fail-fast` | `False` | Passed to `dbt build`. |
 | `--full-refresh` | `False` | Plan every table/incremental model as `FULL_BUILD` and pass `--full-refresh` to dbt. |
 | `--start` | `None` | Optional interval start timestamp/date recorded in `_intervals`. |
 | `--end` | `None` | Optional interval end timestamp/date recorded in `_intervals`. |

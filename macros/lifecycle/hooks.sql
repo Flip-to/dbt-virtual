@@ -816,13 +816,7 @@
       that finished. A `partial` base table (windowed or `--empty` build) is left out, as in the plan: a clone
       would hand its missing rows to another environment. A base registry in another project may predate
       `build_quality`, and is not migrated from here. -#}
-  {%- set has_quality = true -%}
-  {%- if base_database is not none and adapter.get_columns_in_relation is defined -%}
-    {%- set base_registry = adapter.get_relation(database=base_database, schema=base_schema, identifier='_environments') -%}
-    {%- if base_registry is not none -%}
-      {%- set has_quality = 'build_quality' in (adapter.get_columns_in_relation(base_registry) | map(attribute='name') | map('lower') | list) -%}
-    {%- endif -%}
-  {%- endif -%}
+  {%- set has_quality = base_database is none or dbt_virtual.registry_has_build_quality(base_schema, base_database) -%}
   {%- set base_query -%}
     SELECT model_name, physical_identifier, fingerprint{{ ', build_quality' if has_quality }}
     FROM {{ dbt_virtual.registry_relation(base_schema or phys_schema, '_environments', base_database) }}
@@ -850,6 +844,42 @@
   {%- endif -%}
 
   {{ return({'base_map': base_map, 'base_fp_map': base_fp_map, 'registered': dbt_virtual.registered_physical_tables(phys_schema)}) }}
+{%- endmacro %}
+
+
+{% macro registry_has_build_quality(schema, database) -%}
+  {#- False for a registry written by a release older than the column. -#}
+  {%- set env_rel = adapter.get_relation(database=database, schema=schema, identifier='_environments') -%}
+  {%- if env_rel is none or adapter.get_columns_in_relation is not defined -%}
+    {{ return(true) }}
+  {%- endif -%}
+  {{ return('build_quality' in (adapter.get_columns_in_relation(env_rel) | map(attribute='name') | map('lower') | list)) }}
+{%- endmacro %}
+
+
+{% macro physical_table_quality(phys_schema) -%}
+  {#- {physical table: `build_quality` of its latest registration}, for every table an environment or release
+      points at. The value is none in rows older than the column, and when the registry lacks it. -#}
+  {%- set quality = 'build_quality' if dbt_virtual.registry_has_build_quality(phys_schema, dbt_virtual.active_database()) else 'NULL AS build_quality' -%}
+  {#- One row per table comes back: `_releases` keeps every release ever built. -#}
+  {%- set quality_query -%}
+    SELECT physical_identifier, build_quality FROM (
+      SELECT physical_identifier, build_quality, ROW_NUMBER() OVER (PARTITION BY physical_identifier ORDER BY ts DESC) AS rn FROM (
+      SELECT physical_identifier, {{ quality }}, updated_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments') }} WHERE resource_type = 'model'
+      UNION ALL
+      SELECT physical_identifier, {{ quality }}, created_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_releases') }} WHERE resource_type = 'model'
+      ) AS q
+    ) AS ranked
+    WHERE rn = 1
+  {%- endset -%}
+  {%- set quality_rows = run_query(quality_query) -%}
+  {%- set latest = {} -%}
+  {%- if quality_rows -%}
+    {%- for r in quality_rows.rows -%}
+      {%- do latest.update({r[0].split('.')[-1]: r[1]}) -%}
+    {%- endfor -%}
+  {%- endif -%}
+  {{ return(latest) }}
 {%- endmacro %}
 
 

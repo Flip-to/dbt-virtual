@@ -9,9 +9,11 @@ d) the audit compares BigQuery partitions of the candidate with the current targ
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from unittest.mock import patch
 
+import duckdb
 import pytest
 
 from dbt_virtual.cli import main
@@ -141,19 +143,27 @@ def test_export_state_lists_partial_physical_tables_by_latest_registration() -> 
         [
             FakeResult([]),  # env pointers
             FakeResult([]),  # existing tables
-            FakeResult([]),  # registered tables
-            FakeResult(
-                [
-                    ("analytics_physical.orders__fp1", "partial", "t1"),
-                    ("analytics_physical.events__fp2", "partial", "t1"),
-                    ("analytics_physical.events__fp2", "full", "t2"),  # rebuilt in full later
-                ]
+            FakeResult(  # the latest registration of each table
+                [("analytics_physical.orders__fp1", "partial"), ("analytics_physical.events__fp2", "full")]
             ),
         ]
     )
     harness.call_macro("virtual_export_state", env="staging", base_env="prod")
     state = json.loads(next(m for m in harness.logs if "DBT_VIRTUAL_STATE_JSON:" in m).split(":", 1)[1])
     assert state["partial_physical_tables"] == ["orders__fp1"]
+    assert state["registered_physical_tables"] == ["events__fp2", "orders__fp1"]
+    # A table rebuilt in full after a partial build counts as full.
+    con = duckdb.connect()
+    con.execute("create schema analytics_physical")
+    for registry, ts in (("_environments", "updated_at"), ("_releases", "created_at")):
+        con.execute(
+            f"create table analytics_physical.{registry}"
+            f"(physical_identifier text, build_quality text, resource_type text, {ts} timestamp)"
+        )
+    con.execute("insert into analytics_physical._releases values ('p.e', 'partial', 'model', '2026-01-01')")
+    con.execute("insert into analytics_physical._environments values ('p.e', 'full', 'model', '2026-01-02')")
+    query = next(q for q in harness.executed_queries if "ROW_NUMBER" in q)
+    assert con.execute(re.sub(r"`[^`]*`\.`|`", "", query)).fetchall() == [("p.e", "full")]
 
 
 def _node(name: str, sql: str) -> dict:
