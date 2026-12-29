@@ -179,6 +179,17 @@ def interval_writers(package_vars: dict[str, Any]) -> list[str] | None:
     return declared
 
 
+def merge_ranges(ranges: list[list[str]]) -> list[tuple[date, date]]:
+    """`[start, end)` day ranges as the fewest continuous ones that cover the same days."""
+    merged: list[tuple[date, date]] = []
+    for start, end in sorted((date.fromisoformat(a), date.fromisoformat(b)) for a, b in ranges):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
 def interval_config(
     node: dict[str, Any], *, companion_state: Any = None, adapter_type: str = "bigquery"
 ) -> IntervalConfig | None:

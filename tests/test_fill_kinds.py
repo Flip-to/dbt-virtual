@@ -13,6 +13,7 @@ from dbt_virtual.intervals import (
     interval_config,
     interval_vars,
     interval_writers,
+    merge_ranges,
 )
 
 DECLARED = {"column": "event_date", "start": "2024-01-01", "lookback": 3}
@@ -148,3 +149,12 @@ def test_interval_writers_is_a_list_of_environment_names() -> None:
     for wrong in ("prod", {"prod": 1}, [""], [1]):
         with pytest.raises(IntervalConfigError, match="interval_writers"):
             interval_writers({"interval_writers": wrong})
+
+
+def test_merge_ranges_joins_overlapping_and_touching_ranges() -> None:
+    day = date.fromisoformat
+    ranges = [["2026-01-05", "2026-01-07"], ["2026-01-01", "2026-01-03"], ["2026-01-03", "2026-01-04"]]
+    assert merge_ranges(ranges + [["2026-01-06", "2026-01-09"]]) == [
+        (day("2026-01-01"), day("2026-01-04")),
+        (day("2026-01-05"), day("2026-01-09")),
+    ]

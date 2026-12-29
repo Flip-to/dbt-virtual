@@ -190,6 +190,10 @@ dbt-virtual promote \
 |---|---|---|
 | `--from` / `--to` | `staging` / `prod` | Source and target environments. |
 | `--release` | required | Release to promote. |
+| `--fill` | `False` | First build, in the `--from` environment, the days that tracked `interval` tables of the release miss, then promote. One `dbt build` per continuous range, which can build again some days that exist. The target keeps its old version until the promotion. It needs `interval_vars`, the code must be the release's, and it cannot be used with `--skip-fingerprint-check` or `--source-location`. It does not rebuild a partial `table` or `preview_only` table: those are still refused. |
+| `--dry-run` | `False` | With `--fill`: show the day ranges and stop. |
+| `--max-fill-days` | unlimited | With `--fill`: refuse to build more days than this. |
+| `--fill-target` | `--from` | With `--fill`: the dbt `--target` of the builds. |
 | `--audit` / `--no-audit` | on when `--to` is the base environment or listed in `env_schemas` | Run the `audit` gate first. |
 | `--max-row-drop-pct` | `100.0` | Row-drop threshold for `--audit`. |
 | `--no-coverage-check` / `--coverage-ignore-before` | off / unset | Coverage part of the audit (BigQuery). |
