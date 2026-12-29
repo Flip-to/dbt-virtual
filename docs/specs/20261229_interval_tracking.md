@@ -85,54 +85,63 @@ is to rebuild them.
 
 ### 2. Which days a table holds
 
-`_intervals` becomes the record of days per physical table: one row per continuous range `[start, end)` in UTC days, with
-when it was built (`built_at`), `origin` (`built` or `inherited`) and `table_created_at`.
+Two rules keep everything else as it is today:
 
-PR 51 first recorded the window in the registry and dropped it, because the record outlived the data
-(`docs/decisions/20261228_reuse_partial_tables_of_the_same_window.md`, Alternatives). Each case it names has an answer:
+- **A table with no recorded days is judged by `build_quality`, as today.** Days are recorded only for a table that was
+  created with this feature on. An older table stays as it is until a new version replaces it.
+- **Below a model that dbt-virtual does not build, `interval` has no effect**, and `plan` says so. Nothing knows what that
+  model held, so days built in one environment prove nothing in another. A build without a window can be promoted as
+  today, and a windowed one keeps its environment in the table's name, as PR 51 does (`_built_from_other_data`).
 
-| How a record went stale in PR 51 | Answer |
+For the other `interval` models, `_intervals` becomes the record of days per physical table: one row per continuous range
+`[start, end)` in UTC days, with when it was built (`built_at`), `origin` (`built` or `inherited`) and
+`table_created_at`. The range is what the window vars hold at run time, wherever they are set, defaults included.
+
+| How a record could go stale | Answer |
 |---|---|
-| A build overwrites the table and stops before it registers | The days a run will write are removed in on-run-start, **before** it writes, and added in on-run-end after it succeeds. A crash leaves days missing, never days too many |
+| A build overwrites days and stops before it registers | The days a run will write are removed in on-run-start and added in on-run-end after it succeeds. A crash leaves days missing, never days too many |
+| A run creates or replaces the table (`--full-refresh`, or the table is gone) | All its rows are removed in on-run-start, not only the days of the window. `gc` deletes the rows of the tables it drops |
+| `dbt retry` | Hooks get no selection in a retry. The removal uses the list of failed models that `dbt-virtual` passes (`_dbt_virtual_retry`); a plain `dbt retry` without it stops with a message |
 | Two builds overlap | A new lease, below |
-| `dbt retry` | on-run-start runs again in the retry, so it removes the same days again |
-| An older package version replaces the table | `table_created_at` no longer matches the warehouse, so the rows are ignored. An older version that writes into the table without replacing it is not caught: upgrade every writer first. DuckDB and PostgreSQL give no creation time, so there the case is not caught at all |
+| An older package version writes the table | If it replaces the table, `table_created_at` no longer matches and the rows are ignored. DuckDB and PostgreSQL give no creation time, and an older version that only adds data is not caught anywhere: upgrade every writer first |
 
-**The lease.** Today's build lease is not enough: it covers only the incremental tables that a run is about to create,
-not a registered table and not `--full-refresh`, and two builds of one environment share it
-(`docs/decisions/20261228_build_leases_per_physical_table.md`, Impact). Every write to an `interval` table needs a lease
-owned by the **run**, held from the removal to the insert. The insert happens only if the run still holds it, because
-it expires (120 minutes by default).
+PR 51 met the first, third, fourth and fifth of these and dropped its record of windows because of them
+(`docs/decisions/20261228_reuse_partial_tables_of_the_same_window.md`, Alternatives).
 
-**Recorded days replace `build_quality` for `interval` models.** Otherwise a table filled with 3 days and then 7 would
-stay `partial`, although all 10 are recorded. This changes every reader of `build_quality`: the promotion guard, the
-planner, seeding, deferral, reused views and rollback. An `--empty` build records no days.
+**A day is recorded only if what the run read was complete for it**: every `interval` parent held that day, extended by
+the model's `lookback`, and every other virtual parent was complete **at that moment**. A parent completed later does
+not make the child right. For the same reason, a day stops counting when a parent builds that day again after it.
 
 **Built is not the same as settled.** `lookback: N` means data can arrive N days late. A day still inside the lookback
 counts as present, and the next fill builds it again. A day that has left the lookback counts only if it was built at
 least N days after it. So a full build made today is complete today, and a candidate built a month ago must refresh the
 days that were recent back then.
 
-**Tables from before this feature start with no recorded days.** `full` is not evidence: a windowed build is registered
-as `full` today (Problem, 1). The owner declares the days of an existing table once, with an explicit command, as
-`adopt` does for tables.
+**The lease.** Today's build lease covers only the incremental tables that a run is about to create, not a registered
+table and not `--full-refresh`, and two builds of one environment share it
+(`docs/decisions/20261228_build_leases_per_physical_table.md`, Impact). Every write to an `interval` table needs one:
+
+- its owner is the environment **and** the run. A new build of the same environment still takes it over at once, so a
+  push never waits for a cancelled CI run, as that decision wanted;
+- a run checks that it still holds the lease before each model writes and before it records days. One that lost it stops;
+- `promote` holds it from its check until the views have moved.
+
+Not covered: a query already running in the warehouse when its lease is taken over.
 
 A model cannot be `interval` if it sets `partition_expiration_days`: the warehouse would drop days that stay recorded.
 A promotion that clones the table into another project copies its rows of `_intervals`, with the new creation time.
 
-### 3. Whose days count
+### 3. Who may write into a table
 
-Two builds of one day are the same only if they read the same data. So:
+An unchanged model has the same table in a PR and in production, so filling it from the PR would change production with
+no promotion. The rule:
 
-- a day counts only when every `interval` ancestor holds it, extended by the model's `lookback`, and every other virtual
-  table above is complete;
-- **below a model that dbt-virtual does not build, days never count for another environment.** Nothing says what that
-  model held. The table keeps the environment in its name, as PR 51 does (`_built_from_other_data`), and production
-  builds its own.
-
-**A build never writes days into a table that another persistent environment points at.** An unchanged model has the same
-table in a PR and in production, so filling it from the PR would change production with no promotion. The PR reuses that
-table as it is. Only `run` in the environment itself writes there.
+- the base environment may write the tables it points at;
+- no other environment writes a table that the base environment points at, or pointed at in a release that can still be
+  rolled back to. It reuses the table as it is;
+- when only other persistent environments share a table, the one that built it writes it;
+- PR environments may fill the same table, when it is none of the above;
+- a windowed `--full-refresh` of a table that any persistent environment points at is refused, also in that environment.
 
 ### 4. The dates leave the fingerprint
 
@@ -144,27 +153,29 @@ vars:
     interval_vars: {start: backfill_start, end: backfill_end}
 ```
 
-For `interval` models, the compile that computes fingerprints gives those vars two fixed dates, and the build gives them
-the real ones: one table per code, whatever the window. `build` already compiles separately from building, so this adds
-no dbt invocation. Every other kind keeps the window in its name:
+An `interval` model is then hashed from its SQL compiled with two fixed dates, and built with the real ones: one table
+per code, whatever the window. The other models still need the real dates in their hash, so a project that uses this
+setting pays one more `dbt compile` per `plan` and `build`.
 
-- `rebuild` and `preview_only` tables, in every environment and every entry point, not only in PR environments;
-- virtual views and routines that render a window var. Their SQL is stored with its dates and replayed on promotion, so
-  a view without its window in the fingerprint would reach production filtered to the PR's days. Everything below such a
-  view keeps the window too, so a project gains only after moving the window out of its views.
+**Every other kind keeps today's names**: dates that a model renders stay in its fingerprint, and PR environments add the
+window as PR 51 does. This includes virtual views and routines. Their SQL is stored with its dates and replayed on
+promotion, so a view without its window in the fingerprint would reach production filtered to the PR's days. An
+`interval` model below such a view still gets one table per window, so a project gains only after moving the window out
+of its views.
 
 The setting is opt-in. Turning it on renames once every `interval` table whose SQL holds the window.
 
 ### 5. Promotion
 
-`promote` works out, for each table of the release, the days from `start` to today that are missing:
+For each table with recorded days **whose pointer would change**, `promote` works out the days from `start` to today that
+are missing. A table that production already uses is only listed when it is behind: the release does not change it.
 
 1. **Nothing missing**: it moves the views. No table is built (SQLMesh calls this a virtual update).
 2. **Days missing**: it changes nothing, lists the model and its missing ranges, and exits with an error.
 3. **`promote --fill`**: it first completes the release **in the environment that built it**, and then promotes the
    completed release. Production shows the old version until then.
-4. **An incomplete `preview_only` table**: always refused, also with `--fill`. The message names the command that builds
-   the whole model.
+4. **An incomplete table that has no recorded days** (`preview_only`, or below a model that is not virtual): always
+   refused, as today, also with `--fill`. The message names the command that builds the whole model.
 
 Filling in the release's own environment matters. By default `ref()` reads the views of the current environment, so a
 fill that ran as production would build a changed child from the **old** parent. It also gives a windowed `rebuild` table
@@ -182,11 +193,12 @@ that the person who typed `promote` may not expect.
 
 ### 6. Closing today's gap first
 
-Before any of this, a build whose `--vars` hold a value that looks like a date is registered as `partial`, unless the
-var is listed in a new `complete_build_vars`:
+Before any of this, a run whose `--vars` hold a value that looks like a date counts as windowed, unless the var is listed
+in a new `complete_build_vars`. What it does to a table depends on the result:
 
-- it applies to a table, view or routine the build **creates**. A scheduled run that adds days to a complete table with
-  dates in `--vars` leaves it `full`; otherwise PRs would stop cloning production tables;
+- a windowed run that creates or replaces a table, view or routine makes it `partial`;
+- one that adds to an existing table keeps its quality. `full` stays `full`, or PRs would stop cloning production's
+  tables after a scheduled run with dates. `partial` stays `partial`; today a second windowed push would make it `full`;
 - virtual views get a `build_quality` too. Today they have none, and the guard reads none as full;
 - the package's own vars (`_dbt_virtual_*`) are exempt: a release id can look like a date.
 
@@ -214,15 +226,15 @@ So 44 of the 72 incremental models (61%) are preview-only. 10 of the 38 merge mo
 the first candidates to become `interval`, if their strategy changes to replacing days.
 
 **That project gains nothing from filling days until its models in between are virtual.** All 13 models are below a
-model that dbt-virtual does not build (a view or a function), so by section 3 the days a PR builds do not count for
-production. All 13 also have a preview-only model above them. In order:
+model that dbt-virtual does not build (a view or a function), so by section 2 the declaration has no effect on
+them yet. All 13 also have a preview-only model above them. In order:
 
 1. make the views and functions between them virtual, and move the window out of the views. How many of them render a
    window var was not counted;
 2. then a change to one of the 13 lets production fill only what is missing;
 3. a change to a preview-only model above still costs a whole build of that one.
 
-Before that, it gains safety only: a windowed table is refused, with the reason.
+Before that, it gains only PR 1: a windowed table is refused, with the reason.
 
 ### Sharing between PRs with different dates
 
@@ -247,13 +259,13 @@ a cheaper CI, dbt State would be the option to try first.
 | | dbt State | dbt-virtual |
 |---|---|---|
 | Decides reuse by | hash of the parsed rendered SQL, **and** whether the data above changed (`lag_tolerance`, 45 minutes by default) [1] [2] | hash of the SQL, config and everything above it. It does not look at new data |
-| What it reuses | skips the object in place, or clones a match from any environment; test results too [1] | the physical table itself, through a view. Tests run again |
+| What it reuses | skips the object in place, or clones a match from any environment; test results too [1] | the physical table itself, through a view. No test results: tests run only for the models it builds |
 | Promotion without rebuild | no promotion step is described. A production run can clone a match built elsewhere, such as in CI [1] | the views move, nothing is copied |
 | Virtual environments | not stated. Each environment has its own objects, cloned or built | yes |
 | Rollback | not stated | moves the views back to an earlier release, while its tables exist |
 | Days held by a table | not stated, and nothing says that a table built over a window is known to be incomplete | this spec |
 | Incremental model with new code | clones the production table and runs the new code on top [1] [3], as `SEED_INCREMENTAL` does | the same today; this spec records those days as `inherited` |
-| dbt versions | built into dbt 1.13 and 2; a plugin for 1.9 to 1.12 [4] | dbt 1.8 and later 1.x for the CLI, not 2 (`pyproject.toml`, `dbt_project.yml`) |
+| dbt versions | built into dbt 1.13 and 2; a plugin for 1.9 to 1.12 [4] | dbt 1.6 to 1.x, not 2 (`dbt_project.yml`) |
 | Warehouses | Snowflake, Databricks, BigQuery, Redshift [4] | BigQuery and Snowflake first, DuckDB, PostgreSQL, Databricks (experimental) |
 | Needs at run time | a dbt platform account, a service token, and access to its servers [5]. Without them dbt builds everything as usual [1] [5] | nothing outside the warehouse |
 | Who maintains it | the vendor | us |
@@ -327,10 +339,10 @@ Stacked PRs, each with its tests, its decision file, and no change for projects 
 |---|---|---|
 | 1 | Dates in `--vars` make a build `partial`, views included; `virtual_promote` refuses it (section 6) | none |
 | 2 | `interval` config, its checks, and the fill kind in `plan`. No change in behavior | none |
-| 3 | A lease owned by the run, for every write to an `interval` table | 2 |
-| 4 | `_intervals` records days; a command declares the days of an existing table; `status` shows them. Nothing reads them to decide | 3 |
-| 5 | For `interval` models, recorded days replace `build_quality` in every reader; `promote` lists missing days and refuses | 4 |
-| 6 | A build never writes into a table that another persistent environment points at | 5 |
+| 3 | A lease per run, for every write to an `interval` table and during `promote` | 2 |
+| 4 | `_intervals` records days; `status` shows them. Nothing reads them to decide | 3 |
+| 5 | `promote` lists missing days and refuses; every other reader of `build_quality` (planner, seeding, deferral, rollback) uses the days of a table that has them | 4 |
+| 6 | Who may write into a table (section 3) | 5 |
 | 7 | `interval_vars`: the dates leave the fingerprint of `interval` models; `build` fills one table per model | 5, 6 |
 | 8 | `promote --fill` | 7 |
 
@@ -357,15 +369,16 @@ tested on the emulator.
 | PR | Test | Expected |
 |---|---|---|
 | 1 | The two promotions of 3 of 10 days in Problem, and one of a virtual view that renders the dates | all refused, production unchanged |
-| 1 | A scheduled run adds days to a complete table with dates in `--vars` | still `full`, still cloned by PRs |
+| 1 | A scheduled run adds days to a complete table with dates in `--vars`; a second windowed push to a partial one; a dated run of a `table` model | `full` and still cloned by PRs; `partial`; `partial` |
 | 2 | Declare `interval` on a merge model, on one that reads itself, and on one with expiring partitions | all refused, with the reason |
-| 3 | Two runs of one environment, and one with `--full-refresh`, write the same table | the second stops before it writes |
-| 4 | Kill a build between the write and the registration, then retry; let a lease expire during a build | no day recorded that the table lacks |
+| 3 | Two environments write the same table, one with `--full-refresh`; two runs of one environment; a build during `promote` | the second stops before it writes; the first stops and records nothing; the build stops |
+| 4 | Kill a build between the write and the registration, then retry; let a lease expire; a windowed `--full-refresh` over 10 recorded days; a child built from a windowed parent | no day recorded that the table lacks, or that was read from an incomplete parent |
 | 5 | Promote with 3 of 10 days, then with 10; a full build made today with `lookback: 3` | refused with the 7 missing days listed; then no table is built; the last one is promoted |
-| 6 | A PR builds an unchanged `interval` model over a window | production's table is not written |
+| 5 | A release with an unchanged table that misses yesterday; a full build in staging below a non-virtual model | both promoted, the first with a warning |
+| 6 | A PR builds an unchanged `interval` model over a window; staging is promoted to production, then production's `run` adds a day | production's table is not written; the day is added |
 | 7 | Plan the same code with two windows; the same with a view above that renders the window | one fingerprint; two fingerprints |
 | 7 | Two PR environments with overlapping windows | one table that holds the days of both |
-| 8 | A changed parent and child, 3 of 10 days, `--fill` | the child is built from the new parent; the result equals a build of all 10; production never shows a partial table |
+| 8 | A changed parent and child, 3 of 10 days, `--fill` | the child is built from the new parent, also its first 3 days if that parent was incomplete; the result equals a build of all 10; production never shows a partial table |
 
 For PR 8, also on one real downstream `interval` model in a sandbox: compare the filled table with a full build, with
 `dbt-virtual diff`.
