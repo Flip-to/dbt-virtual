@@ -20,7 +20,7 @@ with `retention_days=0` (`scripts/run_emulator_e2e.py` step 18, `scripts/emulato
 
 Each path has an emulator test in `tests/test_dbt_bigquery_emulator_e2e.py`: `--defer --state` with state selectors,
 overlapping builds, a staging base with `--vars`, and here two dbt threads, `gc` with `retention_days` above zero, and
-`dbt-virtual dbt <args>` with a build marked as covering only a window.
+`dbt-virtual dbt <args>` with a date window in `--vars`.
 The rest of this file describes the code at `b17e1b2`.
 
 ## Why it exists

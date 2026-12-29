@@ -307,8 +307,16 @@ def test_adopt_clones_legacy_tables_through_the_real_clone_script(proj: BqProjec
 
 def test_drop_env_frees_the_tables_of_its_releases_once_they_are_old_enough(tmp_path: Path) -> None:
     """Built with two dbt threads and `--release`, dropped, then collected; a fresh table is kept."""
-    model = "{{ config(materialized='table') }}\nselect %d as n\n"
+    model = (
+        "{{ config(materialized='table') }}\nselect n from (select %d as n, date '2026-01-01' as day)\n"
+        "where day >= date '{{ var('start_date', '2000-01-01') }}'\n"
+    )
     p = BqProject(tmp_path, {"one": model % 1, "two": model % 2}, extra_targets=("pr_a",), threads=2)
+    config = p.dir / "dbt_project.yml"
+    config.write_text(
+        config.read_text("utf-8").replace("    env_schemas:\n", "    partial_build_vars: [start_date]\n    env_schemas:\n"),
+        encoding="utf-8",
+    )
     try:
         assert p.cli("build", "--env", "pr_a", "--release", "pr1-sha") == 0
         tables = p.tables(p.physical)
@@ -330,10 +338,11 @@ def test_drop_env_frees_the_tables_of_its_releases_once_they_are_old_enough(tmp_
         assert p.cli("gc", "--retention-days", "0", "--retention-releases", "1") == 0
         assert not [t for t, _ in p.tables(p.physical) if t.startswith(("one__", "two__"))]
 
-        # Plain dbt with fingerprints from the CLI, and a build over a window: the tables are `partial`.
-        window = json.dumps({"_dbt_virtual_partial": True})
+        # Plain dbt with fingerprints from the CLI, over a date window: the tables are `partial`.
+        window = json.dumps({"start_date": "2026-06-01"})
         assert p.cli("dbt", "--env", "pr_a", "build", "--target", "pr_a", "--vars", window) == 0
-        assert p.tables(p.physical) == tables
+        built = [t for t, _ in p.tables(p.physical) if t.startswith(("one__", "two__"))]
+        assert len(built) == 2 and p.query(f"select count(*) from {_fq(p, p.physical, built[0])}") == [(0,)]
         pointers = _fq(p, p.physical, "_environments")
         assert p.query(f"select distinct environment, build_quality from {pointers}") == [("pr_a", "partial")]
     finally:

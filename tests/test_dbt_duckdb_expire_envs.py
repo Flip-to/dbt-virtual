@@ -69,17 +69,21 @@ def test_gc_expire_env_days_drops_idle_pr_env_and_frees_its_tables(make_project)
 
 
 def test_a_dropped_environment_built_again_under_the_same_release(make_project) -> None:  # noqa: F811
-    # `b` is only in the snapshot the second time: its table is reused, so dbt does not build it.
-    proj = make_project({"a": _table_model("select 1 as a"), "b": _table_model("select 1 as b")})
+    # `b` and `v` are only in the snapshot the second time: they are reused, so dbt does not build them.
+    view = "{{ config(materialized='view') }}select 3 as v"
+    proj = make_project({"a": _table_model("select 1 as a"), "b": _table_model("select 1 as b"), "v": view})
     build = ["build", "--env", "pr_9", "--target", "staging", "--release", "rp9"]
     status = "SELECT model_name, status FROM analytics_physical._releases ORDER BY 1"
     assert proj.cli(*build) == 0
     assert proj.cli("build", "--env", "staging") == 0
     proj.operation("virtual_drop_env", {"env": "pr_9"})
-    assert proj.query(status) == [("a", "expired"), ("b", "expired")]
+    assert proj.query(status) == [("a", "expired"), ("b", "expired"), ("v", "expired")]
+    assert proj.cli(*build[:-2]) == 0  # reopened without a release: only pointers
     proj.write_models({"a": _table_model("select 2 as a")})
     assert proj.cli(*build) == 0
-    assert proj.query(status) == [("a", "candidate"), ("b", "candidate")]
+    assert proj.query(status) == [("a", "candidate"), ("b", "candidate"), ("v", "candidate")]
+    # Only the expired row held the view's DDL; without it a promote would deploy no view.
+    assert "select 3 as v" in proj.query("SELECT routine_ddl_template FROM analytics_physical._releases WHERE model_name = 'v'")[0][0]
 
 
 def test_gc_expire_env_days_keeps_recent_pr_env(make_project) -> None:  # noqa: F811

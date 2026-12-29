@@ -1102,11 +1102,12 @@
     {{ log("dbt-virtual drop-env: Dropping schema " ~ schema_name ~ " of env=" ~ env, info=True) }}
     {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.drop_schema_cascade_sql(schema_name)) -%}
   {%- endfor -%}
-  {%- do dbt_virtual.exec_ddl_dml("DELETE FROM " ~ env_rel ~ " WHERE environment = '" ~ env ~ "'") -%}
+  {#- Releases first: `gc --expire-env-days` finds an environment by its pointers, so a failure here is retried. -#}
   {%- do dbt_virtual.exec_ddl_dml(
     "UPDATE " ~ dbt_virtual.registry_relation(phys_schema, '_releases')
     ~ " SET status = 'expired' WHERE status = 'candidate' AND target_environment IS NULL AND source_environment = '" ~ env ~ "'"
   ) -%}
+  {%- do dbt_virtual.exec_ddl_dml("DELETE FROM " ~ env_rel ~ " WHERE environment = '" ~ env ~ "'") -%}
   {#- A killed build of this environment may have left table leases. -#}
   {%- do dbt_virtual.delete_build_leases(phys_schema, env) -%}
 {%- endmacro %}
@@ -1639,13 +1640,8 @@
   {%- set models_map = fromjson(models_json) if models_json is string else models_json -%}
   {%- do dbt_virtual.ensure_registry(location) -%}
 
-  {#- Rows `drop-env` expired do not count: this build reopened the environment under the same release. -#}
-  {%- do dbt_virtual.exec_sql_statement(
-    "DELETE FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND source_environment = '" ~ env
-    ~ "' AND status = 'expired'"
-  ) -%}
   {%- set in_release = [] -%}
-  {%- set rel_rows = run_query("SELECT model_name FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "'") -%}
+  {%- set rel_rows = run_query("SELECT model_name FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND status != 'expired'") -%}
   {%- if rel_rows -%}
     {%- for row in rel_rows.rows -%}
       {%- do in_release.append(row[0]) -%}
@@ -1704,6 +1700,12 @@
     {%- endif -%}
   {%- endfor -%}
 
+  {#- Rows `drop-env` expired: this build reopened the environment under the same release. Deleted only now,
+      because their DDL templates were read above. -#}
+  {%- do dbt_virtual.exec_sql_statement(
+    "DELETE FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND source_environment = '" ~ env
+    ~ "' AND status = 'expired'"
+  ) -%}
   {%- for batch in values | batch(200) -%}
     {%- set insert_sql -%}
       INSERT INTO {{ releases_rel }} (
