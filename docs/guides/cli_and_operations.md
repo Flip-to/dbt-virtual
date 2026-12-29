@@ -319,7 +319,8 @@ Switch `packages.yml` to the new version, run `dbt deps`, and use the CLI as bef
 `tests/test_dbt_duckdb_upgrade_v010.py` (real dbt on DuckDB) and `scripts/run_emulator_concurrency_upgrade_e2e.py`
 (BigQuery emulator), which build and promote with the `v0.1.0` tag and then continue with the current code.
 
-- **The registry migrates itself.** A 0.1.0 registry has no `schema_key`, `build_quality` or `sealed_at`.
+- **The registry migrates itself.** A 0.1.0 registry has no `schema_key`, `build_quality`, `sealed_at` or `build_window`,
+  and one from 0.2.x may lack only the last.
   `status`, `build`, `promote`, `rollback` and `drop-env` add them with `ADD COLUMN IF NOT EXISTS` the
   first time they touch the registry (`migrate_registry_if_old`). Releases written by 0.1.0 stay readable
   and `rollback --to-release <old release>` works. They carry no seal, so `--require-sealed` refuses them

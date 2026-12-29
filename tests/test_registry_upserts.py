@@ -72,6 +72,40 @@ def test_multi_row_upsert_covers_every_row_in_one_statement_per_adapter(adapter:
     assert "'marts'" in sql
 
 
+@pytest.mark.parametrize("adapter", [*MERGE_ADAPTERS, "postgres", "sqlserver"])
+def test_the_pointer_statement_also_writes_the_build_quality(adapter: str) -> None:
+    harness = MacroTestHarness(adapter_type=adapter, target_database="" if adapter != "bigquery" else "test_proj")
+    plain = harness.call_macro("upsert_environment_pointers_sql", "analytics_physical", "staging", _rows(2))
+    assert "build_quality" not in plain
+    rows = [{**r, "build_quality": "partial", "build_window": '{"d": "2026-11-01"}'} for r in _rows(2)]
+    sql = _normalize(harness.call_macro("upsert_environment_pointers_sql", "analytics_physical", "staging", rows))
+    assert sql.count("'partial'") == 2 and sql.count("""'{"d": "2026-11-01"}'""") == 2
+    assert "schema_key, build_quality, build_window, build_window_at" in sql
+    if adapter in MERGE_ADAPTERS:
+        assert "build_quality = S.build_quality" in sql and "S.schema_key, S.build_quality, S.build_window, S.updated_at" in sql
+
+
+def test_duckdb_pointer_quality_is_replaced_with_the_pointer() -> None:
+    con, harness = _duckdb_registry()
+    for quality, window in (("partial", "{}"), ("full", None)):
+        rows = [{**r, "build_quality": quality, "build_window": window} for r in _rows(2)]
+        con.execute(harness.call_macro("upsert_environment_pointers_sql", "analytics_physical", "staging", rows))
+        stored = con.execute("SELECT build_quality, build_window FROM analytics_physical._environments").fetchall()
+        assert stored == [(quality, window)] * 2
+
+
+def test_a_window_left_behind_by_an_older_release_is_not_trusted() -> None:
+    """The 0.2 statements: the pointer MERGE without the build columns, then an UPDATE of `build_quality` only."""
+    con, harness = _duckdb_registry()
+    rows = [{**r, "build_quality": "partial", "build_window": "{}"} for r in _rows(1)]
+    con.execute(harness.call_macro("upsert_environment_pointers_sql", "analytics_physical", "staging", rows))
+    trusted = "SELECT CASE WHEN build_window_at = updated_at THEN build_window END FROM analytics_physical._environments"
+    assert con.execute(trusted).fetchall() == [("{}",)]
+    con.execute(harness.call_macro("upsert_environment_pointers_sql", "analytics_physical", "staging", _rows(1)))
+    con.execute("UPDATE analytics_physical._environments SET build_quality = 'partial'")
+    assert con.execute(trusted).fetchall() == [(None,)]
+
+
 def test_exec_ddl_dml_runs_each_statement_of_a_script() -> None:
     harness = MacroTestHarness(adapter_type="sqlserver", target_database="")
     harness.call_macro(

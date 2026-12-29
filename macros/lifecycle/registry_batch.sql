@@ -158,27 +158,18 @@
   {%- set phys_schema = dbt_virtual.physical_schema_for(location) -%}
   {%- do dbt_virtual.ensure_registry(location) -%}
   {%- for chunk in rows | batch(chunk_size) -%}
+    {#- Promotion guards read `build_quality` ('partial' for windowed / --empty builds). -#}
+    {%- set quality = dbt_virtual.build_quality() -%}
+    {%- set window = dbt_virtual.build_window() -%}
     {%- set env_rows = [] -%}
     {%- for row in chunk -%}
       {%- do env_rows.append({
         'name': row['name'], 'resource_type': row['resource_type'], 'fingerprint': row['fingerprint'],
-        'physical_identifier': row['physical_identifier'], 'release_id': release_id, 'schema_key': row['schema_key']
+        'physical_identifier': row['physical_identifier'], 'release_id': release_id, 'schema_key': row['schema_key'],
+        'build_quality': quality, 'build_window': window
       }) -%}
     {%- endfor -%}
     {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.upsert_environment_pointers_sql(phys_schema, env_name, env_rows)) -%}
-    {#- Promotion guards read `build_quality` ('partial' for windowed / --empty builds); stamp the
-        whole chunk at once, as the per-model path does for one row. -#}
-    {%- set quality = dbt_virtual.build_quality() -%}
-    {%- set window_literal = dbt_virtual.sql_nullable_literal(dbt_virtual.build_window()) -%}
-    {%- set chunk_names = [] -%}
-    {%- for row in chunk -%}
-      {%- do chunk_names.append(dbt_virtual.sql_string_literal(row['name'])) -%}
-    {%- endfor -%}
-    {%- do dbt_virtual.exec_sql_statement(
-      "UPDATE " ~ dbt_virtual.registry_relation(phys_schema, '_environments')
-      ~ " SET build_quality = '" ~ quality ~ "', build_window = " ~ window_literal ~ " WHERE environment = " ~ dbt_virtual.sql_string_literal(env_name)
-      ~ " AND model_name IN (" ~ (chunk_names | join(', ')) ~ ")"
-    ) -%}
 
     {%- if release_id != '' -%}
       {%- set values = [] -%}
@@ -190,7 +181,7 @@
           ~ ", " ~ dbt_virtual.sql_string_literal(row['physical_identifier']) ~ ", "
           ~ (dbt_virtual.sql_string_literal(row['routine_ddl_template']) if row['routine_ddl_template'] is not none else 'NULL')
           ~ ", 'candidate', " ~ dbt_virtual.current_timestamp_sql() ~ ", NULL, NULL, "
-          ~ dbt_virtual.sql_nullable_literal(row['schema_key']) ~ ", '" ~ quality ~ "', " ~ window_literal ~ ")"
+          ~ dbt_virtual.sql_nullable_literal(row['schema_key']) ~ ", '" ~ quality ~ "', " ~ dbt_virtual.sql_nullable_literal(window) ~ ")"
         ) -%}
       {%- endfor -%}
       {#- Idempotent: a re-run (or a project that also lists `flush_registry` in its own on-run-end)

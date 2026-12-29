@@ -17,7 +17,7 @@ from unittest.mock import patch
 import duckdb
 import pytest
 
-from dbt_virtual.cli import _same_window_tables, main
+from dbt_virtual.cli import _build_window, _same_window_tables, main
 from dbt_virtual.fingerprint import compute_manifest_fingerprints
 from dbt_virtual.planner import classify_plan_actions
 from tests.test_macros_execution import FakeRelation, FakeResult, MacroTestHarness
@@ -164,10 +164,11 @@ def test_export_state_lists_partial_physical_tables_by_latest_registration() -> 
     for registry, ts in (("_environments", "updated_at"), ("_releases", "created_at")):
         con.execute(
             f"create table analytics_physical.{registry}"
-            f"(physical_identifier text, build_quality text, resource_type text, {ts} timestamp, build_window text)"
+            f"(physical_identifier text, build_quality text, resource_type text, {ts} timestamp, build_window text, "
+            f"build_window_at timestamp)"
         )
-    con.execute("insert into analytics_physical._releases values ('p.e', 'partial', 'model', '2026-01-01', '{}')")
-    con.execute("insert into analytics_physical._environments values ('p.e', 'full', 'model', '2026-01-02', NULL)")
+    con.execute("insert into analytics_physical._releases values ('p.e', 'partial', 'model', '2026-01-01', '{}', '2026-01-01')")
+    con.execute("insert into analytics_physical._environments values ('p.e', 'full', 'model', '2026-01-02', NULL, NULL)")
     query = next(q for q in harness.executed_queries if "ROW_NUMBER" in q)
     assert con.execute(re.sub(r"`[^`]*`\.`|`", "", query)).fetchall() == [("p.e", "full", None)]
 
@@ -244,6 +245,19 @@ def test_the_cli_reuses_partial_tables_only_for_the_same_window(
     state.write_text(json.dumps({"partial_windows": {"m__1": '{"backfill_start": "2026-11-01"}'}}), encoding="utf-8")
     args = argparse.Namespace(env=env, vars=dbt_vars, state_file=str(state), start=extra[1] if extra else None)
     assert _same_window_tables(args, tmp_path) == ({"m__1"} if reused else set())
+
+
+def test_the_cli_window_covers_what_the_macro_reads(tmp_path) -> None:
+    project = "vars:\n  {extra}dbt_virtual:\n    partial_build_vars: [start, end]\n"
+
+    def window(dbt_vars: str, extra: str = "") -> dict | None:
+        (tmp_path / "dbt_project.yml").write_text(project.format(extra=extra), encoding="utf-8")
+        return _build_window(argparse.Namespace(vars=dbt_vars), tmp_path)
+
+    assert window("{end: E}") == {"end": "E"}
+    assert window("{end: E}", "start: S\n  ") is None
+    assert window("{end: E, start: T}", "start: S\n  ") == {"end": "E", "start": "T"}
+    assert window("{end: E, _dbt_virtual_start: X}") == {"end": "E", "_dbt_virtual_start": "X"}
 
 
 def test_planner_reuses_but_never_clones_a_table_of_the_same_window() -> None:

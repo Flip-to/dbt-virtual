@@ -209,7 +209,7 @@ def run_feature_steps(client, q, project, requests, endpoint) -> list[str]:
     exec_script(h.call_macro("registry_migrations_sql", "e2e_old"))
     exec_script(h.call_macro("registry_migrations_sql", "e2e_old"))  # idempotent: IF NOT EXISTS
     assert table_columns("e2e_old", "_releases")[-4:] == ["schema_key", "build_quality", "sealed_at", "build_window"], table_columns("e2e_old", "_releases")
-    assert table_columns("e2e_old", "_environments")[-3:] == ["schema_key", "build_quality", "build_window"]
+    assert table_columns("e2e_old", "_environments")[-4:] == ["schema_key", "build_quality", "build_window", "build_window_at"]
     legacy = q(f"SELECT release_id, sealed_at, build_quality FROM `{project}.e2e_old._releases`")
     assert legacy == [{"release_id": "legacy", "sealed_at": None, "build_quality": None}], legacy
     print("[registry] ensure_registry_tables_sql + registry_migrations_sql (old-shape registry, idempotent) verified.")
@@ -764,7 +764,9 @@ def run_e2e() -> int:
           release_id STRING,
           updated_at TIMESTAMP,
           schema_key STRING,
-          build_quality STRING
+          build_quality STRING,
+          build_window STRING,
+          build_window_at TIMESTAMP
         )
         """
     )
@@ -786,7 +788,8 @@ def run_e2e() -> int:
           rolled_back_at TIMESTAMP,
           schema_key STRING,
           build_quality STRING,
-          sealed_at TIMESTAMP
+          sealed_at TIMESTAMP,
+          build_window STRING
         )
         """
     )

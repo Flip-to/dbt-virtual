@@ -349,7 +349,9 @@ def test_drop_env_frees_the_tables_of_its_releases_once_they_are_old_enough(tmp_
         p.drop_everything()
 
 
-def test_pull_requests_with_the_same_window_share_tables_that_stay_partial(tmp_path: Path) -> None:
+def test_pull_requests_with_the_same_window_share_tables_that_stay_partial(
+    tmp_path: Path, capfd: pytest.CaptureFixture
+) -> None:
     model = (
         "{{ config(materialized='table') }}\nselect n from (select 1 as n, date '2026-01-01' as day)\n"
         "where day >= date '{{ var('start_date', '2000-01-01') }}'\n"
@@ -363,9 +365,11 @@ def test_pull_requests_with_the_same_window_share_tables_that_stay_partial(tmp_p
     state = str(p.dir / "state.json")
 
     def build(env: str, start: str) -> None:
-        assert p.cli("status", "--env", env, "--output", state) == 0
-        window = ("--vars", f"{{start_date: {start}}}")
-        assert p.cli("build", "--env", env, "--state-file", state, "--release", f"r_{env}", *window) == 0
+        args = ["build", "--env", env, "--release", f"r_{env}", "--vars", f"{{start_date: {start}}}"]
+        if p.tables(p.physical):  # the emulator has no INFORMATION_SCHEMA in an empty dataset
+            assert p.cli("status", "--env", env, "--output", state) == 0
+            args += ["--state-file", state]
+        assert p.cli(*args) == 0
 
     try:
         build("pr_a", "2025-06-01")
@@ -378,8 +382,20 @@ def test_pull_requests_with_the_same_window_share_tables_that_stay_partial(tmp_p
             rows = p.query(f"select distinct build_quality, build_window from {_fq(p, p.physical, registry)}")
             assert rows == [("partial", '{"start_date": "2025-06-01"}')], registry
         promote = ("promote", "--from", "pr_b", "--to", "prod", "--release", "r_pr_b", "--skip-fingerprint-check")
+        capfd.readouterr()
         assert p.cli(*promote) != 0
+        out = capfd.readouterr()
+        assert "built partially" in out.out + out.err
         assert p.tables(p.schemas["prod"]) == []
+
+        # A run that starts to overwrite the table withdraws the window first, also when it never registers it.
+        fps = json.loads((p.dir / ".dbt_virtual" / "fingerprints.json").read_text("utf-8"))["by_name"]
+        withdraw = {"start_date": "2025-06-01", "_dbt_virtual_fps": fps, "_dbt_virtual_env": "pr_b"}
+        (p.dir / "models" / "one.sql").write_text(model.replace("select n from", "select n / 0 as n from"), encoding="utf-8")
+        p.dbt("run", "--target", "pr_b", "--vars", json.dumps(withdraw), expect_ok=False)
+        (p.dir / "models" / "one.sql").write_text(model, encoding="utf-8")
+        for registry in ("_environments", "_releases"):
+            assert p.query(f"select distinct build_window from {_fq(p, p.physical, registry)}") == [(None,)], registry
 
         build("pr_c", "2025-07-01")
         assert p.query(f"select n from {_fq(p, p.schemas['pr_c'], 'one')}") == [(1,)]

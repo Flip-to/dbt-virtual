@@ -243,6 +243,9 @@
   {%- if model_names is none and flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry'] -%}
     {{ return('') }}
   {%- endif -%}
+  {%- if model_names is none -%}
+    {%- do dbt_virtual.forget_build_windows() -%}
+  {%- endif -%}
   {#- `_dbt_virtual_seeded`: models an earlier pass of this build leased and seeded (or left for dbt to build
       in full). The hook runs twice in a CLI build of a project that lists it. A second look would take a fresh clone for the leftover of a failed run. -#}
   {%- set handled = var('_dbt_virtual_seeded', none) -%}
@@ -816,7 +819,7 @@
       that finished. A `partial` base table (windowed or `--empty` build) is left out, as in the plan: a clone
       would hand its missing rows to another environment. A base registry in another project may predate
       `build_quality`, and is not migrated from here. -#}
-  {%- set has_quality = base_database is none or dbt_virtual.registry_has_build_quality(base_schema, base_database) -%}
+  {%- set has_quality = base_database is none or 'build_quality' in dbt_virtual.registry_columns(base_schema, base_database) -%}
   {%- set base_query -%}
     SELECT model_name, physical_identifier, fingerprint{{ ', build_quality' if has_quality }}
     FROM {{ dbt_virtual.registry_relation(base_schema or phys_schema, '_environments', base_database) }}
@@ -847,13 +850,13 @@
 {%- endmacro %}
 
 
-{% macro registry_has_build_quality(schema, database, column='build_quality') -%}
-  {#- False for a registry written by a release older than the column (`build_quality`, or `build_window`). -#}
+{% macro registry_columns(schema, database) -%}
+  {#- Columns of `_environments`; a registry written by an older release lacks `build_quality` or `build_window`. -#}
   {%- set env_rel = adapter.get_relation(database=database, schema=schema, identifier='_environments') -%}
   {%- if env_rel is none or adapter.get_columns_in_relation is not defined -%}
-    {{ return(true) }}
+    {{ return(['build_quality', 'build_window']) }}
   {%- endif -%}
-  {{ return(column in (adapter.get_columns_in_relation(env_rel) | map(attribute='name') | map('lower') | list)) }}
+  {{ return(adapter.get_columns_in_relation(env_rel) | map(attribute='name') | map('lower') | list) }}
 {%- endmacro %}
 
 
@@ -870,13 +873,15 @@
 {% macro physical_table_builds(phys_schema) -%}
   {#- {physical table: {quality, window} of its latest registration}, for every table an environment or release
       points at. A value is none in rows older than its column, and when the registry lacks the column. -#}
-  {%- set quality = 'build_quality' if dbt_virtual.registry_has_build_quality(phys_schema, dbt_virtual.active_database()) else 'NULL AS build_quality' -%}
-  {%- set window = 'build_window' if dbt_virtual.registry_has_build_quality(phys_schema, dbt_virtual.active_database(), 'build_window') else 'NULL AS build_window' -%}
+  {%- set columns = dbt_virtual.registry_columns(phys_schema, dbt_virtual.active_database()) -%}
+  {%- set quality = 'build_quality' if 'build_quality' in columns else 'NULL AS build_quality' -%}
+  {%- set window = 'build_window' if 'build_window' in columns else 'NULL AS build_window' -%}
+  {%- set env_window = 'CASE WHEN build_window_at = updated_at THEN build_window END AS build_window' if 'build_window' in columns else window -%}
   {#- One row per table comes back: `_releases` keeps every release ever built. -#}
   {%- set quality_query -%}
     SELECT physical_identifier, build_quality, build_window FROM (
       SELECT physical_identifier, build_quality, build_window, ROW_NUMBER() OVER (PARTITION BY physical_identifier ORDER BY ts DESC) AS rn FROM (
-      SELECT physical_identifier, {{ quality }}, {{ window }}, updated_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments') }} WHERE resource_type = 'model'
+      SELECT physical_identifier, {{ quality }}, {{ env_window }}, updated_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments') }} WHERE resource_type = 'model'
       UNION ALL
       SELECT physical_identifier, {{ quality }}, {{ window }}, created_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_releases') }} WHERE resource_type = 'model'
       ) AS q

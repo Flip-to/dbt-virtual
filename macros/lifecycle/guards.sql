@@ -62,11 +62,61 @@
 {%- endmacro %}
 
 
+{% macro forget_build_windows() -%}
+  {#- on-run-start: this run is about to overwrite its selected tables, so the windows recorded for them stop being
+      true now, not when the run registers them. A run that dies in between must not leave a table other PR
+      environments would reuse. -#}
+  {%- if not dbt_virtual.get_config().get('partial_build_vars') -%}
+    {{ return('') }}
+  {%- endif -%}
+  {%- set selected = selected_resources if selected_resources is defined else none -%}
+  {%- set tables = {} -%}
+  {%- for node in (graph.nodes.values() if (graph is defined and graph.nodes is defined) else []) -%}
+    {%- if dbt_virtual.node_attr(dbt_virtual.node_attr(node, 'config', {}), 'materialized', '') in ['table', 'incremental']
+          and (selected is none or dbt_virtual.node_attr(node, 'unique_id', '') in selected)
+          and dbt_virtual.is_virtual_node(node) -%}
+      {%- do tables.setdefault(dbt_virtual.physical_schema_for_node(node), []).append(dbt_virtual.node_attr(node, 'alias', '')) -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {%- for phys_schema, names in tables.items() -%}
+    {%- if adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_environments') is not none -%}
+      {%- set identifiers = [] -%}
+      {%- for table, build in dbt_virtual.physical_table_builds(phys_schema).items() if build['window'] and table in names -%}
+        {%- do identifiers.append(dbt_virtual.sql_string_literal(phys_schema ~ '.' ~ table)) -%}
+      {%- endfor -%}
+      {%- if identifiers -%}
+        {%- for registry in ['_environments', '_releases'] -%}
+          {%- do dbt_virtual.exec_ddl_dml(
+            "UPDATE " ~ dbt_virtual.registry_relation(phys_schema, registry) ~ " SET build_window = NULL"
+            ~ " WHERE build_window IS NOT NULL AND physical_identifier IN (" ~ (identifiers | join(', ')) ~ ")"
+          ) -%}
+        {%- endfor -%}
+      {%- endif -%}
+    {%- endif -%}
+  {%- endfor -%}
+{%- endmacro %}
+
+
+{% macro assert_same_window(table, build) -%}
+  {#- A partial table may be reused only while its recorded window is the one of this run. The plan read the
+      registry earlier: another build may have started to overwrite the table since. -#}
+  {%- set mine = dbt_virtual.build_window() -%}
+  {%- if build.get('quality') == 'partial'
+        and (mine is none or not build.get('window') or fromjson(build['window']) != fromjson(mine)) -%}
+    {{ exceptions.raise_compiler_error(
+      "dbt-virtual: " ~ table ~ " was planned for reuse, but it was built partially and not over the window of this run "
+      ~ "(or another build is overwriting it). No view was moved. Export the state again (`dbt-virtual status --output`) "
+      ~ "and run again: the table is then rebuilt."
+    ) }}
+  {%- endif -%}
+{%- endmacro %}
+
+
 {% macro set_build_quality_sql(physical_schema, env_name, model_name, release_id, quality, window=none) -%}
   {#- Statements stamping `build_quality` and `build_window` on the rows the surrounding post-hook just wrote.
       Always written, so a full rebuild clears an earlier 'partial' on the same pointer row. -#}
   UPDATE {{ dbt_virtual.registry_relation(physical_schema, '_environments') }}
-  SET build_quality = '{{ quality }}', build_window = {{ dbt_virtual.sql_nullable_literal(window) }}
+  SET build_quality = '{{ quality }}', build_window = {{ dbt_virtual.sql_nullable_literal(window) }}, build_window_at = updated_at
   WHERE environment = '{{ env_name }}' AND model_name = '{{ model_name }}';
   {%- if release_id != '' %}
   UPDATE {{ dbt_virtual.registry_relation(physical_schema, '_releases') }}

@@ -951,23 +951,25 @@
   {%- set cfg = dbt_virtual.get_config() -%}
   {%- set models_map = fromjson(models_json) if models_json is string else models_json -%}
   {%- set ensured_schemas = [] -%}
-  {%- set ensured_registries = [] -%}
   {%- set authorized_schemas = [] -%}
   {%- set builds = {} -%}
-  {%- set partial_pointers = {} -%}
+
+  {#- Every table is checked before the first view moves. -#}
+  {%- for model_name, fp in models_map.items() -%}
+    {%- set node = dbt_virtual.virtual_node_by_name(model_name) -%}
+    {%- set phys_schema = dbt_virtual.physical_schema_for_node(node) -%}
+    {%- if phys_schema not in builds -%}
+      {%- do dbt_virtual.ensure_registry(dbt_virtual.node_location(node)) -%}
+      {%- do builds.update({phys_schema: dbt_virtual.physical_table_builds(phys_schema)}) -%}
+    {%- endif -%}
+    {%- do dbt_virtual.assert_same_window(model_name ~ '__' ~ fp, builds[phys_schema].get(model_name ~ '__' ~ fp, {})) -%}
+  {%- endfor -%}
 
   {%- for model_name, fp in models_map.items() -%}
     {#- A model's table and registry are in the location of its node. -#}
     {%- set node = dbt_virtual.virtual_node_by_name(model_name) -%}
     {%- set phys_schema = dbt_virtual.physical_schema_for_node(node) -%}
     {%- set node_loc = dbt_virtual.node_location(node) -%}
-    {%- if phys_schema not in ensured_registries -%}
-      {%- do dbt_virtual.ensure_registry(node_loc) -%}
-      {%- do ensured_registries.append(phys_schema) -%}
-      {%- do builds.update({phys_schema: dbt_virtual.physical_table_builds(phys_schema)}) -%}
-      {%- set partial_rows = run_query("SELECT model_name FROM " ~ dbt_virtual.registry_relation(phys_schema, '_environments') ~ " WHERE environment = '" ~ env ~ "' AND build_quality = 'partial'") -%}
-      {%- do partial_pointers.update({phys_schema: (partial_rows.rows | map(attribute=0) | list) if partial_rows else []}) -%}
-    {%- endif -%}
     {%- set schema_key = dbt_virtual.node_schema_key(node) -%}
     {%- set env_schema = dbt_virtual.env_schema_for(env, schema_key) -%}
     {%- if env_schema not in ensured_schemas -%}
@@ -983,24 +985,12 @@
     {%- do dbt_virtual.create_env_view(view_rel, phys_rel, view_node, phys_schema, authorized_schemas) -%}
 
     {%- set moving = dbt_virtual.companion_depart(dbt_virtual.virtual_node_by_name(model_name), env, fp) -%}
-    {%- set pointer_sql = dbt_virtual.upsert_environment_pointer_sql(
-      phys_schema,
-      env,
-      model_name,
-      'model',
-      fp,
-      phys_schema ~ '.' ~ phys_table,
-      release_id,
-      schema_key
-    ) -%}
     {%- set build = builds[phys_schema].get(phys_table, {}) -%}
-    {%- if build.get('quality') == 'partial' or model_name in partial_pointers[phys_schema] -%}
-      {#- The upsert leaves both columns as they were. -#}
-      {%- set pointer_sql = (pointer_sql | trim).rstrip(';') ~ ';\n' ~ dbt_virtual.set_build_quality_sql(
-        phys_schema, env, model_name, '', build.get('quality') or 'full', build.get('window')
-      ) -%}
-    {%- endif -%}
-    {%- do dbt_virtual.exec_ddl_dml(pointer_sql) -%}
+    {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.upsert_environment_pointers_sql(phys_schema, env, [{
+      'name': model_name, 'resource_type': 'model', 'fingerprint': fp,
+      'physical_identifier': phys_schema ~ '.' ~ phys_table, 'release_id': release_id, 'schema_key': schema_key,
+      'build_quality': build.get('quality') or 'full', 'build_window': build.get('window')
+    }])) -%}
     {%- if moving -%}
       {#- A reused table keeps its data, so the environment's state must become the table's. -#}
       {%- do dbt_virtual.restore_companion_state(model_name, fp, env, prefer_env=cfg.get('base_environment', 'prod')) -%}
@@ -1678,7 +1668,7 @@
   {%- endif -%}
 
   {%- set env_query -%}
-    SELECT model_name, resource_type, fingerprint, physical_identifier, schema_key, build_quality, build_window
+    SELECT model_name, resource_type, fingerprint, physical_identifier, schema_key, build_quality
     FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments') }}
     WHERE environment = '{{ env }}'
   {%- endset -%}
@@ -1686,7 +1676,7 @@
   {%- set env_ptrs = {} -%}
   {%- if env_rows -%}
     {%- for row in env_rows.rows -%}
-      {%- do env_ptrs.update({row[0]: {'resource_type': row[1], 'fingerprint': row[2], 'physical_identifier': row[3], 'schema_key': dbt_virtual.row_value(row, 4), 'build_quality': dbt_virtual.row_value(row, 5) or 'full', 'build_window': dbt_virtual.row_value(row, 6)}}) -%}
+      {%- do env_ptrs.update({row[0]: {'resource_type': row[1], 'fingerprint': row[2], 'physical_identifier': row[3], 'schema_key': dbt_virtual.row_value(row, 4), 'build_quality': dbt_virtual.row_value(row, 5) or 'full'}}) -%}
     {%- endfor -%}
   {%- endif -%}
 
@@ -1705,6 +1695,8 @@
     {%- endfor -%}
   {%- endif -%}
 
+  {#- Another build may have rewritten a table after this environment's pointer was written. -#}
+  {%- set builds = dbt_virtual.physical_table_builds(phys_schema) -%}
   {%- set values = [] -%}
   {%- for model_name, info in models_map.items() | sort -%}
     {%- set mat = (info or {}).get('materialized', '') if info is mapping else '' -%}
@@ -1714,6 +1706,7 @@
       {{ log("dbt-virtual snapshot-release [" ~ release_id ~ "]: " ~ model_name ~ " has no pointer in env=" ~ env ~ "; it is not part of the release.", info=True) }}
     {%- else -%}
       {%- set rtype = ptr['resource_type'] -%}
+      {%- set build = builds.get(ptr['physical_identifier'].split('.')[-1], {}) if rtype == 'model' else {} -%}
       {%- set tier = {'function': 1, 'model': 2, 'view': 2, 'table_function': 3}.get(rtype, 4) -%}
       {%- set template = templates.get(model_name ~ '|' ~ ptr['fingerprint']) if rtype != 'model' else none -%}
       {%- if (info or {}).get('fingerprint') and info.get('fingerprint') != ptr['fingerprint'] -%}
@@ -1724,8 +1717,8 @@
         ~ ptr['fingerprint'] ~ "', '" ~ ptr['physical_identifier'] ~ "', "
         ~ (dbt_virtual.sql_string_literal(template) if template is not none else 'NULL')
         ~ ", 'candidate', " ~ dbt_virtual.current_timestamp_sql() ~ ", NULL, NULL, "
-        ~ dbt_virtual.sql_nullable_literal(ptr['schema_key']) ~ ", '" ~ ptr['build_quality'] ~ "', "
-        ~ dbt_virtual.sql_nullable_literal(ptr['build_window']) ~ ")"
+        ~ dbt_virtual.sql_nullable_literal(ptr['schema_key']) ~ ", '" ~ (build.get('quality') or ptr['build_quality']) ~ "', "
+        ~ dbt_virtual.sql_nullable_literal(build.get('window')) ~ ")"
       ) -%}
     {%- endif -%}
   {%- endfor -%}

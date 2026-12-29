@@ -115,8 +115,8 @@ PR environments can start from staging instead of prod: set `base_environment: s
 listed (`drop-env` and `init-env` refuse it, `dbt-virtual promote` audits it).
 
 The base must be built in full. A staging built over a date window (`partial_build_vars`) or with `--empty` cannot be
-one: its tables are marked `partial`, `init-env` refuses to start from it, and every table model of the PR is planned
-as `FULL_BUILD`, also the unchanged ones.
+one: its tables are marked `partial`, `init-env` refuses to start from it, and the PR builds
+every table model, also the unchanged ones, unless it passes exactly the same window.
 
 ---
 

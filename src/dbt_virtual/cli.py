@@ -76,19 +76,20 @@ def _load_state_file(
 def _build_window(ns: argparse.Namespace, project_dir: Path) -> dict[str, str] | None:
     """The date window of this build, as `build_window()` in guards.sql records it; None without one.
 
-    Only `--vars` is read: with a window var set anywhere else the mapping differs from the recorded one, and
-    nothing is reused.
+    None as well when dbt_project.yml sets a window var that `--vars` does not: the macro reads both. A build that
+    still disagrees with the macro is stopped by `assert_same_window` before a view moves.
     """
     user_vars = _user_vars(ns)
     names = _package_vars(project_dir).get("partial_build_vars")
-    if not isinstance(names, list) or user_vars.get("_dbt_virtual_partial") or _dbt_option_env("EMPTY"):
+    if not isinstance(names, list) or user_vars.get("_dbt_virtual_partial") or _dbt_flag_env("EMPTY"):
         return None
     window = {str(n): str(user_vars[n]) for n in names if user_vars.get(n) not in (None, "")}
-    if not window:
+    if not window or _project_var_names(project_dir) & (set(names) - set(user_vars)):
         return None
     for name in ("start", "end"):  # `plan` has neither option
-        if value := getattr(ns, name, None):
-            window[f"_dbt_virtual_{name}"] = str(value)
+        key = f"_dbt_virtual_{name}"
+        if value := getattr(ns, name, None) or user_vars.get(key):
+            window[key] = str(value)
     return window
 
 
@@ -153,6 +154,18 @@ def _package_vars(project_dir: Path) -> dict[str, object]:
         return dict((project.get("vars") or {}).get("dbt_virtual") or {})
     except Exception:  # noqa: BLE001 - no project file / unparsable: use the defaults
         return {}
+
+
+def _project_var_names(project_dir: Path) -> set[str]:
+    """Names set under `vars:` of dbt_project.yml, for every package or for one."""
+    import yaml
+
+    try:
+        project = yaml.safe_load((project_dir / "dbt_project.yml").read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return set()
+    values = project.get("vars") or {}
+    return {str(k) for scope in (values, *values.values()) if isinstance(scope, dict) for k in scope}
 
 
 def _listed_environments(project_dir: Path) -> set[str]:
@@ -357,6 +370,10 @@ def _dbt_option_env(name: str) -> str | None:
     return os.environ.get(f"DBT_ENGINE_{name}") or os.environ.get(f"DBT_{name}")
 
 
+def _dbt_flag_env(name: str) -> bool:
+    return (_dbt_option_env(name) or "").lower() in ("1", "true", "t", "yes", "y", "on")
+
+
 def _deferral_args(args: list[str]) -> list[str]:
     """The options among `args` that decide which relation dbt's `ref()` resolves to."""
     out = [a for a in args if a in ("--defer", "--no-defer")]
@@ -519,8 +536,7 @@ def cmd_dbt_passthrough(project_dir_arg: str, argv: list[str]) -> int:
     if command is None or command in _NO_FINGERPRINT_COMMANDS or any(a in ("-h", "--help") for a in argv):
         return _run_dbt(argv, project_dir)
 
-    favor_env = (_dbt_option_env("FAVOR_STATE") or "").lower() in ("1", "true", "t", "yes", "y", "on")
-    if "--favor-state" in argv or (favor_env and "--no-favor-state" not in argv):
+    if "--favor-state" in argv or (_dbt_flag_env("FAVOR_STATE") and "--no-favor-state" not in argv):
         # dbt favors the state only for unselected parents, and the fingerprint compile selects every model.
         sys.stderr.write(
             "dbt-virtual: WARNING --favor-state does not reach the fingerprint compile: a model that reads its "
