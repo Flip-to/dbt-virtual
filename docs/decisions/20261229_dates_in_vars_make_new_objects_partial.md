@@ -48,10 +48,12 @@ costs a rebuild or one line of config.
   reused outside a PR environment that names the window. A project whose PR environments are listed in `env_schemas`
   loses reuse there: set `partial_build_vars` and unlist them.
 - A var that holds a date and is not a window has to be listed in `complete_build_vars`.
-- A partial incremental table becomes `full` only through `--full-refresh`.
-- A model that reads no date var keeps its fingerprint, so a windowed build of an environment that creates it
-  shares that table with production: production appends to it and records `partial` until `--full-refresh`.
-  Before this change it was recorded as `full`. Who may write into a shared table is PR 6 of the spec.
+- A run without a window replaces a `partial` incremental table (dropped in `on-run-start`, then seeded from a
+  complete base or built in full) and deploys `partial` views and routines again. Between the drop and the rebuild
+  the views over the table fail. `full_refresh: false` and companion state keep their tables. A bare `dbt run`
+  without the `on_run_start` hook does not replace: the table stays `partial`.
+- A model that reads no date var keeps its fingerprint, so a windowed build can share its table with production;
+  production's next run without a window replaces it. Who may write into a shared table is PR 6 of the spec.
 - A run that passes dates or builds an incremental model reads the registry once or twice more per location (per
   model with `registry_write_mode: per_model`, and per view or routine with dates).
 - Still not seen: windows given as numbers, environment variables or `dbt_project.yml` vars.

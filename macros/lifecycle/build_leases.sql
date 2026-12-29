@@ -77,12 +77,14 @@
 
 
 {% macro delete_build_leases(phys_schema, env_name) -%}
-  {#- Deletes every table lease of `env_name` in `phys_schema`; no-op without a `_locks` table. -#}
+  {#- Deletes every table lease of `env_name` in `phys_schema`, and the `rebuild:` notes of this invocation
+      (`mark_table_rebuilt`); no-op without a `_locks` table. -#}
   {%- if adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_locks') is not none -%}
     {%- do dbt_virtual.exec_sql_statement(
       "DELETE FROM " ~ dbt_virtual.registry_relation(phys_schema, '_locks')
-      ~ " WHERE owner = " ~ dbt_virtual.sql_string_literal(dbt_virtual.build_lease_owner(env_name))
-      ~ " AND environment LIKE 'table:%'"
+      ~ " WHERE (owner = " ~ dbt_virtual.sql_string_literal(dbt_virtual.build_lease_owner(env_name))
+      ~ " AND environment LIKE 'table:%')"
+      ~ " OR owner = " ~ dbt_virtual.sql_string_literal(invocation_id)
     ) -%}
   {%- endif -%}
 {%- endmacro %}
