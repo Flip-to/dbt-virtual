@@ -104,7 +104,7 @@
         {%- do rows.append({
           'name': name, 'resource_type': 'model', 'fingerprint': fp,
           'physical_identifier': node_phys ~ '.' ~ alias, 'schema_key': schema_key,
-          'tier': 2, 'routine_ddl_template': none, 'location': node_loc
+          'tier': 2, 'routine_ddl_template': none, 'location': node_loc, 'node': node
         }) -%}
       {%- elif mat in routine_types -%}
         {%- set routine_type = routine_types[mat] -%}
@@ -127,7 +127,7 @@
           'physical_identifier': target_rel.schema ~ '.' ~ target_rel.identifier, 'schema_key': schema_key,
           'tier': tiers[routine_type],
           'routine_ddl_template': dbt_virtual.env_placeholders_sql(full_ddl, env_name),
-          'location': node_loc
+          'location': node_loc, 'node': node
         }) -%}
       {%- endif -%}
     {%- endif -%}
@@ -157,6 +157,19 @@
       and one into `_intervals`, all in `location`'s registry. -#}
   {%- set phys_schema = dbt_virtual.physical_schema_for(location) -%}
   {%- do dbt_virtual.ensure_registry(location) -%}
+  {#- Judged against the registry as the build found it, before anything is written here. -#}
+  {%- set nodes_of_rows = [] -%}
+  {%- for row in rows -%}
+    {%- do nodes_of_rows.append(row.get('node') or {'name': row['name']}) -%}
+  {%- endfor -%}
+  {%- set registry = dbt_virtual.registry_before_write(phys_schema, nodes_of_rows) -%}
+  {%- set qualities = {} -%}
+  {%- for row in rows -%}
+    {%- set resource_type = row['resource_type'] -%}
+    {%- do qualities.update({row['name']: dbt_virtual.object_build_quality(
+      registry, row.get('node') or {'name': row['name']}, resource_type, row['fingerprint'], row['physical_identifier']
+    )}) -%}
+  {%- endfor -%}
   {%- for chunk in rows | batch(chunk_size) -%}
     {%- set env_rows = [] -%}
     {%- for row in chunk -%}
@@ -167,17 +180,20 @@
     {%- endfor -%}
     {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.upsert_environment_pointers_sql(phys_schema, env_name, env_rows)) -%}
     {#- Promotion guards read `build_quality` ('partial' for windowed / --empty builds); stamp the
-        whole chunk at once, as the per-model path does for one row. -#}
-    {%- set quality = dbt_virtual.build_quality() -%}
-    {%- set chunk_names = [] -%}
-    {%- for row in chunk -%}
-      {%- do chunk_names.append(dbt_virtual.sql_string_literal(row['name'])) -%}
+        whole chunk with one statement per value, as the per-model path does for one row. -#}
+    {%- for quality in ['full', 'partial'] -%}
+      {%- set names_of_quality = [] -%}
+      {%- for row in chunk if qualities[row['name']] == quality -%}
+        {%- do names_of_quality.append(dbt_virtual.sql_string_literal(row['name'])) -%}
+      {%- endfor -%}
+      {%- if names_of_quality -%}
+        {%- do dbt_virtual.exec_sql_statement(
+          "UPDATE " ~ dbt_virtual.registry_relation(phys_schema, '_environments')
+          ~ " SET build_quality = '" ~ quality ~ "' WHERE environment = " ~ dbt_virtual.sql_string_literal(env_name)
+          ~ " AND model_name IN (" ~ (names_of_quality | join(', ')) ~ ")"
+        ) -%}
+      {%- endif -%}
     {%- endfor -%}
-    {%- do dbt_virtual.exec_sql_statement(
-      "UPDATE " ~ dbt_virtual.registry_relation(phys_schema, '_environments')
-      ~ " SET build_quality = '" ~ quality ~ "' WHERE environment = " ~ dbt_virtual.sql_string_literal(env_name)
-      ~ " AND model_name IN (" ~ (chunk_names | join(', ')) ~ ")"
-    ) -%}
 
     {%- if release_id != '' -%}
       {%- set values = [] -%}
@@ -189,7 +205,7 @@
           ~ ", " ~ dbt_virtual.sql_string_literal(row['physical_identifier']) ~ ", "
           ~ (dbt_virtual.sql_string_literal(row['routine_ddl_template']) if row['routine_ddl_template'] is not none else 'NULL')
           ~ ", 'candidate', " ~ dbt_virtual.current_timestamp_sql() ~ ", NULL, NULL, "
-          ~ dbt_virtual.sql_nullable_literal(row['schema_key']) ~ ", '" ~ dbt_virtual.build_quality() ~ "')"
+          ~ dbt_virtual.sql_nullable_literal(row['schema_key']) ~ ", '" ~ qualities[row['name']] ~ "')"
         ) -%}
       {%- endfor -%}
       {#- Idempotent: a re-run (or a project that also lists `flush_registry` in its own on-run-end)

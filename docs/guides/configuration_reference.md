@@ -235,6 +235,14 @@ The same layout, run on DuckDB, is covered by `tests/test_dbt_duckdb_multi_schem
 
 ---
 
+### `complete_build_vars`
+- **Type**: list of var names
+- **Default**: `[]`
+- **What it does**:
+  A build whose `--vars` hold a value that looks like a date (`YYYY-MM-DD`, with or without a time, or `YYYYMMDD`; also inside a list or mapping) registers what it **creates** as `build_quality = 'partial'`: `table` models, new or full-refreshed incremental tables, and views and routines with a new fingerprint. A run that only adds to an incremental table an environment already points at as complete leaves it `full`, and one that only adds to a `partial` table leaves it `partial` until `--full-refresh`. `dbt-virtual build --start` / `--end` are not detected. List here the vars that hold a date and are not a window (for example a run date written into an audit column). Not detected: a window given as a number (`days: 3`), by an environment variable or in `dbt_project.yml`; use `partial_build_vars` for those ([decision](../decisions/20261229_dates_in_vars_make_new_objects_partial.md)).
+
+---
+
 ### `coverage_ignore_before`
 - **Type**: date string (e.g. `"2026-01-01"`)
 - **Default**: unset

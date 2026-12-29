@@ -529,6 +529,14 @@
     {%- do dbt_virtual.finalize_env_view(view_rel, model, phys_schema, []) -%}
   {%- endif -%}
 
+  {#- Read before the statements below run: the pointers as the build found them. -#}
+  {%- set quality = none -%}
+  {%- if not batched -%}
+    {%- set quality = dbt_virtual.object_build_quality(
+      dbt_virtual.registry_before_write(phys_schema, [model]), model, 'model', fp, phys_schema ~ '.' ~ this.identifier
+    ) -%}
+  {%- endif -%}
+
   {%- set sql_statements -%}
     {%- if not create_now %}
     {{ drop_legacy_tbl_stmt }}{{ dbt_virtual.create_or_replace_view_sql(view_rel, this, model) }}{% if not batched %};{% endif %}
@@ -581,7 +589,7 @@
     {%- endif %}
 
     {#- Mark windowed / `--empty` builds so promote refuses them (guards.sql). -#}
-    {{ dbt_virtual.set_build_quality_sql(phys_schema, env_name, model.name, release_id, dbt_virtual.build_quality()) }}
+    {{ dbt_virtual.set_build_quality_sql(phys_schema, env_name, model.name, release_id, quality) }}
 
     {%- set start_ts = var('_dbt_virtual_start', '') -%}
     {%- set end_ts = var('_dbt_virtual_end', '') -%}
@@ -667,6 +675,10 @@
       {{ return('') }}
     {%- endif -%}
 
+    {%- set quality = dbt_virtual.object_build_quality(
+      dbt_virtual.registry_before_write(phys_schema, [node]), node, routine_type, fp,
+      target_relation.schema ~ '.' ~ target_relation.identifier
+    ) -%}
     {%- call statement('register_routine_env', fetch_result=False) -%}
       {{ dbt_virtual.upsert_environment_pointer_sql(
         phys_schema,
@@ -712,6 +724,8 @@
         {{ dbt_virtual.sql_nullable_literal(schema_key) }}
       );
       {%- endif %}
+
+      {{ dbt_virtual.set_build_quality_sql(phys_schema, env_name, node.name, release_id, quality) }}
     {%- endcall -%}
   {%- endif -%}
 {%- endmacro %}
@@ -744,6 +758,9 @@
   {%- set ddl = 'CREATE OR REPLACE VIEW ' ~ target_relation ~ ' AS\n' ~ body -%}
   {%- set ddl_template = dbt_virtual.env_placeholders_sql(ddl, env_name) -%}
   {%- set phys_ident = target_relation.schema ~ '.' ~ target_relation.identifier -%}
+  {%- set quality = dbt_virtual.object_build_quality(
+    dbt_virtual.registry_before_write(phys_schema, [node]), node, 'view', fp, phys_ident
+  ) -%}
 
   {%- set sql_statements -%}
     {{ dbt_virtual.upsert_environment_pointer_sql(
@@ -790,6 +807,8 @@
       {{ dbt_virtual.sql_nullable_literal(schema_key) }}
     );
     {%- endif %}
+
+    {{ dbt_virtual.set_build_quality_sql(phys_schema, env_name, node.name, release_id, quality) }}
   {%- endset -%}
   {{ return(sql_statements) }}
 {%- endmacro %}
