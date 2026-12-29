@@ -371,17 +371,18 @@ _ENGINE_MACRO_PACKAGES = frozenset(
 _JINJA_MARKERS = ("{{", "{%")
 
 
-def macro_closure_hash(node: dict[str, Any], macros: Any) -> tuple[list[str], str]:
+def macro_closure_hash(node: dict[str, Any], macros: Any, also_runs: str = "") -> tuple[list[str], str]:
     """Hash the macros a node calls (transitively), minus dbt, adapter and dbt-virtual macros.
 
     Returns `(macro unique_ids, sha256 hex)`. It stands in for the compiled SQL of ancestors that
     dbt-virtual does not build: their compiled SQL reads the warehouse (`is_incremental()`,
     `load_relation`, `run_query`) and the clock, so it differs between a fresh environment and
     prod for the same code. The raw SQL plus the code of the macros it calls does not.
+    `also_runs` is Jinja outside the raw SQL whose macros count too.
     """
     index = macros if isinstance(macros, MacroIndex) else MacroIndex(macros or {})
     seen: set[str] = set()
-    stack = list(index.referenced_ids(str(node.get("raw_code") or node.get("raw_sql") or "")))
+    stack = list(index.referenced_ids(f"{node.get('raw_code') or node.get('raw_sql') or ''}\n{also_runs}"))
     while stack:
         macro_id = stack.pop()
         if macro_id in seen:
@@ -394,7 +395,7 @@ def macro_closure_hash(node: dict[str, Any], macros: Any) -> tuple[list[str], st
 
 
 _CALLED_NAME_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
-_DISPATCHED_NAME_RE = re.compile(r"dispatch\(\s*['\"]([A-Za-z_]\w*)['\"]")
+_DISPATCHED_NAME_RE = re.compile(r"dispatch\(\s*(?:macro_name\s*=\s*)?['\"]([A-Za-z_]\w*)['\"]")
 
 
 class MacroIndex:
@@ -514,8 +515,11 @@ def compute_node_fingerprint(
         macro_ids: list[str] = []
         if materialized == "incremental":
             # DECISION(incremental_fingerprints_hash_macros): `dbt compile` renders `is_incremental()` as False for
-            # a table that does not exist yet, so a macro used only by that branch is not in the compiled SQL.
-            macro_ids, closure = macro_closure_hash(node, macros)
+            # a table that does not exist yet, so a macro used only by that branch is not in the compiled SQL. Nor
+            # are the macros its hooks call, or a project's `get_incremental_<strategy>_sql`.
+            strategy = str(config_subset["incremental_strategy"] or "default").replace("+", "_")
+            hooks = [*config_subset.get("pre-hook", []), *config_subset.get("post-hook", [])]
+            macro_ids, closure = macro_closure_hash(node, macros, "\n".join([*hooks, f"get_incremental_{strategy}_sql()"]))
             if macro_ids:
                 payload["macro_closure_hash"] = closure
     else:

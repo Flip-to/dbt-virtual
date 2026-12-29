@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from dbt_virtual.fingerprint import (
     canonicalize_sql_ast,
     compute_manifest_fingerprints,
@@ -592,3 +594,25 @@ def test_incremental_fingerprint_follows_its_macros_and_a_table_does_not_need_th
     one, two = "{% macro inner() %}1{% endmacro %}", "{% macro inner() %}2{% endmacro %}"
     assert _fps(one, "incremental") != _fps(two, "incremental")
     assert _fps(one, "table") == _fps(two, "table")
+
+
+@pytest.mark.parametrize(
+    ("raw_code", "config", "macro"),
+    [
+        ("select 1 {{ adapter.dispatch('keep', 't')() }}", {}, "bigquery__keep"),
+        ("select 1 {{ adapter.dispatch(macro_name='keep', macro_namespace='t')() }}", {}, "bigquery__keep"),
+        ("select 1", {"post-hook": [{"sql": "{{ keep() }}"}]}, "keep"),
+        ("select 1", {"incremental_strategy": "keep_new"}, "get_incremental_keep_new_sql"),
+    ],
+    ids=["dispatch", "dispatch by keyword", "hook", "custom strategy"],
+)
+def test_incremental_fingerprint_follows_macros_its_sql_does_not_name(raw_code: str, config: dict, macro: str) -> None:
+    def _fp(body: str) -> str:
+        node = _make_node(materialized="incremental", raw_code=raw_code)
+        node["config"].update(config)
+        macros = {f"macro.test.{macro}": {"name": macro, "macro_sql": body}}
+        return compute_manifest_fingerprints({"nodes": {node["unique_id"]: node}, "macros": macros})[
+            node["unique_id"]
+        ].fingerprint
+
+    assert _fp("one") != _fp("two")
