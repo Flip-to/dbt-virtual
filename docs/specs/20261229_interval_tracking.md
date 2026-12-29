@@ -1,5 +1,5 @@
 ---
-status: draft
+status: accepted
 ticket: None
 bean: dbt-virtual-0049
 prs: [52]
@@ -36,8 +36,9 @@ dbt-virtual knows whether a table is `full` or `partial`, not which days it hold
 
 ## Decision
 
-Choices marked **[open]** need the owner's answer before their PR starts. When the spec is accepted, the choices that
-outlive it get their `docs/decisions/` files, in the PR that implements each one.
+Accepted by the owner on 2026-12-29, with the proposed answer to its three open choices, marked **A**, **B** and **C**
+below. Each has its file in `docs/decisions/`. Other choices that outlive the spec get theirs in the PR that implements
+them.
 
 ### 1. Three ways to complete a table
 
@@ -78,10 +79,10 @@ as a preview that production cannot reuse
 A model with companion state (`docs/decisions/20261105_companion_state_for_manifest_tracked_models.md`) decides its own
 window from that state, so it cannot be `interval` either.
 
-**[open] A. History copied from production.** Today an incremental model with a new fingerprint starts as a clone of
+**A. History copied from production is kept and listed** (`docs/decisions/20261229_copied_history_is_promoted_and_listed.md`). Today an incremental model with a new fingerprint starts as a clone of
 the production table (`SEED_INCREMENTAL`): old history made by the old code, new days by the new code, promoted as
-`full`. The proposal keeps this, records those days as `inherited`, and makes `promote` list them. The stricter choice
-is to rebuild them.
+`full`. This stays. Those days are recorded as `inherited`, and `promote` lists them. The stricter choice, to rebuild them,
+was not taken.
 
 ### 2. Which days a table holds
 
@@ -203,8 +204,8 @@ that covers what is missing, which can build again some days that exist. `plan` 
 `virtual_promote` makes the same check when it is run without the CLI. Rollback only moves views and lists tables with
 missing days.
 
-**[open] B. Refuse by default, or fill by default?** The proposal is to refuse, because a fill spends warehouse money
-that the person who typed `promote` may not expect.
+**B. Refusing is the default** (`docs/decisions/20261229_promote_refuses_missing_days.md`), because a fill spends
+warehouse money that the person who typed `promote` may not expect.
 
 ### 6. Closing today's gap first
 
@@ -270,7 +271,7 @@ The question: use dbt State, the paid successor of state-aware orchestration, in
 2026-12-29. Nothing was installed or run, and no account was created. "Not stated" means not found on the pages listed
 at the end of this section.
 
-**Proposal: keep building, and do not replace dbt-virtual with it.** The two overlap on one thing, not running a model
+**Decision: keep building, and do not replace dbt-virtual with it.** The two overlap on one thing, not running a model
 again when nothing changed. dbt State does that better. It does not document what this spec is about: which days a
 table holds, promotion that builds only the missing ones, environments behind views, and rollback. If the only goal were
 a cheaper CI, dbt State would be the option to try first.
@@ -325,8 +326,8 @@ dbt-virtual does not run there as it is either: that runner schedules dbt comman
 documenting partial tables and promotion. Running both together is not tested: dbt-virtual names a table by its own
 hash, and nothing says how dbt State treats a table whose name changes with its code.
 
-**[open] C. Try dbt State in CI, next to dbt-virtual?** New organizations get 30 days free [7]. It needs an account and
-the owner's agreement that SQL text goes to the vendor. The proposal is not to, unless CI cost becomes the goal.
+**C. No dbt State trial now** (`docs/decisions/20261229_no_dbt_state_trial_now.md`). New organizations get 30 days free
+[7], but it needs an account and an agreement that SQL text goes to the vendor. Revisit if CI cost becomes the goal.
 
 Sources: [1] [About dbt State](https://docs.getdbt.com/docs/deploy/dbt-state-about),
 [2] [`lag_tolerance`](https://docs.getdbt.com/reference/resource-configs/lag-tolerance),
