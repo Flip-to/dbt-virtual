@@ -23,6 +23,7 @@ UNREADABLE = re.compile(r"<<|[$`]")
 MARKER = Path("scripts", "check_pr_description.py")  # a checkout of this repository, worktrees included
 SAFE_GIT = (["add"], ["commit"], ["fetch"], ["push"], ["status"])
 SEPARATORS = set(";&|\n")
+REDIRECT = SEPARATORS | set("<>")  # outside quotes the lexer makes these a word of their own
 
 
 def flag(args: list[str], long: str, short: str) -> str | None:
@@ -39,7 +40,7 @@ def flag(args: list[str], long: str, short: str) -> str | None:
 def create_args(command: str) -> list[str] | None:
     """The arguments of the line's `gh pr create`, or None when there is none to check."""
     # A new line outside quotes ends the command; one inside quotes is part of the body.
-    lexer = shlex.shlex(command.replace("\\\n", " "), posix=True, punctuation_chars=";&|\n")
+    lexer = shlex.shlex(command.replace("\\\n", " "), posix=True, punctuation_chars=";&|\n<>")
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
     lexer.commenters = ""
@@ -52,7 +53,8 @@ def create_args(command: str) -> list[str] | None:
     for words in commands:
         if words[:3] in (["gh", "pr", "create"], ["gh", "pr", "new"]):
             return words[3:]
-        if words and (words[0] != "git" or words[1:2] not in SAFE_GIT or any(">" in w for w in words)):
+        redirects = any(">" in w and set(w) <= REDIRECT for w in words)
+        if words and (words[0] != "git" or words[1:2] not in SAFE_GIT or redirects):
             return None  # it may change the folder, the repository or the body file
     return None
 

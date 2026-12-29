@@ -180,6 +180,12 @@ def test_ticket(text: str, ok: bool, repo: Path) -> None:
         ("### Breaking change\nno\n### Fingerprints\nno\n### Registry\nno\n### Warehouse cost\nno", True),
         ("- **Breaking change:** no\n- **Fingerprints:**\n- **Registry:** no\n- **Warehouse cost:** no", False),
         ("- Breaking change: no\n- Fingerprints: no\n- Registry: no\n- Warehouse cost: 0 bytes", True),
+        ("None.\n- Breaking change: no\n- Fingerprints: no\n- Registry: no\n- Warehouse cost: no", True),
+        ("None.\n- Breaking change: no\n- Fingerprints: no", False),
+        ("- **Breaking change** no\n- **Fingerprints changed:** no\n- [Registry](x): no\n- **Warehouse cost impact:** no", True),
+        ("- **Breaking change?** No\n- Fingerprints. No\n- Registry = no\n- Warehouse cost \u2192 no", True),
+        ("- **Breaking change:** no\n- **Fingerprints changed:**\n- **Registry:** no\n- **Warehouse cost:** no", False),
+        ("- **Breaking change to CLI:**\n  - None: x\n- **Fingerprints:**\n- **Registry:**\n- **Warehouse cost:**", False),
     ],
 )
 def test_side_effects(text: str, ok: bool, repo: Path) -> None:
@@ -249,6 +255,7 @@ def test_hook_stops_a_bad_title_and_a_bad_body(hook, checkout: Path) -> None:
     assert hook.decide(good, str(checkout)) is None
     assert hook.decide(f"git push && {good} | tail -1", str(checkout)) is None
     assert hook.decide(f"git push\ngh pr create \\\n  -t '{TITLE}' -F good.md\necho x", str(checkout)) is None
+    assert "title must be" in hook.decide('git commit -m "a -> b" && gh pr create --title x', str(checkout))
     assert "title must be" in hook.decide(good.replace(TITLE, "Refuse it"), str(checkout))
     assert "## Summary" in hook.decide(good.replace("good.md", "bad.md"), str(checkout))
     assert "## Summary" in hook.decide(f'gh pr new --title="{TITLE}" --body "short"', str(checkout))
@@ -275,6 +282,7 @@ def test_hook_reads_a_body_of_several_lines(hook, checkout: Path) -> None:
         "cp new.md body.md && gh pr create --title x --body-file body.md",
         "git show HEAD:n.md > body.md && gh pr create --title x --body-file body.md",
         "git checkout other && gh pr create --title x",
+        "git status>body.md && gh pr create --title x --body-file body.md",
         "ALLOW_PR_CREATE=1 gh pr create --title x",
         "$env:ALLOW_PR_CREATE=1; gh pr create --title x",
     ],

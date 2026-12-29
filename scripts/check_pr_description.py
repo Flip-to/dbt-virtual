@@ -44,9 +44,12 @@ REQUIRED_SECTIONS = (
     "Test plan",
 )
 SIDE_EFFECT_FIELDS = ("Breaking change", "Fingerprints", "Registry", "Warehouse cost")
-# The field as a label: after any bullet, number or checkbox, and before a colon, a dash, a table bar or the line's end.
+# The field as a label: after any bullet, number or checkbox; up to three more words when a colon follows them; and
+# before closing bold, punctuation or the line's end. "Fingerprints change for every model" is a sentence, not a label.
 SIDE_EFFECT_RE = re.compile(
-    rf"^[^\w\n]*(?:(?:\d+[.)]|\[[xX]\])[^\w\n]*)?({'|'.join(SIDE_EFFECT_FIELDS)})s?(?=[ *_`]*(?:[:|(\u2013\u2014-]|$))",
+    rf"^[^\w\n]*(?:(?:\d+[.)]|\[[xX]\])[^\w\n]*)?({'|'.join(SIDE_EFFECT_FIELDS)})s?"
+    r"(?:\]\([^)\n]*\)|(?: [\w-]+){1,3}(?=[*_`]*:))?"
+    r"(?=\*\*|__|[ *_`]*(?:[:|(?.,=\u2192\u2013\u2014-]|$))",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -149,13 +152,15 @@ def ticket_problems(text: str, repo: Path | None) -> list[str]:
 def side_effect_problems(text: str) -> list[str]:
     labels = list(SIDE_EFFECT_RE.finditer(text))
     reason = none_reason(content(text[: labels[0].start()] if labels else text))
-    if reason is not None:
-        return [] if reason else ['## Side effects: None needs a reason ("None: <reason>")']
+    if reason:
+        return []
     answered = set()
     for i, m in enumerate(labels):  # an answer runs to the next label, so it can be a list or a paragraph
         end = labels[i + 1].start() if i + 1 < len(labels) else len(text)
         if re.search(r"\w", text[m.end() : end]):
             answered.add(m.group(1).lower())
+    if reason == "" and len(answered) < len(SIDE_EFFECT_FIELDS):
+        return ['## Side effects: None needs a reason ("None: <reason>")']
     return [
         f'## Side effects: answer "{field}", or write "None: <reason>" for the whole section'
         for field in SIDE_EFFECT_FIELDS
