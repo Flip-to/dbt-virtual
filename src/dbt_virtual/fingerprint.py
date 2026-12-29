@@ -512,6 +512,12 @@ def compute_node_fingerprint(
     if hash_compiled:
         payload["normalized_compiled_sql"] = norm_compiled
         macro_ids: list[str] = []
+        if materialized == "incremental":
+            # DECISION(incremental_fingerprints_hash_macros): `dbt compile` renders `is_incremental()` as False for
+            # a table that does not exist yet, so a macro used only by that branch is not in the compiled SQL.
+            macro_ids, closure = macro_closure_hash(node, macros)
+            if macro_ids:
+                payload["macro_closure_hash"] = closure
     else:
         macro_ids, payload["macro_closure_hash"] = macro_closure_hash(node, macros)
     if details is not None:
@@ -716,6 +722,8 @@ def explain_fingerprint(
             lines.append(f"  upstream {parent}: {parent_fp}")
         if info["mode"] == "compiled_sql":
             lines.append(f"  normalized compiled SQL: {info['normalized_compiled_sql']}")
+            if info["macros"]:
+                lines.append(f"  macros hashed ({len(info['macros'])}): {', '.join(info['macros'])}")
             for reason, text in find_environment_dependent_tokens(info["normalized_compiled_sql"]):
                 lines.append(f"  env-dependent? {reason}: {text}")
         else:

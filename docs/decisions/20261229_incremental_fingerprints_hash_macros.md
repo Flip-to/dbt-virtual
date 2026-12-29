@@ -1,0 +1,46 @@
+---
+status: accepted
+kind: developer
+who: "Agent: Claude (session 01JdL4wNRVUN2WxXaioqombc), approved by pending: the owner's review of the PR"
+ticket: None
+prs: []
+---
+
+# A virtual incremental model also hashes the macros it calls
+
+## Context
+
+A virtual node hashes its compiled and raw SQL. `dbt compile` renders `is_incremental()` as False for a table that
+does not exist yet, so a macro called only from that branch appears in neither: the raw SQL holds the call, not the
+macro's body. Reproduced on real dbt-duckdb, 2026-12-29: changing the filter inside such a macro left the fingerprint
+unchanged (`tests/test_dbt_duckdb_macro_changes.py`), so `plan` said `REUSE` for a model whose logic had changed.
+
+## Decision
+
+A virtual `incremental` model also hashes `macro_closure_hash` of its raw SQL: the macros it calls, transitively,
+except dbt's, the adapters' and dbt-virtual's own. The key is added only when there is such a macro.
+
+## Why
+
+It is the rule non-virtual ancestors already follow (`macro_closure_hash`). SQLMesh hashes a model's macro
+definitions too (`sqlmesh/core/model/definition.py`, commit `628e3b2`).
+
+## Alternatives
+
+- Compile twice, once as incremental. dbt has no switch for it, and the branch needs a real table.
+- Hash only the macros called inside `is_incremental()` blocks. Finding the blocks means parsing Jinja, and a miss
+  is silent.
+- Hash macros for every virtual node. A table's compiled SQL already shows what its macros render.
+
+## Impact
+
+- Once, on upgrade: every virtual incremental model that calls a project or package macro, and everything below it,
+  gets a new fingerprint. Incrementals are seeded by clone from the base environment; tables below them are built.
+  A release made by an older version is refused by `promote`'s fingerprint check: build it again.
+- Editing a comment in such a macro, or upgrading a package that holds one, rebuilds those models.
+- Still not seen: a change inside an `is_incremental()` branch that depends only on a `var()` value.
+
+## Who
+
+Developer decision by the agent (session 01JdL4wNRVUN2WxXaioqombc) while working on the request to compare
+dbt-virtual with SQLMesh and dbt State; the owner's approval is the PR's review.
