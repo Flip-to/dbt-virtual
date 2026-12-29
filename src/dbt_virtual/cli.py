@@ -139,9 +139,10 @@ def _built_from_other_data(
 
     A name is shared only when every ancestor is built in this run or up to date. Not so: an ancestor in `stale`
     that this run leaves out, and any model or snapshot that is not virtual, because nothing here builds it or
-    knows what it holds. A seed counts as up to date: no window changes it.
+    knows what it holds. A seed counts as up to date: no window changes it. The SQL of an ephemeral model is inlined,
+    so only the ancestors of that model count.
     """
-    unknown = {uid for uid in stale if uid not in built} | {
+    unknown = {uid for uid in stale if uid not in built and fps[uid].materialized != "ephemeral"} | {
         uid
         for uid, node in (manifest.get("nodes") or {}).items()
         if uid not in fps
@@ -165,7 +166,7 @@ def _plan(
     unless a complete table of the same code exists.
     """
     env_state, base_env_state, existing_tables, registered = _load_state_file(ns.state_file)
-    partial = _load_partial_tables(ns.state_file) or set()
+    partial = _load_partial_tables(ns.state_file)
     base_tables = _load_base_tables(ns.state_file)
 
     def classify(fps: dict[str, NodeFingerprint], same_window: set[str]) -> dict[str, NodePlanAction]:

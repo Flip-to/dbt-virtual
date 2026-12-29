@@ -31,7 +31,8 @@ This amends item 2 of `docs/decisions/20261104_promotion_guards.md`, which never
   environment is part of the name too, for tables, views and routines, and nobody else reuses it. That is the case when
   `--select` / `--exclude` leave out a parent that is not up to date, when a view or routine above the table changed
   and `run` (which builds neither) is used, and when a dbt model or snapshot above it is not virtual: `build` does
-  not build it, so nothing says which window it holds. Make such a model virtual to share the tables below it.
+  not build it, so nothing says which window it holds. Make such a model virtual to share the tables below it;
+  a snapshot cannot be virtual, so tables below one are never shared.
   A seed does not count, because no window changes it: load a changed seed before the build.
 - A view or routine over such tables changes its fingerprint too, so it is deployed again when they are renamed.
 - A model whose table is already built in full keeps the plain name and is reused, as before.
@@ -67,6 +68,8 @@ nothing to withdraw when another build, an interrupted one or an older version o
   reused. `dbt-virtual dbt --env <env> ... --defer` still finds the tables that `build` made for the same window.
 - `build --full-refresh` does not copy the base environment's history into an incremental model. Its table has the
   same name as one with that history, so another PR environment can reuse the table without it.
+- A view built alone with `--defer` that is also below a model that is not virtual keeps the relation it was deferred
+  to on the next full build, as before. The tables below it are not shared, so only that environment sees it.
 - A table built from a windowed parent stays in use after a full build of that parent appears.
 - An `--empty` or otherwise partial run without a window still writes to plain names, as before
   (`docs/tech_debt/partial_run_can_overwrite_a_full_table.md`).

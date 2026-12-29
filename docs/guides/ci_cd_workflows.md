@@ -107,7 +107,8 @@ dbt-virtual build --env "${PR_ENV}" --state-file state.json --vars "{start_date:
 ```
 
 A table below a dbt model or snapshot that is not virtual is not shared: `build` does not build that model, so nothing
-says which window it holds. Set `virtual_env: true` on it to share the tables below it.
+says which window it holds. Set `virtual_env: true` on the model to share the tables below it.
+A snapshot cannot be virtual, so tables below one are never shared.
 
 A model without an end date in its SQL still reads the source data of the day it was built. These tables are marked
 `partial`, so `promote` refuses them.

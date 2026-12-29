@@ -12,7 +12,7 @@ from pathlib import Path
 import duckdb
 import pytest
 
-from dbt_virtual.cli import _build_window, _rename_nodes, _window_key
+from dbt_virtual.cli import _build_window, _built_from_other_data, _rename_nodes, _window_key
 from dbt_virtual.fingerprint import NodeFingerprint, renamed
 from tests.test_dbt_duckdb_promote_guards import _project
 from tests.test_macros_execution import MacroTestHarness
@@ -192,6 +192,15 @@ def test_a_view_is_deployed_again_when_a_table_below_it_is_renamed() -> None:
     assert moved == {"t", "v", "w"}
     assert first["model.p.v"].physical_identifier == "v"
     assert _rename_nodes(manifest, fps, {}) == fps
+
+
+def test_an_ephemeral_parent_is_not_a_parent_that_was_left_out() -> None:
+    """It is never registered, so it always looks out of date, but its SQL is inlined."""
+    parents = {"t": ["e"], "e": ["up"], "up": []}
+    manifest = {"nodes": {f"model.p.{n}": {"depends_on": {"nodes": [f"model.p.{p}" for p in ps]}} for n, ps in parents.items()}}
+    fps = {f"model.p.{n}": _fp(n, "ephemeral" if n == "e" else "table") for n in parents}
+    assert _built_from_other_data(manifest, fps, {"model.p.t"}, {"model.p.e", "model.p.t"}) == set()
+    assert _built_from_other_data(manifest, fps, {"model.p.t"}, set(fps)) == {"model.p.t"}
 
 
 def test_the_macro_names_window_tables_like_the_cli() -> None:

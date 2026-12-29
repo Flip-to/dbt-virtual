@@ -63,6 +63,8 @@ flowchart LR
 
 Since points 1 and 4 above (commit `48d2c41`), the same model gets the same fingerprint whatever target compiled it (`tests/test_fingerprint.py::test_ref_locations_do_not_change_fingerprints_across_environments`). That is what lets a PR environment reuse prod's tables and a promotion move pointers instead of rebuilding.
 
+The exception is a PR environment that builds over a date window (`partial_build_vars`): `plan` and `build` add the window to the fingerprint of the tables that are not already built in full, and `run` to that of every table ([decision](../decisions/20261228_reuse_partial_tables_of_the_same_window.md)).
+
 `--known-schema <name>` (on `plan`, `build` and `adopt`) is now only needed when compiled SQL contains a schema name that is **not** the location of a dependency and that differs per target, for example:
 - a hard-coded `analytics_staging.lookup` or `{{ target.schema }}_raw.events` written in SQL instead of a `ref()`;
 - a hand-written two-part reference (`schema.table`) to a model: the automatic rule only rewrites three-part names, because a two-part name may be `alias.column`.
