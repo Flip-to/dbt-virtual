@@ -252,7 +252,7 @@ The same layout, run on DuckDB, is covered by `tests/test_dbt_duckdb_multi_schem
 - **Default**: unset
 - **What it does**:
   Declares that an incremental model replaces whole days of `column` and can be completed day by day ([interval tracking spec](../specs/20261229_interval_tracking.md)). Each such table has one writer at a time (below), and `plan` shows its fill kind: `interval` (declared), `rebuild` (`table` models) or `preview_only` (every other incremental model). By declaring it you state that the model replaces whole days, that the start and end it is given alone decide which days it writes, and that it does not read its own table. `plan` refuses the declaration when it can see that it does not hold:
-  - a strategy other than `insert_overwrite` (partitioned by day on `column`; not on Snowflake, where it replaces the whole table) or `delete+insert` (with `column` as the only `unique_key` and no `incremental_predicates`);
+  - a strategy other than `insert_overwrite` (partitioned by day on `column`, without a fixed `partitions` list; not on Snowflake, where it replaces the whole table) or `delete+insert` (with `column` as the only `unique_key` and no `incremental_predicates`);
   - `this` in the model or its hooks, `partition_expiration_days`, or companion state;
   - an unknown or empty setting, or a `start` that is not `YYYY-MM-DD`.
 
