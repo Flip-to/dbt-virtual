@@ -184,6 +184,23 @@ def test_a_complete_table_that_is_gone_is_partial_when_dates_create_it_again(mak
     assert _quality(proj, "prod") == {"events": "partial"}
 
 
+def test_a_full_refresh_over_dates_marks_a_table_that_is_gone(make_project) -> None:  # noqa: F811
+    """`full_refresh: false` makes the model append, also with `--full-refresh`."""
+    proj = make_project({"days": SOURCE, "events": EVENTS.replace("unique_key='day'", "unique_key='day', full_refresh=false")})
+    _build(proj, "prod", "", {})
+    _write(proj, f"DROP TABLE analytics_physical.events__{_fingerprints(proj, 'prod', {})['events']}")
+    _run_build(proj, "prod", "", WINDOW, "--full-refresh")
+    assert _quality(proj, "prod") == {"events": "partial"}
+
+
+def test_a_sample_is_partial(make_project) -> None:  # noqa: F811
+    days = "{{ config(materialized='view', virtual_env=false, event_time='day') }}\n" + DAYS + "\n"
+    proj = make_project({"days": days, "totals": TOTALS})
+    _run_build(proj, "staging", "", {}, "--sample", "{'start': '2026-01-03', 'end': '2026-01-06'}")
+    assert proj.query("select n from analytics_staging.totals") == [(3,)]
+    assert _quality(proj, "staging") == {"totals": "partial"}
+
+
 def test_a_table_cloned_again_over_dates_is_partial(make_project) -> None:  # noqa: F811
     """The base table is an older version: the days between it and the window are missing."""
     proj = make_project({"days": SOURCE, "events": EVENTS})
