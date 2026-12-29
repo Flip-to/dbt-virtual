@@ -1,5 +1,6 @@
 ---
-status: open
+status: paid
+paid_by: Flip-to/dbt-virtual#49
 area: lifecycle
 impact: low
 effort: s
@@ -14,8 +15,11 @@ With `physical_schemas_by_location`, `virtual_gc` calls itself once per location
 `expire_env_days` (`macros/lifecycle/operations.sql:1326-1331`). The config key `expire_env_days` still applies,
 because each inner call reads it, but the command-line value is dropped without a message.
 
-The code marker `TECH_DEBT(gc_expire_env_days_ignored_multi_location)` is not in place yet: the review that wrote
-this file was not allowed to change package code (2026-12-28). Add it at `operations.sql:1328` with the fix.
+## Resolution (2026-12-28)
+
+`virtual_gc` expires environments once, before it visits the locations, and only those idle in every location that
+has them (`test_gc_expires_an_environment_only_when_it_is_idle_in_every_location`, BigQuery macro test).
+The rest of this file describes the code at `b17e1b2`.
 
 ## Why it exists
 

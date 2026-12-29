@@ -239,7 +239,7 @@ dbt-virtual drop-env --env pr_42
 
 `init-env` refuses `base_environment` and an environment listed in `env_schemas` once it has objects: it promotes with no audit, lock or seal check, so use `promote` there.
 
-`drop-env` drops every schema the environment used (one per custom schema for a mapped environment) with `CASCADE`, and refuses to run when the environment is `base_environment`, when it is listed in `env_schemas` (a persistent environment; `--allow-listed` overrides), or when one of those schemas is `physical_schema` or belongs to another environment listed in `env_schemas`. Physical tables are never dropped; `gc` handles them.
+`drop-env` drops every schema the environment used (one per custom schema for a mapped environment) with `CASCADE`, and refuses to run when the environment is `base_environment`, when it is listed in `env_schemas` (a persistent environment; `--allow-listed` overrides), or when one of those schemas is `physical_schema` or belongs to another environment listed in `env_schemas`. Physical tables are never dropped; `gc` handles them. The environment's unpromoted releases become `expired` in `_releases`, so `gc` no longer keeps their tables; such a release can no longer be relied on for a later `promote`. A `build --release` of the environment under the same release name replaces the expired rows; with `registry_write_mode: per_model` they stay next to the new ones, so use a new release name there. Run `drop-env` again for an environment dropped by an older version, to expire its releases.
 
 ---
 
@@ -252,7 +252,12 @@ dbt-virtual gc --dry-run --retention-releases 5 --retention-days 7
 
 # Drop orphaned physical tables
 dbt-virtual gc --retention-releases 5 --retention-days 7
+
+# First drop unmapped environments (abandoned PRs) that nothing updated for 14 days
+dbt-virtual gc --expire-env-days 14
 ```
+
+`--expire-env-days` (or `vars.dbt_virtual.expire_env_days`) never drops `base_environment` or an environment listed in `env_schemas`. With `physical_schemas_by_location` an environment is dropped only when it is idle in every location that has it, so the `virtual_gc` macro refuses it together with `location`.
 
 ---
 

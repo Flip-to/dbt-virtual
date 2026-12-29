@@ -193,7 +193,8 @@
         ) -%}
       {%- endfor -%}
       {#- Idempotent: a re-run (or a project that also lists `flush_registry` in its own on-run-end)
-          replaces this release's still-`candidate` rows for these objects instead of duplicating them. -#}
+          replaces this release's still-`candidate` rows for these objects instead of duplicating them.
+          `expired` rows are those of an environment `drop-env` removed and this build reopened. -#}
       {%- set names = [] -%}
       {%- for row in chunk -%}
         {%- do names.append(dbt_virtual.sql_string_literal(row['name'])) -%}
@@ -202,7 +203,7 @@
         "DELETE FROM " ~ dbt_virtual.registry_relation(phys_schema, '_releases')
         ~ " WHERE release_id = " ~ dbt_virtual.sql_string_literal(release_id)
         ~ " AND source_environment = " ~ dbt_virtual.sql_string_literal(env_name)
-        ~ " AND status = 'candidate' AND model_name IN (" ~ (names | join(', ')) ~ ")",
+        ~ " AND status IN ('candidate', 'expired') AND model_name IN (" ~ (names | join(', ')) ~ ")",
         dbt_virtual.release_insert_sql(phys_schema, values)
       ]) -%}
     {%- endif -%}

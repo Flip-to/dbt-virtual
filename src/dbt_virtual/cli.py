@@ -129,12 +129,7 @@ def _base_environment(project_dir: Path) -> str | None:
         return "prod"
     if "{{" not in value and "{%" not in value:
         return value
-    args = ["run-operation", "virtual_print_base_environment"]
-    if _DEFAULT_TARGET:
-        args += ["--target", _DEFAULT_TARGET]
-    result = subprocess.run(
-        [*_dbt_command(), *args], cwd=project_dir, check=False, capture_output=True, text=True
-    )
+    result = _run_operation(project_dir, "virtual_print_base_environment")
     for line in (result.stdout or "").splitlines():
         if _BASE_ENV_MARKER in line:
             rendered = line.split(_BASE_ENV_MARKER, 1)[1].strip()
@@ -198,6 +193,18 @@ def _compile_args(ns: argparse.Namespace) -> list[str]:
 
 
 _DEFAULT_TARGET: str | None = None
+
+
+def _run_operation(
+    project_dir: Path, macro: str, op_args: dict[str, object] | None = None, target: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    """`dbt run-operation` with its output captured, on `target` or else the command's `--target`."""
+    args = ["run-operation", macro]
+    if op_args is not None:
+        args += ["--args", json.dumps(op_args)]
+    if target or _DEFAULT_TARGET:
+        args += ["--target", str(target or _DEFAULT_TARGET)]
+    return subprocess.run([*_dbt_command(), *args], cwd=project_dir, check=False, capture_output=True, text=True)
 
 
 def _dbt_command() -> list[str]:
@@ -933,10 +940,7 @@ def cmd_diff_data(ns: argparse.Namespace) -> int:
         "window_days": ns.window_days,
         "max_mismatch_pct": ns.max_mismatch_pct,
     }
-    cmd = ["dbt", "run-operation", "virtual_data_diff", "--args", json.dumps(op_args)]
-    if ns.target:
-        cmd.extend(["--target", ns.target])
-    result = subprocess.run(cmd, cwd=project_dir, check=False, capture_output=True, text=True)
+    result = _run_operation(project_dir, "virtual_data_diff", op_args, ns.target)
     summary = None
     for line in (result.stdout + "\n" + result.stderr).splitlines():
         if DIFF_MARKER in line:
@@ -958,16 +962,7 @@ def _capture_state(
 
     Echoes dbt's output. Returns `(returncode, state)`; `state` is None on any failure.
     """
-    dbt_args = ["run-operation", "virtual_export_state", "--args", json.dumps(op_args)]
-    if target:
-        dbt_args.extend(["--target", target])
-    result = subprocess.run(
-        ["dbt", *dbt_args],
-        cwd=project_dir,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    result = _run_operation(project_dir, "virtual_export_state", op_args, target)
     if result.stdout:
         print(result.stdout, end="" if result.stdout.endswith("\n") else "\n")
     if result.stderr:

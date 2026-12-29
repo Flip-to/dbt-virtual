@@ -1024,7 +1024,9 @@
 {% macro virtual_drop_env(env, location=none, allow_listed=false) -%}
   {#-
     Tears down an ephemeral virtual environment's schemas (e.g. `pr_123`) and removes its pointers
-    from `_environments` without touching shared `<physical_schema>` tables.
+    from `_environments` without touching shared `<physical_schema>` tables. Its unpromoted `candidate`
+    releases are marked `expired` (kept as history): GC protects the last N releases of every
+    environment, also of one that is gone.
   -#}
   {%- set cfg = dbt_virtual.get_config() -%}
   {%- set base_env = cfg.get('base_environment', 'prod') -%}
@@ -1105,6 +1107,11 @@
     {{ log("dbt-virtual drop-env: Dropping schema " ~ schema_name ~ " of env=" ~ env, info=True) }}
     {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.drop_schema_cascade_sql(schema_name)) -%}
   {%- endfor -%}
+  {#- Releases first: `gc --expire-env-days` finds an environment by its pointers, so a failure here is retried. -#}
+  {%- do dbt_virtual.exec_ddl_dml(
+    "UPDATE " ~ dbt_virtual.registry_relation(phys_schema, '_releases')
+    ~ " SET status = 'expired' WHERE status = 'candidate' AND target_environment IS NULL AND source_environment = '" ~ env ~ "'"
+  ) -%}
   {%- do dbt_virtual.exec_ddl_dml("DELETE FROM " ~ env_rel ~ " WHERE environment = '" ~ env ~ "'") -%}
   {#- A killed build of this environment may have left table leases. -#}
   {%- do dbt_virtual.delete_build_leases(phys_schema, env) -%}
@@ -1312,34 +1319,37 @@
   {#-
     Drops abandoned environments (e.g. a PR env nobody dropped) whose newest `_environments.updated_at`
     is older than `expire_env_days` days, so their physical tables stop being protected by GC.
-    NEVER expires `base_environment` or an environment listed in `env_schemas`. Their unpromoted
-    `candidate` releases are marked `expired` (kept as history, no longer protected): GC protects
-    the last N releases of every environment, and non-BigQuery table age comes from release rows.
+    NEVER expires `base_environment` or an environment listed in `env_schemas`. With several physical
+    locations, an environment expires only when it is idle in the registry of every location that has it.
     `dry_run` only logs. Returns the list of expired (or, in a dry run, expirable) environments.
   -#}
   {%- set cfg = dbt_virtual.get_config() -%}
-  {%- set phys_schema = cfg.get('physical_schema') -%}
   {%- set base_env = cfg.get('base_environment', 'prod') -%}
   {%- set mapped = (cfg.get('env_schemas', {}) or {}).keys() | list -%}
-  {%- set expired = [] -%}
-  {%- set rows = run_query(dbt_virtual.expired_environments_sql(phys_schema, expire_env_days)) -%}
-  {%- if rows -%}
-    {%- for row in rows.rows -%}
-      {%- if row[0] != base_env and row[0] not in mapped -%}
-        {%- do expired.append(row[0]) -%}
-      {%- endif -%}
+  {%- set idle = [] -%}
+  {%- set active = [] -%}
+  {%- for location in dbt_virtual.physical_locations() -%}
+    {%- set phys_schema = dbt_virtual.physical_schema_for(location) -%}
+    {%- set idle_here = [] -%}
+    {%- set rows = run_query(dbt_virtual.expired_environments_sql(phys_schema, expire_env_days)) -%}
+    {%- for row in (rows.rows if rows else []) -%}
+      {%- do idle_here.append(row[0]) -%}
     {%- endfor -%}
-  {%- endif -%}
+    {%- do idle.extend(idle_here) -%}
+    {%- if dbt_virtual.is_multi_location() -%}
+      {%- set all_rows = run_query("SELECT DISTINCT environment FROM " ~ dbt_virtual.registry_relation(phys_schema, '_environments')) -%}
+      {%- for row in (all_rows.rows if all_rows else []) if row[0] not in idle_here -%}
+        {%- do active.append(row[0]) -%}
+      {%- endfor -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {%- set expired = idle | unique | reject('in', [base_env] + mapped + active) | list -%}
   {%- for env in expired -%}
     {%- if dry_run -%}
       {{ log("dbt-virtual gc [DRY-RUN]: Would drop expired environment " ~ env ~ " (no update in " ~ expire_env_days ~ " days)", info=True) }}
     {%- else -%}
       {{ log("dbt-virtual gc: Dropping expired environment " ~ env ~ " (no update in " ~ expire_env_days ~ " days)", info=True) }}
       {%- do dbt_virtual.virtual_drop_env(env) -%}
-      {%- do dbt_virtual.exec_ddl_dml(
-        "UPDATE " ~ dbt_virtual.registry_relation(phys_schema, '_releases')
-        ~ " SET status = 'expired' WHERE status = 'candidate' AND target_environment IS NULL AND source_environment = '" ~ env ~ "'"
-      ) -%}
     {%- endif -%}
   {%- endfor -%}
   {{ return(expired) }}
@@ -1352,21 +1362,23 @@
     Identifies `<model>__<fp>` tables in `<physical_schema>` older than `retention_days`
     that are not referenced by any environment in `_environments` or by the last `retention_releases`
     releases in `_releases`.
+    With `location`, only that location's tables are collected and no environment is expired: an environment is
+    idle only when it is idle in every location.
   -#}
+  {%- if location is not none and expire_env_days is not none -%}
+    {{ exceptions.raise_compiler_error("dbt-virtual gc: expire_env_days applies to every location; run gc without `location`.") }}
+  {%- endif -%}
+  {%- set expire_days = expire_env_days if expire_env_days is not none else dbt_virtual.get_config().get('expire_env_days') -%}
+  {%- if location is none and expire_days is not none and (expire_days | int) > 0 -%}
+    {%- do dbt_virtual.virtual_expire_envs(expire_days, dry_run) -%}
+  {%- endif -%}
   {%- if location is none and dbt_virtual.is_multi_location() -%}
     {%- for loc in dbt_virtual.physical_locations() -%}
       {%- do dbt_virtual.virtual_gc(dry_run=dry_run, retention_releases=retention_releases, retention_days=retention_days, location=loc) -%}
     {%- endfor -%}
     {{ return('') }}
   {%- endif -%}
-  {%- set cfg = dbt_virtual.get_config() -%}
   {%- set phys_schema = dbt_virtual.physical_schema_for(location) -%}
-
-  {%- set expire_days = expire_env_days if expire_env_days is not none else cfg.get('expire_env_days') -%}
-  {%- if expire_days is not none and (expire_days | int) > 0 -%}
-    {%- do dbt_virtual.virtual_expire_envs(expire_days, dry_run) -%}
-  {%- endif -%}
-
   {%- set orphan_query = dbt_virtual.find_orphan_tables_sql(phys_schema, retention_releases, retention_days) -%}
   {%- set orphans = run_query(orphan_query) -%}
   {%- if not orphans or (orphans.rows | length) == 0 -%}
@@ -1634,7 +1646,7 @@
   {%- do dbt_virtual.ensure_registry(location) -%}
 
   {%- set in_release = [] -%}
-  {%- set rel_rows = run_query("SELECT model_name FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "'") -%}
+  {%- set rel_rows = run_query("SELECT model_name FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND status != 'expired'") -%}
   {%- if rel_rows -%}
     {%- for row in rel_rows.rows -%}
       {%- do in_release.append(row[0]) -%}
@@ -1693,6 +1705,12 @@
     {%- endif -%}
   {%- endfor -%}
 
+  {#- Rows `drop-env` expired: this build reopened the environment under the same release. Deleted only now,
+      because their DDL templates were read above. -#}
+  {%- do dbt_virtual.exec_sql_statement(
+    "DELETE FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND source_environment = '" ~ env
+    ~ "' AND status = 'expired'"
+  ) -%}
   {%- for batch in values | batch(200) -%}
     {%- set insert_sql -%}
       INSERT INTO {{ releases_rel }} (

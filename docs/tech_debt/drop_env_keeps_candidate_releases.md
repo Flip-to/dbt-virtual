@@ -1,5 +1,6 @@
 ---
-status: open
+status: paid
+paid_by: Flip-to/dbt-virtual#49
 area: lifecycle
 impact: medium
 effort: s
@@ -16,8 +17,11 @@ bean: dbt-virtual-0041
 check that the environment still exists. Only `virtual_expire_envs` (`operations.sql:1281-1316`) marks the
 candidates of an environment as `expired`.
 
-The code marker `TECH_DEBT(drop_env_keeps_candidate_releases)` is not in place yet: the review that wrote this
-file was not allowed to change package code (2026-12-28). Add it at `virtual_drop_env` with the fix.
+## Resolution (2026-12-28)
+
+`virtual_drop_env` marks the environment's unpromoted candidates `expired`. Tested on the BigQuery emulator:
+`test_drop_env_frees_the_tables_of_its_releases_once_they_are_old_enough`.
+The rest of this file describes the code at `b17e1b2`.
 
 ## Why it exists
 
