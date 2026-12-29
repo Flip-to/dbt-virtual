@@ -169,7 +169,7 @@ def _dbt_vars(table: str) -> str:
     return json.dumps({"_dbt_virtual_fps": {"events": table.split("__")[1]}, "_dbt_virtual_env": "staging"})
 
 
-@pytest.mark.parametrize("cli", [True, False], ids=["dbt-virtual build", "dbt build"])
+@pytest.mark.parametrize("cli", [True, False], ids=["cli", "dbt"])
 def test_the_projects_own_seed_hook_leases_before_it_drops(make_project, cli: bool) -> None:  # noqa: F811
     """The root project's hook runs before the package's. The table another run is filling is not registered yet."""
     p: Project = make_project({"events": _model([CHECK])})
@@ -187,7 +187,7 @@ def test_the_projects_own_seed_hook_leases_before_it_drops(make_project, cli: bo
     assert _leases(p) == [("run:prod:live",)]
 
 
-@pytest.mark.parametrize("wrote", [True, False], ids=["after its write", "before its write"])
+@pytest.mark.parametrize("wrote", [True, False], ids=["after-its-write", "before-its-write"])
 def test_a_taken_over_run_neither_drops_nor_registers_the_newer_runs_table(make_project, wrote: bool) -> None:  # noqa: F811
     p: Project = make_project({"events": _model([CHECK])})
     assert p.cli("build", "--env", "staging") == 0
