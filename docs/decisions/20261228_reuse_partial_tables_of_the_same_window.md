@@ -27,7 +27,8 @@ This amends item 2 of `docs/decisions/20261104_promotion_guards.md`, which never
 - The base environment and the environments listed in `env_schemas` keep the plain names. So do `--empty`,
   `_dbt_virtual_partial: true`, and a window var set in `dbt_project.yml` but not in `--vars`. A partial table with
   a plain name is never reused.
-- With `--select` / `--exclude`, a table whose parent is left out and not up to date also gets the environment in its
+- With `--select` / `--exclude`, and in `run`, which builds no views or routines, a table whose parent is left out and
+  not up to date also gets the environment in its
   name: it is built from what the environment shows for that parent, so nobody else may reuse it.
 - A view or routine over such tables changes its fingerprint too, so it is deployed again when they are renamed.
 - A model whose table is already built in full keeps the plain name and is reused, as before.

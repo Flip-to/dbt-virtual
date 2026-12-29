@@ -135,7 +135,7 @@ def _rename_nodes(
 def _tables_with_other_parents(
     manifest: dict, fps: dict[str, NodeFingerprint], selected: set[str], stale: set[str]
 ) -> set[str]:
-    """Selected tables with an ancestor that the selection leaves out and that is not up to date: they are built
+    """Selected tables with an ancestor that the run leaves out and that is not up to date: they are built
     from what the environment shows for it, so no other build may take them for the whole window."""
     left_out = {uid for uid in stale if fps[uid].name not in selected}
     return {
@@ -160,6 +160,7 @@ def _plan(
     """
     env_state, base_env_state, existing_tables, registered = _load_state_file(ns.state_file)
     partial = _load_partial_tables(ns.state_file) or set()
+    base_tables = _load_base_tables(ns.state_file)
 
     def classify(fps: dict[str, NodeFingerprint], same_window: set[str]) -> dict[str, NodePlanAction]:
         return classify_plan_actions(
@@ -170,7 +171,7 @@ def _plan(
             full_refresh=getattr(ns, "full_refresh", False),
             registered_physical_tables=registered,
             partial_physical_tables=partial - same_window,
-            base_physical_tables=_load_base_tables(ns.state_file),
+            base_physical_tables=base_tables,
         )
 
     actions = classify(fps, set())
@@ -677,8 +678,8 @@ def cmd_plan(ns: argparse.Namespace) -> int:
         return 0
     fps = _fingerprints(manifest, ns)
     out_file = project_dir / ".dbt_virtual" / "fingerprints.json"
-    write_fingerprints_file(fps, out_file)
     if ns.print_fps:
+        write_fingerprints_file(fps, out_file)
         print(json.dumps(_fps_by_name(fps), separators=(",", ":"), sort_keys=True))
         return 0
 
@@ -942,11 +943,13 @@ def cmd_run(ns: argparse.Namespace) -> int:
         )
         if selected is None:
             return 1
-        if window:
-            stale = {uid for uid, fp in fps.items() if env_state.get(fp.name) != fp.fingerprint}
-            for uid in _tables_with_other_parents(manifest, fps, selected, stale):
-                keys[uid] = (_window_key(window), ns.env)
-            fps = _rename_nodes(manifest, plain, keys)
+    if window:
+        # `run` builds no views or routines, so a changed one counts as a parent that is left out.
+        built = {plain[uid].name for uid in keys if selected is None or plain[uid].name in selected}
+        stale = {uid for uid, fp in fps.items() if env_state.get(fp.name) != fp.fingerprint}
+        for uid in _tables_with_other_parents(manifest, fps, built, stale):
+            keys[uid] = (_window_key(window), ns.env)
+        fps = _rename_nodes(manifest, plain, keys)
     write_fingerprints_file(fps, project_dir / ".dbt_virtual" / "fingerprints.json")
     candidates = sorted(
         (fp for fp in fps.values() if fp.materialized in _TABLE_TYPES and (selected is None or fp.name in selected)),

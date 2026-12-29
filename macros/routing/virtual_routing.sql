@@ -164,7 +164,8 @@
       `raw_rel` is the shared physical table of the version this project compiles to, when that table exists.
       Otherwise it is the table the `--state` manifest names, which can be an older version. dbt only looks
       whether the table exists, so this macro adds two checks:
-      - this environment's view is used only when it points at that table: it may still show an older version;
+      - this environment's view is used only when it points at that table, or at this environment's table of the
+        same date window: it may still show an older version;
       - a table that no finished full build registered (being filled, left over, or `partial`) is not read, unless
         this environment's own view shows it. The relation of the `--state` manifest is used instead, or the model
         stops with an error.

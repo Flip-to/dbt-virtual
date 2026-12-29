@@ -20,7 +20,8 @@ version (`docs/tech_debt/defer_blocked_by_other_env_table.md`).
 
 A parent the run does not build is read from the first of these that applies:
 
-1. this environment's view, when its pointer names the table dbt resolved;
+1. this environment's view, when its pointer names the table dbt resolved. Amended 2026-12-29: or this environment's
+   table of the same date window (`docs/decisions/20261228_reuse_partial_tables_of_the_same_window.md`);
 2. that shared table, when it is registered and its latest `build_quality` is not `partial`;
 3. the relation the `--state` manifest names, with the same check when it is a versioned table of this registry;
 4. none: the model stops with an error (`dbt compile` falls back to the environment's view instead).

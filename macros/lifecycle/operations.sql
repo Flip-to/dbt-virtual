@@ -942,9 +942,8 @@
   {%- set cfg = dbt_virtual.get_config() -%}
   {%- set models_map = fromjson(models_json) if models_json is string else models_json -%}
   {%- set ensured_schemas = [] -%}
-  {%- set ensured_registries = [] -%}
   {%- set authorized_schemas = [] -%}
-  {%- set pointers = {} -%}  {#- {physical schema: rows}: one statement per location, not one per model -#}
+  {%- set pointers = {} -%}  {#- {physical schema: rows}: one statement per 200 rows of a location, not one per model -#}
   {%- set qualities = {} -%}
 
   {%- for model_name, fp in models_map.items() -%}
@@ -952,9 +951,9 @@
     {%- set node = dbt_virtual.virtual_node_by_name(model_name) -%}
     {%- set phys_schema = dbt_virtual.physical_schema_for_node(node) -%}
     {%- set node_loc = dbt_virtual.node_location(node) -%}
-    {%- if phys_schema not in ensured_registries -%}
+    {%- if phys_schema not in qualities -%}
       {%- do dbt_virtual.ensure_registry(node_loc) -%}
-      {%- do ensured_registries.append(phys_schema) -%}
+      {%- do qualities.update({phys_schema: dbt_virtual.physical_table_quality(phys_schema)}) -%}
     {%- endif -%}
     {%- set schema_key = dbt_virtual.node_schema_key(node) -%}
     {%- set env_schema = dbt_virtual.env_schema_for(env, schema_key) -%}
@@ -970,9 +969,6 @@
     {%- set view_node = dbt_virtual.virtual_node_by_name(model_name) -%}
     {%- do dbt_virtual.create_env_view(view_rel, phys_rel, view_node, phys_schema, authorized_schemas) -%}
 
-    {%- if phys_schema not in qualities -%}
-      {%- do qualities.update({phys_schema: dbt_virtual.physical_table_quality(phys_schema)}) -%}
-    {%- endif -%}
     {%- set row = {
       'name': model_name, 'resource_type': 'model', 'fingerprint': fp,
       'physical_identifier': phys_schema ~ '.' ~ phys_table, 'release_id': release_id, 'schema_key': schema_key,

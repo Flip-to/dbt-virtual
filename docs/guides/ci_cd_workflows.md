@@ -96,7 +96,8 @@ If the job already holds the `prod` lock (acquired with `virtual_acquire_lock`),
 ### CI over a date window
 
 A PR environment reuses the tables of a windowed build when the window is exactly the same. Set it from the day the
-PR was opened, not from today: with today's date every table is rebuilt each day. For example, for the 7 days before
+PR was opened, not from today: with today's date every table that is not
+already built in full is rebuilt each day. For example, for the 7 days before
 the PR was opened, with `start_date` listed in `partial_build_vars`:
 
 ```bash
@@ -109,7 +110,8 @@ A model without an end date in its SQL still reads the source data of the day it
 `partial`, so `promote` refuses them.
 
 A table that is already built in full is used as it is, also in a build over a window. `dbt-virtual run` with a window
-refuses an environment that uses such a table, because it would replace the full data for everyone.
+refuses an environment that uses such a table, because the window needs a table of its own: `build` or
+`--allow-changes` creates it.
 
 ### Staging as the base environment
 

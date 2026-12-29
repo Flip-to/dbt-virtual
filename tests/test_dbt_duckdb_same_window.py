@@ -103,6 +103,20 @@ def test_a_table_built_from_another_windows_parent_is_not_shared(tmp_path: Path)
     assert _table_of(proj, "pr_1") == _table_of(proj, "pr_2") != mixed
 
 
+def test_run_does_not_share_a_table_it_built_through_an_old_view(tmp_path: Path) -> None:
+    """`run` builds tables only: a changed view between two of them still shows its old version."""
+    proj = _project(tmp_path)
+    view = "{{ config(materialized='view') }}\nselect * from {{ ref('events') }}"
+    proj.write_models({"recent": view, "daily": "{{ config(materialized='table') }}\nselect count(*) as n from {{ ref('recent') }}\n"})
+    _build(proj, "pr_1", *WINDOW)
+    proj.write_models({"recent": view + " where id > 2"})
+    assert proj.cli("run", "--env", "pr_1", "--target", "staging", *WINDOW, "--allow-changes") == 0
+    assert proj.query(f"SELECT n FROM {_table_of(proj, 'pr_1')}") == [(2,)]
+
+    _build(proj, "pr_2", *WINDOW)
+    assert proj.query(f"SELECT n FROM {_table_of(proj, 'pr_2')}") == [(1,)]
+
+
 def test_pointers_keep_the_quality_of_their_table(tmp_path: Path) -> None:
     proj = _project(tmp_path)
     fps = proj.build("staging", "r_full")
@@ -131,7 +145,7 @@ def test_pointers_keep_the_quality_of_their_table(tmp_path: Path) -> None:
 
 
 def _fp(name: str, materialized: str) -> NodeFingerprint:
-    return NodeFingerprint(f"model.p.{name}", name, "model", materialized, "0123456789ab", f"{name}__0123456789ab")
+    return NodeFingerprint(f"model.p.{name}", name, "model", materialized, "0123456789ab", name if materialized == "view" else f"{name}__0123456789ab")
 
 
 def test_a_view_is_deployed_again_when_a_table_below_it_is_renamed() -> None:
@@ -142,6 +156,7 @@ def test_a_view_is_deployed_again_when_a_table_below_it_is_renamed() -> None:
     second = _rename_nodes(manifest, fps, {"model.p.t": ("b",)})
     moved = {fp.name for uid, fp in first.items() if fp.fingerprint != second[uid].fingerprint}
     assert moved == {"t", "v", "w"}
+    assert first["model.p.v"].physical_identifier == "v"
     assert _rename_nodes(manifest, fps, {}) == fps
 
 

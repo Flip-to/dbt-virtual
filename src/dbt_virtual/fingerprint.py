@@ -727,7 +727,7 @@ def renamed(fp: NodeFingerprint, *keys: str) -> NodeFingerprint:
     """The same code in a table that only holds what `keys` say: a date window, and an environment.
 
     DECISION(reuse_partial_tables_of_the_same_window). `window_table_names` in virtual_routing.sql computes the
-    same names, hence MD5: dbt's Jinja has no SHA-256.
+    same names, hence MD5: dbt's Jinja has no SHA-256. `upstream_fingerprints` keeps the fingerprints of the code.
     """
     if not keys:
         return fp
@@ -735,6 +735,8 @@ def renamed(fp: NodeFingerprint, *keys: str) -> NodeFingerprint:
     for key in keys:
         digest = hashlib.md5(f"{fingerprint}:{key}".encode(), usedforsecurity=False).hexdigest()
         fingerprint = digest[:DEFAULT_FINGERPRINT_LENGTH]
+    if fp.physical_identifier == fp.name:  # a view or routine has no physical table
+        return replace(fp, fingerprint=fingerprint)
     return replace(fp, fingerprint=fingerprint, physical_identifier=f"{fp.name}__{fingerprint}")
 
 
