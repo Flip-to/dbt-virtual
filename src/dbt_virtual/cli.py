@@ -122,27 +122,33 @@ def _ancestors(manifest: dict, uid: str) -> set[str]:
 def _rename_nodes(
     manifest: dict, fps: dict[str, NodeFingerprint], keys: dict[str, tuple[str, ...]]
 ) -> dict[str, NodeFingerprint]:
-    """`fps` with the tables in `keys` renamed. A view or routine over them changes too: with
+    """`fps` with the nodes in `keys` renamed. A view or routine over them changes too: with
     `ref_resolution: physical` its DDL names those tables, so it must be deployed again."""
     out = {uid: renamed(fp, *keys.get(uid, ())) for uid, fp in fps.items()}
     for uid, fp in fps.items():
         if fp.materialized not in _TABLE_TYPES:
             parents = sorted(out[p].physical_identifier for p in _ancestors(manifest, uid) & keys.keys())
-            out[uid] = renamed(fp, *parents)
+            out[uid] = renamed(fp, *parents, *keys.get(uid, ()))
     return out
 
 
-def _tables_with_other_parents(
-    manifest: dict, fps: dict[str, NodeFingerprint], selected: set[str], stale: set[str]
+def _built_from_other_data(
+    manifest: dict, fps: dict[str, NodeFingerprint], built: set[str], stale: set[str]
 ) -> set[str]:
-    """Selected tables with an ancestor that the run leaves out and that is not up to date: they are built
-    from what the environment shows for it, so no other build may take them for the whole window."""
-    left_out = {uid for uid in stale if fps[uid].name not in selected}
-    return {
+    """The nodes in `built` that may not hold the whole window, so no other environment may take them for it.
+
+    A name is shared only when every ancestor is built in this run or up to date. Not so: an ancestor in `stale`
+    that this run leaves out, and any model or snapshot that is not virtual, because nothing here builds it or
+    knows what it holds. A seed counts as up to date: no window changes it.
+    """
+    unknown = {uid for uid in stale if uid not in built} | {
         uid
-        for uid, fp in fps.items()
-        if fp.materialized in _TABLE_TYPES and fp.name in selected and _ancestors(manifest, uid) & left_out
+        for uid, node in (manifest.get("nodes") or {}).items()
+        if uid not in fps
+        and node.get("resource_type") in {"model", "snapshot"}
+        and (node.get("config") or {}).get("materialized") != "ephemeral"
     }
+    return {uid for uid in built if _ancestors(manifest, uid) & unknown}
 
 
 def _plan(
@@ -186,10 +192,11 @@ def _plan(
     named = _rename_nodes(manifest, fps, keys)
     same_window = {named[uid].physical_identifier for uid in keys}
     actions = classify(named, same_window)
-    if selected is not None:
-        stale = {uid for uid, act in actions.items() if act.action != "REUSE"}
-        for uid in _tables_with_other_parents(manifest, named, selected, stale) & stale:
-            keys[uid] = (window_key, ns.env)
+    stale = {uid for uid, act in actions.items() if act.action != "REUSE"}
+    built = {uid for uid in stale if selected is None or fps[uid].name in selected}
+    own = _built_from_other_data(manifest, fps, built, stale)
+    if own:
+        keys.update(dict.fromkeys(own, (window_key, ns.env)))
         named = _rename_nodes(manifest, fps, keys)
         actions = classify(named, same_window)
     return named, actions
@@ -945,10 +952,10 @@ def cmd_run(ns: argparse.Namespace) -> int:
             return 1
     if window:
         # `run` builds no views or routines, so a changed one counts as a parent that is left out.
-        built = {plain[uid].name for uid in keys if selected is None or plain[uid].name in selected}
+        built = {uid for uid in keys if selected is None or plain[uid].name in selected}
         stale = {uid for uid, fp in fps.items() if env_state.get(fp.name) != fp.fingerprint}
-        for uid in _tables_with_other_parents(manifest, fps, built, stale):
-            keys[uid] = (_window_key(window), ns.env)
+        own = _built_from_other_data(manifest, plain, built, stale)
+        keys.update(dict.fromkeys(own, (_window_key(window), ns.env)))
         fps = _rename_nodes(manifest, plain, keys)
     write_fingerprints_file(fps, project_dir / ".dbt_virtual" / "fingerprints.json")
     candidates = sorted(

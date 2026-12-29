@@ -107,7 +107,7 @@ def test_run_does_not_share_a_table_it_built_through_an_old_view(tmp_path: Path)
     """`run` builds tables only: a changed view between two of them still shows its old version."""
     proj = _project(tmp_path)
     view = "{{ config(materialized='view') }}\nselect * from {{ ref('events') }}"
-    proj.write_models({"recent": view, "daily": "{{ config(materialized='table') }}\nselect count(*) as n from {{ ref('recent') }}\n"})
+    proj.write_models({"recent": view, "daily": DAILY_OVER_RECENT})
     _build(proj, "pr_1", *WINDOW)
     proj.write_models({"recent": view + " where id > 2"})
     assert proj.cli("run", "--env", "pr_1", "--target", "staging", *WINDOW, "--allow-changes") == 0
@@ -115,6 +115,40 @@ def test_run_does_not_share_a_table_it_built_through_an_old_view(tmp_path: Path)
 
     _build(proj, "pr_2", *WINDOW)
     assert proj.query(f"SELECT n FROM {_table_of(proj, 'pr_2')}") == [(1,)]
+
+
+DAILY_OVER_RECENT = "{{ config(materialized='table') }}\nselect count(*) as n from {{ ref('recent') }}\n"
+
+
+def test_a_view_deferred_past_its_parent_is_deployed_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The view alone reads the complete table of prod; the table below it must not take that as its window."""
+    proj = _project(tmp_path)
+    view = "{{ config(materialized='view') }}\nselect * from {{ ref('events') }}"
+    proj.write_models({"recent": view, "daily": DAILY_OVER_RECENT})
+    monkeypatch.setenv("DBT_PROFILES_DIR", str(proj.dir))
+    state = tmp_path / "state"  # a production without the package
+    plain = json.dumps({"dbt_virtual": {"enabled": False}})
+    proj.dbt("run", "--target", "prod", "--target-path", str(state), "--vars", plain)
+    _build(proj, "pr_1", *WINDOW, "--select", "recent", "--defer", "--state", str(state))
+    assert proj.query("SELECT count(*) FROM analytics_pr_1.recent") == [(3,)]
+
+    _build(proj, "pr_1", *WINDOW)
+    _build(proj, "pr_2", *WINDOW)
+    assert proj.query(f"SELECT n FROM {_table_of(proj, 'pr_2')}") == [(2,)]
+
+
+def test_a_table_below_a_plain_dbt_model_is_not_shared(tmp_path: Path) -> None:
+    """`build` does not build plain models, so what they hold is known to nobody."""
+    proj = _project(tmp_path)
+    plain = "{{ config(materialized='view', virtual_env=false) }}\nselect * from {{ ref('events') }}"
+    proj.write_models({"recent": plain, "daily": DAILY_OVER_RECENT})
+    show = ("--env", "pr_1", "run", "--target", "staging", "--select", "recent")
+    _build(proj, "pr_1", *WINDOW, "--select", "events")
+    assert proj.cli("dbt", *show, *WINDOW) == 0
+    _build(proj, "pr_1", *WINDOW)
+    _build(proj, "pr_2", *WINDOW)
+    assert _table_of(proj, "pr_1", "events") == _table_of(proj, "pr_2", "events")
+    assert _table_of(proj, "pr_1") != _table_of(proj, "pr_2")
 
 
 def test_pointers_keep_the_quality_of_their_table(tmp_path: Path) -> None:

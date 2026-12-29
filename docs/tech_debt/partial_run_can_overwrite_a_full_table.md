@@ -6,7 +6,7 @@ effort: m
 bean: dbt-virtual-0041
 ---
 
-# An interrupted `--empty` run can leave an emptied table registered as full
+# An interrupted partial run can leave its table registered as full
 
 ## What
 
@@ -35,3 +35,4 @@ Give `--empty` builds of PR environments their own table names too, or refuse a 
 ## Workaround meanwhile
 
 Pass a state file to `--empty` builds, so tables that are already built are reused instead of rebuilt.
+For a date window in a PR environment, use `dbt-virtual build`, not `dbt-virtual dbt` or `--print-fps`.

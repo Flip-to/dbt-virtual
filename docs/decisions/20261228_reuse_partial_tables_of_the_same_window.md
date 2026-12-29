@@ -27,9 +27,12 @@ This amends item 2 of `docs/decisions/20261104_promotion_guards.md`, which never
 - The base environment and the environments listed in `env_schemas` keep the plain names. So do `--empty`,
   `_dbt_virtual_partial: true`, and a window var set in `dbt_project.yml` but not in `--vars`. A partial table with
   a plain name is never reused.
-- With `--select` / `--exclude`, and in `run`, which builds no views or routines, a table whose parent is left out and
-  not up to date also gets the environment in its
-  name: it is built from what the environment shows for that parent, so nobody else may reuse it.
+- A name is shared only when everything above the model is built in the same run or is up to date. Otherwise the
+  environment is part of the name too, for tables, views and routines, and nobody else reuses it. That is the case when
+  `--select` / `--exclude` leave out a parent that is not up to date, when a view or routine above the table changed
+  and `run` (which builds neither) is used, and when a dbt model or snapshot above it is not virtual: `build` does
+  not build it, so nothing says which window it holds. Make such a model virtual to share the tables below it.
+  A seed does not count, because no window changes it: load a changed seed before the build.
 - A view or routine over such tables changes its fingerprint too, so it is deployed again when they are renamed.
 - A model whose table is already built in full keeps the plain name and is reused, as before.
 - Nothing else about a partial table changes: it is not promoted, not cloned as an incremental seed, and not read by
@@ -62,6 +65,8 @@ nothing to withdraw when another build, an interrupted one or an older version o
 - `promote` refuses such a release for two reasons: its fingerprints match no code, and its rows are `partial`.
 - `plan --print-fps` and `dbt-virtual dbt` use plain fingerprints: tables built with them over a window are not
   reused. `dbt-virtual dbt --env <env> ... --defer` still finds the tables that `build` made for the same window.
+- `build --full-refresh` does not copy the base environment's history into an incremental model. Its table has the
+  same name as one with that history, so another PR environment can reuse the table without it.
 - A table built from a windowed parent stays in use after a full build of that parent appears.
 - An `--empty` or otherwise partial run without a window still writes to plain names, as before
   (`docs/tech_debt/partial_run_can_overwrite_a_full_table.md`).

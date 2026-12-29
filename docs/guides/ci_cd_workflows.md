@@ -106,12 +106,15 @@ dbt-virtual status --env "${PR_ENV}" --output state.json
 dbt-virtual build --env "${PR_ENV}" --state-file state.json --vars "{start_date: ${START}}"
 ```
 
+A table below a dbt model or snapshot that is not virtual is not shared: `build` does not build that model, so nothing
+says which window it holds. Set `virtual_env: true` on it to share the tables below it.
+
 A model without an end date in its SQL still reads the source data of the day it was built. These tables are marked
 `partial`, so `promote` refuses them.
 
 A table that is already built in full is used as it is, also in a build over a window. `dbt-virtual run` with a window
-refuses an environment that uses such a table, because the window needs a table of its own: `build` or
-`--allow-changes` creates it.
+refuses an environment that uses such a table, because the window needs a table of its own:
+`run --allow-changes` or `build --full-refresh` creates it.
 
 ### Staging as the base environment
 
