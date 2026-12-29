@@ -283,7 +283,10 @@
   {%- endif -%}
   {%- set window = dbt_virtual.interval_window() -%}
   {%- set today = run_started_at.strftime('%Y-%m-%d') -%}
-  {%- set records_nothing = (dbt_virtual.build_partial_reasons() | length) > 0 -%}
+  {#- The window vars usually are `partial_build_vars` too. They say which days are written, and those are recorded;
+      any other reason (`--empty`, a sample var) leaves the days it writes incomplete. -#}
+  {%- set window_vars = dbt_virtual.interval_var_names().values() | list -%}
+  {%- set records_nothing = (dbt_virtual.build_partial_reasons(ignore=window_vars) | length) > 0 -%}
 
   {%- set writes = [] -%}
   {%- set unknown = [] -%}

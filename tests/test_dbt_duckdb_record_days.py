@@ -120,3 +120,10 @@ def test_status_shows_the_days(project, tmp_path) -> None:
     assert p.cli("status", "--env", "staging", "--output", str(tmp_path / "s.json")) == 0
     state = json.loads((tmp_path / "s.json").read_text("utf-8"))
     assert state["intervals"] == {"parent": [{"start": "2026-01-01", "end": "2026-01-04", "origin": "built"}]}
+
+
+def test_window_vars_listed_as_partial_vars_still_record_their_days(tmp_path) -> None:
+    yml = YML.replace("    interval_vars:", "    partial_build_vars: [from_day, to_day]\n    interval_vars:")
+    p = Project(tmp_path, {"parent": PARENT}, project_yml=yml)
+    _run(p, p.fingerprints("staging"), "01", "04")
+    assert _days(p, "parent") == [("01", "04", "built")]
