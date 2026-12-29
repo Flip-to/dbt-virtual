@@ -535,10 +535,10 @@ def _inputs_hash(
     profiles_dir: str | None,
     deferral: list[str],
 ) -> str:
-    """Hash of what `dbt compile` reads: project files (path, mtime, size), target, vars, profiles, deferral
+    """Hash of the dbt-virtual version and of what `dbt compile` reads: project files (path, mtime, size), target, vars, profiles, deferral
     options and their state manifests, DBT_* env."""
     h = hashlib.sha256()
-    h.update(json.dumps([target, user_vars, deferral], sort_keys=True, default=str).encode("utf-8"))
+    h.update(json.dumps([__version__, target, user_vars, deferral], sort_keys=True, default=str).encode("utf-8"))
     for flag, env_name in (("--state", "STATE"), ("--defer-state", "DEFER_STATE")):
         state = _option_value(deferral, (flag,)) or _dbt_option_env(env_name)
         state_manifest = project_dir / state / "manifest.json" if state else None

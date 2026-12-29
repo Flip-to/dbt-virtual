@@ -203,6 +203,24 @@ MULTI_MODELS = {
 }
 
 
+def test_incremental_fingerprint_follows_a_dispatched_macro_of_the_incremental_branch(tmp_path: Path) -> None:
+    events = EVENTS_V1.replace("{% if is_incremental() %}", "{% if is_incremental() %} {{ keep() }}")
+    p = BqProject(tmp_path, {"events": events})
+    macro = p.dir / "macros" / "keep.sql"
+    macro.parent.mkdir(exist_ok=True)
+    text = (
+        "{% macro keep() %}{{ adapter.dispatch(macro_name='keep')() }}{% endmacro %}\n"
+        "{% macro bigquery__keep() %} where event_id > 1 {% endmacro %}\n"
+    )
+    try:
+        macro.write_text(text, encoding="utf-8")
+        before = p.fingerprints()["events"]
+        macro.write_text(text.replace("> 1", "> 2"), encoding="utf-8")
+        assert p.fingerprints()["events"] != before
+    finally:
+        p.drop_everything()
+
+
 def test_multi_dataset_environments_refresh_and_demotion_on_bigquery(tmp_path: Path) -> None:
     """Prod spreads objects over datasets by custom schema (`gold`, `spacetime`); staging uses one.
 
