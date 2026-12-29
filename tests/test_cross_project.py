@@ -274,3 +274,41 @@ def test_bigquery_gates_read_prod_from_its_own_location() -> None:
     assert "`prod_proj`.`phys_prod`._environments" in a.executed_queries[1]
     assert "`prod_proj`.`phys_prod`.__TABLES__" in a.executed_queries[3]
     assert any("audit [orders]: OK (candidate=4 rows, prod=3 rows)" in m for m in a.logs)
+
+
+@pytest.mark.parametrize("busy", [True, False])
+def test_a_run_writing_in_the_source_project_stops_the_promotion(busy: bool) -> None:
+    """The source registry is only read, so the lease there is looked at and not taken."""
+    h = _harness()
+    meta = {"dbt_virtual": {"interval": {"column": "day", "start": "2026-01-01"}}}
+    h.graph = {"nodes": {"model.p.orders": {
+        "unique_id": "model.p.orders", "name": "orders", "resource_type": "model", "database": "ci_proj", "schema": "phys_ci",
+        "alias": "orders__fp1", "raw_code": "select 1", "config": {"materialized": "incremental", "virtual_env": True, "meta": meta},
+    }}}  # fmt: skip
+    h.existing_relations |= {("ci_proj", "phys_ci", n) for n in ("orders__fp1", "_locks")} | {("prod_proj", "phys_prod", "_locks")}
+
+    def answer(sql: str):
+        if "SELECT environment, owner, CASE" in sql:
+            return [("table:orders__fp1", "promote:prod:me", 2)], ["environment", "owner", "level"]
+        if "SELECT environment, owner, expires_at" in sql:
+            source = "`ci_proj`" in sql
+            rows = [("table:orders__fp1", "run:pr_42:abc" if source else "promote:prod:me", "later")] if busy or not source else []
+            return rows, ["environment", "owner", "expires_at"]
+        if "SELECT owner, expires_at" in sql:
+            return [("me", "later")], ["owner", "expires_at"]
+        columns = ["model_name", "resource_type", "fingerprint", "physical_identifier", "routine_ddl_template",
+                   "dependency_tier", "schema_key", "build_quality", "sealed_at"]  # fmt: skip
+        return (RELEASE_ROWS if "FROM `ci_proj`.`phys_ci`._releases" in sql else []), columns
+
+    h.query_executor = answer
+    promote = {"from_env": "pr_42", "to_env": "prod", "release_id": "r", "lock": True, "lock_owner": "me"}
+    if busy:
+        with pytest.raises(RuntimeError, match="run:pr_42:abc"):
+            h.call_macro("virtual_promote", **promote)
+    else:
+        h.call_macro("virtual_promote", **promote)
+    writes = [q for q in h.executed_queries if q.startswith(("INSERT", "UPDATE", "DELETE", "MERGE", "CREATE"))]
+    assert not any("`ci_proj`.`phys_ci`._" in q.split("USING")[0] for q in writes)
+    assert any("VIEW" in q for q in writes) is not busy
+    # Every lease and the lock go in one statement.
+    assert writes[-1].startswith("DELETE FROM") and "'promote:prod:me'" in writes[-1]

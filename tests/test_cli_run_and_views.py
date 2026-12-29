@@ -153,5 +153,10 @@ def test_planner_reuses_an_unchanged_view_and_deploys_a_changed_one() -> None:
     assert changed["model.pkg.v"].action == "VIEW_DEPLOY"
     assert "v" in compute_dbt_select_for_build(changed)[0]
 
+    again = classify_plan_actions(
+        fps, env_state={"v": view_fp.fingerprint}, existing_physical_tables=set(), partial_objects={"v"}
+    )["model.pkg.v"]
+    assert (again.action, again.reason) == ("VIEW_DEPLOY", "View built over a date window; deployed again without one")
+
     new = classify_plan_actions(fps, env_state={}, existing_physical_tables=set())
     assert new["model.pkg.v"].action == "VIEW_DEPLOY"

@@ -6,12 +6,18 @@ from datetime import date
 
 import pytest
 
-from dbt_virtual.intervals import IntervalConfig, IntervalConfigError, fill_kinds, interval_config
+from dbt_virtual.intervals import (
+    IntervalConfig,
+    IntervalConfigError,
+    fill_kinds,
+    interval_config,
+    interval_vars,
+)
 
 DECLARED = {"column": "event_date", "start": "2024-01-01", "lookback": 3}
 
 
-def _node(name: str = "events", raw: str = "select 1", declared: dict | None = DECLARED, **config) -> dict:
+def _node(name: str = "events", raw: str = "select 1", declared: object = DECLARED, node: dict | None = None, **config) -> dict:
     return {
         "unique_id": f"model.p.{name}",
         "name": name,
@@ -25,7 +31,11 @@ def _node(name: str = "events", raw: str = "select 1", declared: dict | None = D
             "meta": {"dbt_virtual": {"interval": declared}} if declared is not None else {},
             **config,
         },
+        **(node or {}),
     }
+
+
+BY_DAY = {"incremental_strategy": "delete+insert", "unique_key": "event_date"}
 
 
 def test_the_three_fill_kinds() -> None:
@@ -56,6 +66,21 @@ def test_the_three_fill_kinds() -> None:
         (_node(incremental_strategy=None), "does not replace whole days"),
         (_node(partition_by={"field": "other"}), "partitioned by `event_date`"),
         (_node(partition_by={"field": "event_date", "granularity": "month"}), "not days"),
+        (_node(partition_by={"field": "event_date", "data_type": "timestamp", "granularity": "hour"}), "not days"),
+        (_node(partition_by={"field": "event_date", "data_type": "int64", "range": {"start": 0, "end": 9, "interval": 1}}), "not days"),
+        (_node(partition_by={"field": "event_date", "data_type": "int64"}), "not days"),
+        (_node(**BY_DAY, incremental_predicates=["id > 1"]), "`incremental_predicates`"),
+        (_node(**BY_DAY, node={"columns": {"EVENT_DATE": {"data_type": "TIMESTAMP"}}}), "not a date"),
+        (_node(declared={**DECLARED, "look_back": 3}), "unknown setting.*look_back"),
+        (_node(declared={}), "`column` and `start`"),
+        (_node(declared={**DECLARED, "start": "20240101"}), "not a date"),
+        (_node(declared={**DECLARED, "start": "2024-1-1"}), "not a date"),
+        (_node(meta={"dbt_virtual": {"interval": None}}), "`column` and `start`"),
+        (_node(meta={"dbt_virtual": "interval"}), "must be a mapping"),
+        (_node(raw="{{ newest({'a': {'b': 1}}, this) }} select 1"), "`this`"),
+        (_node(raw="{% set x = {'a': '}}'} %}{{ {'a': 1}.a }} from {{ this }}"), "`this`"),
+        (_node(raw="def model(dbt, s):\n    return s.sql(f'select max(d) from {dbt.this}')", node={"language": "python"}), "`this`"),
+        (_node(**{"pre-hook": "{{ dbt_virtual.x() }}; delete from {{ this }} where true"}), "`this`"),
         (_node(incremental_strategy="delete+insert", unique_key=["event_date", "id"]), "only `unique_key`"),
         (_node(partition_expiration_days=30), "would drop days"),
         (_node(raw="select 1 {% if is_incremental() %} where d > (select max(d) from {{ this }}) {% endif %}"), "`this`"),
@@ -66,6 +91,23 @@ def test_the_three_fill_kinds() -> None:
 def test_a_declaration_that_cannot_hold_is_refused(node: dict, reason: str) -> None:
     with pytest.raises(IntervalConfigError, match=reason):
         interval_config(node)
+
+
+def test_insert_overwrite_counts_only_where_it_replaces_partitions() -> None:
+    node = _node()
+    manifest = {"metadata": {"adapter_type": "snowflake"}, "nodes": {node["unique_id"]: node}}
+    with pytest.raises(IntervalConfigError, match="on snowflake"):
+        fill_kinds(manifest)
+    assert fill_kinds({**manifest, "metadata": {"adapter_type": "bigquery"}}) == {node["unique_id"]: "interval"}
+    assert interval_config(_node(partition_by=["event_date"]), adapter_type="databricks")
+
+
+def test_interval_vars_names_two_vars() -> None:
+    assert interval_vars({}) is None
+    assert interval_vars({"interval_vars": {"start": "from_day", "end": "to_day"}}) == ("from_day", "to_day")
+    for wrong in ("from_day", {"start": "a"}, {"start": "a", "end": "a"}, {"start": "a", "end": "{{ b }}"}, {"start": "a", "end": "b", "x": 1}):
+        with pytest.raises(IntervalConfigError, match="interval_vars must be"):
+            interval_vars({"interval_vars": wrong})
 
 
 def test_this_as_text_is_not_a_self_reference() -> None:
@@ -80,3 +122,5 @@ def test_companion_state_decides_the_window_of_the_models_it_tracks() -> None:
         with pytest.raises(IntervalConfigError, match="companion state"):
             interval_config(node, companion_state=entries)
     assert interval_config(node, companion_state=[{"table": "m", "models": ["other"]}])
+    with pytest.raises(IntervalConfigError, match="holds Jinja"):
+        interval_config(node, companion_state=[{"table": "m", "models": ["{{ target.name }}"]}])
