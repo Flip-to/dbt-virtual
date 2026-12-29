@@ -581,12 +581,24 @@
       {%- do dbt_virtual.virtual_acquire_lock(env=to_env, owner=owner) -%}
     {%- endif -%}
     {%- set held = 'held' if lock else false -%}
+    {%- set checks = [] -%}
     {%- for loc in dbt_virtual.physical_locations() -%}
-      {%- do dbt_virtual.virtual_promote(from_env=from_env, to_env=to_env, release_id=release_id, audit=audit, max_row_drop_pct=max_row_drop_pct, location=loc, skip_empty=true, expected_fps_json=expected_fps_json, allow_unsealed=allow_unsealed, require_sealed=require_sealed, check_coverage=check_coverage, coverage_ignore_before=coverage_ignore_before, data_diff=data_diff, data_diff_max_mismatch_pct=data_diff_max_mismatch_pct, source_database=source_database, source_schema=source_schema, check_only=true, lock=held, lock_owner=owner) -%}
+      {%- set checked = dbt_virtual.virtual_promote(from_env=from_env, to_env=to_env, release_id=release_id, audit=audit, max_row_drop_pct=max_row_drop_pct, location=loc, skip_empty=true, expected_fps_json=expected_fps_json, allow_unsealed=allow_unsealed, require_sealed=require_sealed, check_coverage=check_coverage, coverage_ignore_before=coverage_ignore_before, data_diff=data_diff, data_diff_max_mismatch_pct=data_diff_max_mismatch_pct, source_database=source_database, source_schema=source_schema, check_only=true, lock=held, lock_owner=owner) -%}
+      {%- if checked is mapping -%}
+        {%- do checks.append(checked) -%}
+      {%- endif -%}
     {%- endfor -%}
     {%- if lock -%}
       {#- The checks may have outlasted the lease: refresh it, or stop here if another runner took over. -#}
       {%- do dbt_virtual.virtual_acquire_lock(env=to_env, owner=owner) -%}
+      {#- The leases on the `interval` tables too, in every location before the first one changes. -#}
+      {%- set lost = [] -%}
+      {%- for checked in checks if (checked['interval_tables'] | length) > 0 -%}
+        {%- do lost.extend(dbt_virtual.keep_leases(checked['schema'], checked['interval_tables'], dbt_virtual.promote_lease_owner(to_env, owner), 15)) -%}
+      {%- endfor -%}
+      {%- if (lost | length) > 0 -%}
+        {{ dbt_virtual.fail_releasing_lock(lock, to_env, owner, none, "dbt-virtual promote: a run took these tables during the checks: " ~ (lost | join(', ')) ~ ". Nothing was changed. Run it again.") }}
+      {%- endif -%}
     {%- endif -%}
     {%- set outcomes = [] -%}
     {%- for loc in dbt_virtual.physical_locations() -%}
@@ -686,12 +698,14 @@
   {%- set interval_tables = dbt_virtual.interval_tables_in(release_rows) if lock and dbt_virtual.build_lease_minutes() > 0 else [] -%}
   {%- if (interval_tables | length) > 0 and (own_lock or check_only) -%}
     {%- set conflicts = dbt_virtual.try_leases(phys_schema, interval_tables, lease_owner, lease_ttl) -%}
+    {%- set where = phys_schema -%}
     {%- if (conflicts | length) == 0 and cross -%}
+      {%- set where = src_db ~ '.' ~ src_schema -%}
       {#- The source registry is only read: a run there is refused, but one that starts later is not stopped. -#}
       {%- set conflicts = dbt_virtual.foreign_leases(src_schema, interval_tables, database=src_db) -%}
     {%- endif -%}
     {%- if (conflicts | length) > 0 -%}
-      {{ dbt_virtual.fail_releasing_lock(lock, to_env, owner, lock_location, dbt_virtual.lease_conflict_message(phys_schema, conflicts, 'or a promotion holds')) }}
+      {{ dbt_virtual.fail_releasing_lock(lock, to_env, owner, lock_location, dbt_virtual.lease_conflict_message(where, conflicts, 'or a promotion holds')) }}
     {%- endif -%}
     {#- The rows above were read without the leases: a run may have ended in between. -#}
     {%- set release_rows = run_query(query).rows | rejectattr(0, 'in', excluded_names) | list -%}
@@ -734,7 +748,7 @@
   {%- endfor -%}
 
   {%- if check_only -%}
-    {{ return('checked') }}
+    {{ return({'schema': phys_schema, 'interval_tables': interval_tables}) }}
   {%- endif -%}
 
   {%- if (interval_tables | length) > 0 -%}

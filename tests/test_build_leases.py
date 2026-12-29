@@ -107,11 +107,11 @@ def _created(harness: MacroTestHarness) -> bool:
 
 
 @pytest.mark.parametrize(
-    ("quality", "window", "noted"),
-    [("partial", False, True), ("partial", True, False), ("full", True, True), ("full", False, False)],
+    ("quality", "window", "noted", "marked"),
+    [("partial", False, True, False), ("partial", True, False, False), ("full", True, False, True), ("full", False, False, False)],
 )
 @pytest.mark.parametrize("config", [{}, {"full_refresh": False}], ids=["", "full_refresh false"])
-def test_a_registered_table_that_is_gone_is_noted_when_its_row_will_be_wrong(quality, window, noted, config) -> None:
+def test_a_registered_table_that_is_gone_is_noted_or_marked_partial(quality, window, noted, marked, config) -> None:
     harness = _harness()
     harness.graph = {"nodes": {"model.pkg.events": {**NODE, "config": {**NODE["config"], **config}}}}
     harness.existing_relations.discard(("test_proj", "analytics_physical", TABLE))
@@ -125,6 +125,9 @@ def test_a_registered_table_that_is_gone_is_noted_when_its_row_will_be_wrong(qua
     )
     harness.call_macro("seed_incremental_clones", model_names=["events"])
     assert _created(harness) is noted
+    updates = [q for q in harness.executed_queries if "SET build_quality = 'partial'" in q]
+    assert [q.split(" SET ")[0].split(".")[-1].strip('`"') for q in updates] == (["_environments", "_releases"] if marked else [])
+    assert all(f"'analytics_physical.{TABLE}'" in q for q in updates)
 
 
 @pytest.mark.parametrize(("status", "dropped"), [("error", True), ("skipped", True), (None, True), ("success", False), ("partial success", False)])
@@ -137,6 +140,16 @@ def test_a_table_this_run_created_is_dropped_when_its_model_did_not_finish(statu
     results = [] if status is None else [SimpleNamespace(status=status, node=NODE)]
     harness.call_macro("drop_unfinished_tables", [NODE], results)
     assert any("DROP TABLE" in q and TABLE in q for q in harness.executed_queries) is dropped
+
+
+def test_without_leases_the_notes_are_deleted_and_the_unfinished_table_stays() -> None:
+    harness = _harness(build_lease_minutes=0)
+    harness.existing_relations.add(("test_proj", "analytics_physical", "_locks"))
+    harness.query_executor = lambda sql: ([(f"created:{TABLE}",)], ["environment"]) if "LIKE 'created:%'" in sql else ([], [])
+    harness.call_macro("drop_unfinished_tables", [NODE], [SimpleNamespace(status="error", node=NODE)])
+    assert not any("DROP TABLE" in q for q in harness.executed_queries)
+    harness.call_macro("release_build_leases", [NODE])
+    assert any(q.startswith("DELETE FROM") and "OR owner = " in q for q in harness.executed_queries)
 
 
 def test_a_table_seeded_earlier_in_the_same_build_is_not_leased_again() -> None:

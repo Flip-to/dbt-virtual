@@ -337,3 +337,43 @@ def test_gc_expires_an_environment_only_when_it_is_idle_in_every_location() -> N
 def test_gc_of_one_location_refuses_to_expire_environments() -> None:
     with pytest.raises(RuntimeError, match="applies to every location"):
         _harness().call_macro("virtual_gc", location="EU", expire_env_days=14)
+
+
+@pytest.mark.parametrize("taken", [True, False])
+def test_a_table_taken_during_the_checks_stops_promote_before_any_location_changes(taken: bool) -> None:
+    """The checks of the second location can outlast the 15-minute lease of a table there."""
+    harness = _harness()
+    schemas = {"rt_virtual_physical": "eu_model", "rt_virtual_physical_us": "us_model"}
+    meta = {"dbt_virtual": {"interval": {"column": "day", "start": "2026-01-01"}}}
+    harness.graph = {"nodes": {f"model.p.{name}": {
+        "unique_id": f"model.p.{name}", "name": name, "resource_type": "model", "database": "test_proj", "schema": schema,
+        "alias": f"{name}__fp", "raw_code": "select 1", "config": {"materialized": "incremental", "virtual_env": True, "meta": meta},
+    } for schema, name in schemas.items()}}  # fmt: skip
+    for schema, name in schemas.items():
+        harness.existing_relations |= {("test_proj", schema, n) for n in ("_releases", "_locks", f"{name}__fp")}
+
+    def answer(sql: str):
+        schema = "rt_virtual_physical_us" if "rt_virtual_physical_us" in sql else "rt_virtual_physical"
+        name = schemas[schema]
+        key = f"table:{name}__fp"
+        if "SELECT environment, owner, CASE" in sql:
+            owner = "run:staging:newer" if taken and name == "us_model" else "promote:prod:me"
+            return [(key, owner, 2)], ["environment", "owner", "level"]
+        if "SELECT environment, owner, expires_at" in sql:
+            return [(key, "promote:prod:me", "later")], ["environment", "owner", "expires_at"]
+        if "SELECT owner, expires_at" in sql:
+            return [("me", "later")], ["owner", "expires_at"]
+        columns = ["model_name", "resource_type", "fingerprint", "physical_identifier", "routine_ddl_template",
+                   "dependency_tier", "schema_key", "build_quality", "sealed_at"]  # fmt: skip
+        row = (name, "model", "fp", f"{schema}.{name}__fp", None, 2, "us" if name == "us_model" else None, "full", "2026-12-01")
+        return ([row] if "_releases" in sql and "WHERE release_id = 'r1'" in sql else []), columns
+
+    harness.query_executor = answer
+    promote = {"from_env": "staging", "to_env": "prod", "release_id": "r1", "lock": True, "lock_owner": "me"}
+    if taken:
+        with pytest.raises(RuntimeError, match="us_model__fp .now held by run:staging:newer.*Nothing was changed"):
+            harness.call_macro("virtual_promote", **promote)
+    else:
+        harness.call_macro("virtual_promote", **promote)
+    views = [q for q in harness.executed_queries if q.startswith("CREATE OR REPLACE VIEW")]
+    assert len(views) == (0 if taken else 2)

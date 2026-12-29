@@ -647,11 +647,15 @@ def test_an_interval_table_has_one_writer(tmp_path: Path, capfd: pytest.CaptureF
         assert p.cli(*promote) == 0
         assert p.query(leases) == []
 
-        # An earlier run of the same environment is taken over, and a lease about to end is renewed.
+        # An earlier run of the same environment is taken over.
         p.query(
             f"insert into {locks} (environment, owner, acquired_at, expires_at) values ('table:{table}', "
             "'run:staging:cancelled', current_timestamp(), timestamp_add(current_timestamp(), interval 1 hour))"
         )
+        assert p.cli("build", "--env", "staging", "--full-refresh") == 0
+        assert p.query(leases) == []
+
+        # A lease about to end is renewed.
         check = "pre_hook=['{{ dbt_virtual.check_run_lease() }}']"
         only = "where environment like \\'table:%\\'"
         age = f"update {locks} set expires_at = timestamp_add(current_timestamp(), interval 5 minute) {only}"
@@ -660,7 +664,7 @@ def test_an_interval_table_has_one_writer(tmp_path: Path, capfd: pytest.CaptureF
         p.write_models({"events": hooked})
         assert p.cli("build", "--env", "staging", "--full-refresh") == 0
         ((owner, fresh),) = p.query(f"select owner, fresh from `{PROJECT}.{p.physical}.seen`")
-        assert owner.startswith("run:staging:") and owner != "run:staging:cancelled" and fresh
+        assert owner.startswith("run:staging:") and fresh
         assert p.query(leases) == []
 
         # A run whose lease was taken does not write.

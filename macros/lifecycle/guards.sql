@@ -47,10 +47,12 @@
     DECISION(dates_in_vars_make_new_objects_partial).
   -#}
   {%- set found = [] -%}
-  {%- if flags is defined and (flags.EVENT_TIME_START or flags.EVENT_TIME_END) -%}
+  {%- set args = invocation_args_dict if invocation_args_dict is defined else {} -%}
+  {#- Not in the Jinja `flags` (dbt-core 1.12). -#}
+  {%- if args.get('event_time_start') or args.get('event_time_end') -%}
     {%- do found.append('--event-time-start / --event-time-end') -%}
   {%- endif -%}
-  {%- set given = invocation_args_dict.get('vars') if invocation_args_dict is defined else none -%}
+  {%- set given = args.get('vars') -%}
   {%- if given is string -%}
     {%- set given = fromyaml(given) -%}
   {%- endif -%}
@@ -86,9 +88,21 @@
 {%- endmacro %}
 
 
+{% macro mark_table_partial(phys_schema, table) -%}
+  {#- Before a run over a window creates again a registered table that is gone. Written first, so it holds when the
+      model fails, when only some microbatch batches succeed, and in a `dbt retry`. -#}
+  {%- for registry_table in ['_environments', '_releases'] -%}
+    {%- do dbt_virtual.exec_sql_statement(
+      "UPDATE " ~ dbt_virtual.registry_relation(phys_schema, registry_table) ~ " SET build_quality = 'partial'"
+      ~ " WHERE resource_type = 'model' AND physical_identifier = " ~ dbt_virtual.sql_string_literal(phys_schema ~ '.' ~ table)
+    ) -%}
+  {%- endfor -%}
+{%- endmacro %}
+
+
 {% macro note_created_tables(phys_schema, tables) -%}
-  {#- Notes in `_locks` the registered tables that were gone and that this run creates again: until the run registers
-      them, the registry still describes the old table. `registry_before_write` reads the notes. -#}
+  {#- Notes in `_locks` the `partial` tables that were gone and that this run, without a window, builds again: only
+      this run may register them as `full`. `registry_before_write` reads the notes. -#}
   {%- set locks_rel = dbt_virtual.registry_relation(phys_schema, '_locks') -%}
   {%- set keys = [] -%}
   {%- set literals = [] -%}
@@ -121,9 +135,13 @@
 
 
 {% macro drop_unfinished_tables(incrementals, results) -%}
-  {#- on-run-end, while the leases are held: a table of `note_created_tables` whose model did not finish holds the base
-      table's rows, or part of its own, under a registry row that describes the old table. Without it the next run
-      finds the table gone again. A partly successful microbatch model keeps its table for `dbt retry`. -#}
+  {#- on-run-end, while the leases are held: a table of `note_created_tables` whose model did not finish is dropped,
+      so the next run finds it gone again and builds it; it would stop at a `partial` table that exists. Without
+      leases another build may be using the table: it stays, `partial`. So does the table of a partly successful
+      microbatch model, for `dbt retry`. -#}
+  {%- if dbt_virtual.build_lease_minutes() == 0 -%}
+    {{ return('') }}
+  {%- endif -%}
   {%- set finished = [] -%}
   {%- for r in results if (r.status | string | lower).split('.')[-1] in ['success', 'pass', 'partial success', 'partialsuccess'] -%}
     {%- do finished.append(dbt_virtual.node_attr(r.node, 'unique_id', '')) -%}
@@ -160,7 +178,8 @@
   {#-
     What the registry says about `nodes` before this run writes, for `object_build_quality`. Each read is a job on
     BigQuery, so each is made only when its answer is used: `pointers` (environment rows) with a date in `--vars`,
-    and `tables` ({physical table: latest quality}) when a node appends to its table.
+    and `tables` ({physical table: latest quality}) when a node appends to its table. A table of
+    `note_created_tables` is left out of `tables`: its rows describe the one that was gone.
   -#}
   {%- set found = {'pointers': [], 'tables': {}} -%}
   {%- if (dbt_virtual.build_partial_reasons() | length) > 0 -%}
@@ -177,8 +196,7 @@
       {%- do names.append(dbt_virtual.sql_string_literal(name)) -%}
     {%- endif -%}
   {%- endfor -%}
-  {%- set over_dates = (dbt_virtual.date_window_vars() | length) > 0 -%}
-  {%- if (names | length) > 0 and over_dates -%}
+  {%- if (names | length) > 0 and (dbt_virtual.date_window_vars() | length) > 0 -%}
     {%- set rows = run_query(
       "SELECT model_name, resource_type, fingerprint, physical_identifier, build_quality FROM "
       ~ dbt_virtual.registry_relation(phys_schema, '_environments')
@@ -188,20 +206,14 @@
   {%- endif -%}
   {%- if (appended | length) > 0 -%}
     {%- do found['tables'].update(dbt_virtual.physical_table_quality(phys_schema)) -%}
-    {%- set known = [] -%}
-    {%- for table in appended if found['tables'].get(table) == 'partial' or (over_dates and table in found['tables']) -%}
-      {%- do known.append(table) -%}
+    {%- set partial = [] -%}
+    {%- for table in appended if found['tables'].get(table) == 'partial' -%}
+      {%- do partial.append(table) -%}
     {%- endfor -%}
-    {%- if (known | length) > 0 -%}
-      {%- set created = dbt_virtual.tables_created_by_this_run(phys_schema) -%}
-      {%- for table in created -%}
+    {%- if (partial | length) > 0 and not dbt_virtual.build_has_window() -%}
+      {%- for table in dbt_virtual.tables_created_by_this_run(phys_schema) -%}
         {%- do found['tables'].pop(table, none) -%}
       {%- endfor -%}
-      {%- set pointers = [] -%}
-      {%- for row in found['pointers'] if row[3].split('.')[-1] not in created -%}
-        {%- do pointers.append(row) -%}
-      {%- endfor -%}
-      {%- do found.update({'pointers': pointers}) -%}
     {%- endif -%}
   {%- endif -%}
   {{ return(found) }}

@@ -163,3 +163,53 @@ def test_drop_env_removes_the_leases_of_its_runs(make_project) -> None:  # noqa:
         _hold(p, table, owner)
     p.operation("virtual_drop_env", {"env": "pr_1"})
     assert _leases(p) == [("run:pr_10:live",)]
+
+
+def _dbt_vars(table: str) -> str:
+    return json.dumps({"_dbt_virtual_fps": {"events": table.split("__")[1]}, "_dbt_virtual_env": "staging"})
+
+
+@pytest.mark.parametrize("cli", [True, False], ids=["cli", "dbt"])
+def test_the_projects_own_seed_hook_leases_before_it_drops(make_project, cli: bool) -> None:  # noqa: F811
+    """The root project's hook runs before the package's. The table another run is filling is not registered yet."""
+    p: Project = make_project({"events": _model([CHECK])})
+    assert p.cli("build", "--env", "staging") == 0
+    table = _table(p)
+    _execute(p, "delete from analytics_physical._environments; delete from analytics_physical._releases")
+    _execute(p, f"update analytics_physical.{table} set id = 7")
+    _hold(p, table, "run:prod:live")
+    if cli:
+        assert p.cli("build", "--env", "staging") != 0
+    else:
+        refused = p.dbt("build", "--target", "staging", "--vars", _dbt_vars(table), expect_ok=False)
+        assert "holds the same physical table" in refused.stdout
+    assert p.query(f"select id from analytics_physical.{table}") == [(7,)]
+    assert _leases(p) == [("run:prod:live",)]
+
+
+@pytest.mark.parametrize("wrote", [True, False], ids=["after-its-write", "before-its-write"])
+def test_a_taken_over_run_neither_drops_nor_registers_the_newer_runs_table(make_project, wrote: bool) -> None:  # noqa: F811
+    p: Project = make_project({"events": _model([CHECK])})
+    assert p.cli("build", "--env", "staging") == 0
+    table = _table(p)
+    # A partial table that is gone: this run notes that it creates it, and drops it again when it fails.
+    for registry in ("_environments", "_releases"):
+        _execute(p, f"update analytics_physical.{registry} set build_quality = 'partial'")
+    _execute(p, f"drop view analytics_staging.events; drop table analytics_physical.{table}")
+    create = f"create or replace table analytics_physical.{table} as select date '2026-01-09' as day, 42 as id"
+    (p.dir / "macros" / "newer_run.sql").write_text(
+        "{% macro newer_run() %}{% if execute %}"
+        "{% do dbt_virtual.exec_sql_statement(\"update analytics_physical._locks set owner = 'run:staging:newer' where environment like 'table:%'\") %}"
+        f"{{% do dbt_virtual.exec_sql_statement(\"{create}\") %}}"
+        "{% endif %}{% endmacro %}", encoding="utf-8",
+    )  # fmt: skip
+    if wrote:
+        model = CONFIG % f", pre_hook={[CHECK]!r}, post_hook=['{{{{ newer_run() }}}}']"
+    else:
+        model = _model(["{{ newer_run() }}", CHECK])
+    p.write_models({"events": model})
+    failed = p.dbt("build", "--target", "staging", "--vars", _dbt_vars(table), expect_ok=False)
+    assert ("a newer run took over" if wrote else "lost the lease") in failed.stdout
+    assert p.query(f"select id from analytics_physical.{table}") == [(42,)]
+    assert p.query("select build_quality from analytics_physical._environments") == [("partial",)]
+    assert _leases(p) == [("run:staging:newer",)]

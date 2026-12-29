@@ -184,6 +184,47 @@ def test_a_complete_table_that_is_gone_is_partial_when_dates_create_it_again(mak
     assert _quality(proj, "prod") == {"events": "partial"}
 
 
+def test_a_table_cloned_again_over_dates_is_partial(make_project) -> None:  # noqa: F811
+    """The base table is an older version: the days between it and the window are missing."""
+    proj = make_project({"days": SOURCE, "events": EVENTS})
+    _build(proj, "prod", "", {})
+    proj.write_models({"days": SOURCE, "events": EVENTS.replace("select *", "select day, 1 as v")})
+    _build(proj, "staging", "", {})
+    assert _quality(proj, "staging") == {"events": "full"}
+    _write(proj, f"DROP TABLE analytics_physical.events__{_fingerprints(proj, 'staging', {})['events']}")
+    _build(proj, "staging", "", WINDOW)
+    assert _quality(proj, "staging") == {"events": "partial"}
+
+
+MICROBATCH = (
+    "{{ config(materialized='incremental', incremental_strategy='microbatch', event_time='day', begin='2026-01-01',"
+    " batch_size='day') }}\n"
+    "select * from {{ ref('days') }}"
+)
+EVENT_TIMES = ("--event-time-start", "2026-01-03", "--event-time-end", "2026-01-06")
+
+
+@pytest.mark.parametrize("existed", [False, True], ids=["new-table", "gone-table"])
+def test_a_microbatch_window_is_partial_also_after_a_retry(make_project, existed: bool) -> None:  # noqa: F811
+    days = "{{ config(materialized='view', virtual_env=false, event_time='day') }}\n" + DAYS + "\n"
+    # One batch fails while `stop` is 1.
+    gate = " where (select case when max(stop) = 1 and max(day) = date '2026-01-04' then error('stop now') else true end from analytics.gate, {{ ref('days') }})"
+    proj = make_project({"days": days, "events": MICROBATCH + gate + "\n"})
+    _write(proj, "CREATE TABLE analytics.gate AS SELECT 0 AS stop")
+    if existed:
+        _build(proj, "staging", "", {})
+        assert _quality(proj, "staging") == {"events": "full"}
+        _write(proj, f"DROP TABLE analytics_physical.events__{_fingerprints(proj, 'staging', {})['events']}")
+    _write(proj, "UPDATE analytics.gate SET stop = 1")
+    _run_build(proj, "staging", "", {}, *EVENT_TIMES, expect_ok=False)
+    assert _quality(proj, "staging") == ({"events": "partial"} if existed else {})
+    _write(proj, "UPDATE analytics.gate SET stop = 0")
+    proj.dbt("retry", "--target", "staging")
+    table = f"analytics_physical.events__{_fingerprints(proj, 'staging', {})['events']}"
+    assert proj.query(f"select count(*) from {table}") == [(3,)]
+    assert _quality(proj, "staging") == {"events": "partial"}
+
+
 def test_the_cli_deploys_a_partial_view_and_function_again_without_a_window(make_project) -> None:  # noqa: F811
     """Neither reads the date, so without the quality the plan would reuse both."""
     proj = make_project({

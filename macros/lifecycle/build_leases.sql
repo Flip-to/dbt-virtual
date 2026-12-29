@@ -121,7 +121,8 @@
 
 
 {% macro release_leases_in(phys_schemas) -%}
-  {%- if dbt_virtual.build_lease_minutes() > 0 -%}
+  {#- Without leases, a run without a window may still have written notes (`note_created_tables`). -#}
+  {%- if dbt_virtual.build_lease_minutes() > 0 or not dbt_virtual.build_has_window() -%}
     {%- for phys_schema in phys_schemas | unique -%}
       {%- do dbt_virtual.delete_build_leases(phys_schema, dbt_virtual.get_current_env()) -%}
     {%- endfor -%}
@@ -203,6 +204,19 @@
 {%- endmacro %}
 
 
+{% macro held_leases(phys_schema, identifiers, owner) -%}
+  {#- Read only: the tables of `identifiers` whose live lease is `owner`'s. -#}
+  {%- set held = [] -%}
+  {%- if adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_locks') is not none -%}
+    {%- set live = run_query(dbt_virtual.live_leases_sql(dbt_virtual.registry_relation(phys_schema, '_locks'), dbt_virtual.lease_keys(identifiers))) -%}
+    {%- for row in (live.rows if live else []) if row[1] == owner -%}
+      {%- do held.append(row[0][6:]) -%}
+    {%- endfor -%}
+  {%- endif -%}
+  {{ return(held) }}
+{%- endmacro %}
+
+
 {% macro keep_leases(phys_schema, identifiers, owner, ttl) -%}
   {#- Returns the leases that `owner` took before and no longer holds. Renews them once half of `ttl` has
       passed, then reads them back. An expired row that still names `owner` was taken by nobody. -#}
@@ -245,7 +259,9 @@
 
 
 {% macro acquire_run_leases() -%}
-  {#- on-run-start: leases every selected `interval` table, registered or not, `--full-refresh` included.
+  {#- on-run-start: leases every selected `interval` table, registered or not, `--full-refresh` included. dbt runs
+      the root project's hooks before this package's, so `seed_incremental_clones` calls it too; the second call
+      finds the leases and writes nothing.
       A model without the `check_run_lease()` pre-hook is refused: nothing else stops a run that lost its lease. -#}
   {%- if not execute or dbt_virtual.build_lease_minutes() <= 0
         or (flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry']) -%}
@@ -282,15 +298,19 @@
   {%- set env_name = dbt_virtual.get_current_env() -%}
   {%- set holder = dbt_virtual.run_lease_owner(env_name) -%}
   {#- Every table before the first takeover: a run that cannot start must not stop an earlier one. -#}
+  {%- set missing = [] -%}
   {%- for phys_schema, identifiers in tables.items() -%}
     {%- do dbt_virtual.ensure_registry(locations[phys_schema]) -%}
+    {%- set held = dbt_virtual.held_leases(phys_schema, identifiers, holder) -%}
+    {%- if (held | length) < (identifiers | unique | list | length) -%}
+      {%- do missing.append(phys_schema) -%}
+    {%- endif -%}
     {%- set conflicts = dbt_virtual.foreign_leases(phys_schema, identifiers, env_name) -%}
     {%- if (conflicts | length) > 0 -%}
       {{ exceptions.raise_compiler_error(dbt_virtual.lease_conflict_message(phys_schema, conflicts, 'or a promotion holds')) }}
     {%- endif -%}
   {%- endfor -%}
-  {%- set leased = [] -%}
-  {%- for phys_schema, identifiers in tables.items() -%}
+  {%- for phys_schema, identifiers in tables.items() if phys_schema in missing -%}
     {#- A newer run of the same environment takes over at once, so a push never waits for a cancelled run. -#}
     {%- do dbt_virtual.exec_sql_statement(
       "DELETE FROM " ~ dbt_virtual.registry_relation(phys_schema, '_locks')
@@ -299,9 +319,29 @@
       ~ " AND (owner = " ~ dbt_virtual.sql_string_literal(dbt_virtual.build_lease_owner(env_name))
       ~ " OR " ~ dbt_virtual.run_lease_of_env_sql(env_name) ~ ")"
     ) -%}
-    {%- do dbt_virtual.acquire_build_leases(phys_schema, identifiers, leased, holder) -%}
-    {%- do leased.append(phys_schema) -%}
+    {%- do dbt_virtual.acquire_build_leases(phys_schema, identifiers, tables.keys() | list, holder) -%}
   {%- endfor -%}
+{%- endmacro %}
+
+
+{% macro interval_tables_lost_by_this_run(incrementals) -%}
+  {#- on-run-end: the physical tables of `interval` models whose lease a newer run took over, whatever this run did
+      before that. They are the other run's now: this run neither registers nor drops them. -#}
+  {%- set tables = {} -%}
+  {%- set lost = [] -%}
+  {%- if dbt_virtual.build_lease_minutes() > 0 -%}
+    {%- for node in incrementals if dbt_virtual.declares_interval(node) -%}
+      {%- set phys_schema = dbt_virtual.physical_schema_for_node(node) -%}
+      {%- do tables.setdefault(phys_schema, []).append(dbt_virtual.incremental_table_relation(node, phys_schema).identifier) -%}
+    {%- endfor -%}
+    {%- set holder = dbt_virtual.run_lease_owner(dbt_virtual.get_current_env()) -%}
+    {%- for phys_schema, identifiers in tables.items() -%}
+      {%- for entry in dbt_virtual.keep_leases(phys_schema, identifiers, holder, dbt_virtual.build_lease_minutes()) -%}
+        {%- do lost.append(entry.split(' (')[0]) -%}
+      {%- endfor -%}
+    {%- endfor -%}
+  {%- endif -%}
+  {{ return(lost) }}
 {%- endmacro %}
 
 

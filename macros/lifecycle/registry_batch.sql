@@ -255,10 +255,32 @@
         and dbt_virtual.get_config().get('enabled', true) -%}
     {%- set incrementals = dbt_virtual.selected_virtual_incrementals() -%}
     {%- do dbt_virtual.leave_vars_for_retry(incrementals, results) -%}
-    {%- do dbt_virtual.flush_registry_rows(results) -%}
-    {%- do dbt_virtual.record_intervals(results) -%}
-    {%- do dbt_virtual.drop_unfinished_tables(incrementals, results) -%}
+    {#- DECISION(run_leases_for_interval_tables): a table whose lease a newer run took belongs to that run. -#}
+    {%- set lost = dbt_virtual.interval_tables_lost_by_this_run(incrementals) -%}
+    {%- set mine = [] -%}
+    {%- for node in incrementals if dbt_virtual.node_attr(node, 'alias', '') not in lost -%}
+      {%- do mine.append(node) -%}
+    {%- endfor -%}
+    {%- set own_results = [] -%}
+    {%- set taken = [] -%}
+    {%- for r in results -%}
+      {%- if (lost | length) > 0 and dbt_virtual.node_attr(r.node, 'alias', '') in lost
+            and (r.status | string | lower).split('.')[-1] == 'success' -%}
+        {%- do taken.append(dbt_virtual.node_attr(r.node, 'name', '')) -%}
+      {%- else -%}
+        {%- do own_results.append(r) -%}
+      {%- endif -%}
+    {%- endfor -%}
+    {%- do dbt_virtual.flush_registry_rows(own_results, complete=(taken | length) == 0) -%}
+    {%- do dbt_virtual.record_intervals(own_results) -%}
+    {%- do dbt_virtual.drop_unfinished_tables(mine, results) -%}
     {%- do dbt_virtual.release_build_leases(incrementals) -%}
+    {%- if (taken | length) > 0 -%}
+      {#- dbt would report success, and the CLI would seal the release. -#}
+      {{ exceptions.raise_compiler_error(
+        "dbt-virtual: a newer run took over the table(s) of " ~ (taken | sort | join(', ')) ~ " after this run wrote them. "
+        ~ "They were not registered by this run.") }}
+    {%- endif -%}
   {%- endif -%}
   {{ return('') }}
 {%- endmacro %}
@@ -287,12 +309,12 @@
 {%- endmacro %}
 
 
-{% macro flush_registry_rows(results=none) -%}
+{% macro flush_registry_rows(results=none, complete=true) -%}
   {#-
     Body of `flush_registry`: writes the registry rows of every virtual node that built successfully in ONE `_environments`
     MERGE and one INSERT each for `_releases` and `_intervals`, instead of DML per model post-hook.
     Then, when `dbt-virtual build` asked for it (`_dbt_virtual_snapshot`) and nothing failed, completes
-    the release with the objects this run did not build (`virtual_snapshot_release`).
+    the release with the objects this run did not build (`virtual_snapshot_release`); never with `complete=false`.
     When `registry_write_mode` is `per_model` it only repairs companion state.
   -#}
   {#- Companion state is repaired in both registry write modes. -#}
@@ -310,7 +332,7 @@
     {%- do dbt_virtual.write_registry_rows(rows, env_name, release_id, var('_dbt_virtual_start', ''), var('_dbt_virtual_end', '')) -%}
   {%- endif -%}
 
-  {%- if var('_dbt_virtual_snapshot', false) and release_id != '' -%}
+  {%- if var('_dbt_virtual_snapshot', false) and release_id != '' and complete -%}
     {%- set failed = [] -%}
     {%- for r in results -%}
       {%- set status = (r.status | string | lower) -%}
