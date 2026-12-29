@@ -163,14 +163,8 @@ def _dbt_target(ns: argparse.Namespace) -> str:
 
 
 def _user_vars(ns: argparse.Namespace) -> dict[str, object]:
-    """Extra dbt vars from `--vars` (JSON object). dbt-virtual's own `_dbt_virtual_*` vars win."""
-    raw = getattr(ns, "vars", None)
-    if not raw:
-        return {}
-    value = json.loads(raw)
-    if not isinstance(value, dict):
-        raise SystemExit("dbt-virtual: --vars must be a JSON object")
-    return value
+    """Extra dbt vars from `--vars`. dbt-virtual's own `_dbt_virtual_*` vars win."""
+    return _parse_vars_arg(getattr(ns, "vars", None))
 
 
 def _state_args(ns: argparse.Namespace) -> list[str]:
@@ -314,12 +308,26 @@ def _strip_option(args: list[str], name: str) -> list[str]:
     return out
 
 
+def _deferral_args(args: list[str]) -> list[str]:
+    """The options among `args` that decide which relation dbt's `ref()` resolves to."""
+    out = [a for a in args if a in ("--defer", "--no-defer", "--favor-state", "--no-favor-state")]
+    for flag in ("--state", "--defer-state"):
+        value = _option_value(args, (flag,))
+        if value:
+            out += [flag, value]
+    return out
+
+
 def _parse_vars_arg(raw: str | None) -> dict[str, object]:
+    """The value of `--vars` as dbt reads it: a YAML mapping, of which JSON is a subset."""
     if not raw:
         return {}
     import yaml
 
-    value = yaml.safe_load(raw)
+    try:
+        value = yaml.safe_load(raw)
+    except yaml.YAMLError as exc:
+        raise SystemExit(f"dbt-virtual: --vars is not valid YAML/JSON: {exc}") from exc
     if value is None:
         return {}
     if not isinstance(value, dict):
@@ -338,11 +346,20 @@ def _manifest_checksum(manifest: dict) -> str:
 
 
 def _inputs_hash(
-    project_dir: Path, target: str | None, user_vars: dict[str, object], profiles_dir: str | None
+    project_dir: Path,
+    target: str | None,
+    user_vars: dict[str, object],
+    profiles_dir: str | None,
+    deferral: list[str],
 ) -> str:
-    """Hash of what `dbt compile` reads: project files (path, mtime, size), target, vars, profiles, DBT_* env."""
+    """Hash of what `dbt compile` reads: project files (path, mtime, size), target, vars, profiles, deferral
+    options and their state manifests, DBT_* env."""
     h = hashlib.sha256()
-    h.update(json.dumps([target, user_vars], sort_keys=True, default=str).encode("utf-8"))
+    h.update(json.dumps([target, user_vars, deferral], sort_keys=True, default=str).encode("utf-8"))
+    for state in (_option_value(deferral, ("--state",)), _option_value(deferral, ("--defer-state",))):
+        state_manifest = project_dir / state / "manifest.json" if state else None
+        if state_manifest and state_manifest.is_file():
+            h.update(state_manifest.read_bytes())
     for root, dirs, files in os.walk(project_dir):
         dirs[:] = sorted(d for d in dirs if d not in _CACHE_SKIP_DIRS)
         for name in sorted(files):
@@ -373,12 +390,13 @@ def _compute_fingerprints(
 ) -> dict[str, str]:
     """`{model_name: fingerprint}`, from `.dbt_virtual/fingerprints.json` while valid, else a fresh compile.
 
-    `dbt_args` carries the user's `--profiles-dir` / `--profile` / `--project-dir`; the compile uses the
-    same target and vars (so var-dependent SQL fingerprints like the real run) and no selection.
+    `dbt_args` carries the user's `--profiles-dir` / `--profile` / `--project-dir` and deferral options; the
+    compile uses the same target and vars (so var-dependent SQL fingerprints like the real run) and no selection.
     """
     out_file = project_dir / ".dbt_virtual" / "fingerprints.json"
     manifest_path = project_dir / "target" / "manifest.json"
-    inputs = _inputs_hash(project_dir, target, user_vars, _option_value(dbt_args, ("--profiles-dir",)))
+    deferral = _deferral_args(dbt_args)
+    inputs = _inputs_hash(project_dir, target, user_vars, _option_value(dbt_args, ("--profiles-dir",)), deferral)
 
     if use_cache and out_file.exists() and manifest_path.exists():
         try:
@@ -392,7 +410,8 @@ def _compute_fingerprints(
         except (ValueError, KeyError, OSError):
             pass
 
-    compile_args = ["compile"]
+    # A model that reads its parent while compiling (`get_columns_in_relation`) needs the deferred relation.
+    compile_args = ["compile", *deferral]
     if target:
         compile_args += ["--target", target]
     if user_vars:
@@ -1196,7 +1215,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument(
         "--vars",
         default=None,
-        help="Extra dbt vars as a JSON object, merged under dbt-virtual's own vars (e.g. window vars).",
+        help="Extra dbt vars as a YAML or JSON mapping, merged under dbt-virtual's own vars (e.g. window vars).",
     )
     p_plan.add_argument(
         "--print-fps",
@@ -1237,7 +1256,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument(
         "--vars",
         default=None,
-        help="Extra dbt vars as a JSON object, merged under dbt-virtual's own vars (e.g. window vars).",
+        help="Extra dbt vars as a YAML or JSON mapping, merged under dbt-virtual's own vars (e.g. window vars).",
     )
     p_build.add_argument(
         "--exclude", action="append", default=[], help="dbt --exclude expression (repeatable)."
@@ -1277,7 +1296,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--target", default=None, help="dbt profile target (default: the --env name), as on `build`."
     )
     p_run.add_argument(
-        "--vars", default=None, help="Extra dbt vars as a JSON object; pass the ones `build` was given."
+        "--vars", default=None, help="Extra dbt vars as a YAML or JSON mapping; pass the ones `build` was given."
     )
     p_run.add_argument("--select", default=None, help="Only run the matching models (dbt --select expression).")
     p_run.add_argument("--start", default=None, help="Interval start; recorded in _intervals and passed as a var.")

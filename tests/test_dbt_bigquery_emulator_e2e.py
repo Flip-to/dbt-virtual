@@ -391,7 +391,7 @@ def test_defer_with_state_selectors_and_a_parent_another_environment_built(tmp_p
     has already built the unselected parent."""
     up = "{{ config(materialized='table') }}\nselect 1 as a\n"
     down = "{{ config(materialized='table') }}\nselect a from {{ ref('up') }}\n"
-    p = BqProject(tmp_path, {"up": up, "down": down}, extra_targets=("pr_a", "pr_b"))
+    p = BqProject(tmp_path, {"up": up, "down": down}, extra_targets=("pr_a", "pr_b", "pr_c"))
     try:
         # Production runs without the package; its manifest is the comparison state.
         p.dbt("run", "--target", "prod", "--target-path", "prodstate",
@@ -409,6 +409,15 @@ def test_defer_with_state_selectors_and_a_parent_another_environment_built(tmp_p
         assert p.cli("build", "--env", "pr_a", *ci) == 0
         assert p.query(f"select a from {_fq(p, p.schemas['pr_a'], 'down')}") == [(3,)]
         assert [t for t, _ in p.tables(p.schemas["pr_a"])] == ["down"]
+
+        # A model that lists its parent's columns while compiling, through the passthrough; `--vars` in YAML.
+        cols = "adapter.get_columns_in_relation(ref('up')) | map(attribute='name') | join(', ')"
+        body = f"{{{{ config(materialized='table') }}}}\nselect {{{{ {cols} }}}} from {{{{ ref('up') }}}}\n"
+        p.write_models({"down": body + "where {{ var('keep', true) }}\n"})
+        only_down = ["--select", "down", "--defer", "--state", str(p.dir / "prodstate"), "--vars", "{keep: false}"]
+        assert p.cli("dbt", "--env", "pr_c", "build", "--target", "pr_c", *only_down) == 0
+        assert p.cli("build", "--env", "pr_c", *only_down) == 0
+        assert p.query(f"select count(a) from {_fq(p, p.schemas['pr_c'], 'down')}") == [(0,)]
     finally:
         p.drop_everything()
 

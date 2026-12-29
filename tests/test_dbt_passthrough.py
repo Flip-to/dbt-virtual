@@ -7,6 +7,7 @@ fingerprints in a physical name; only fingerprints computed in Python and handed
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import subprocess
@@ -15,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from dbt_virtual.cli import _deferral_args, _user_vars
 from tests.test_dbt_duckdb_regressions import Project
 
 UP_V1 = "{{ config(materialized='table') }}\nselect 1 as x\n"
@@ -105,6 +107,53 @@ def test_passthrough_reuses_cached_fingerprints_until_the_project_changes(
     assert "compiled and fingerprinted" in first
     assert "reusing cached fingerprints" in second
     assert "compiled and fingerprinted" in third
+
+
+def test_passthrough_compiles_with_the_deferral_options_of_the_command(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """`down` lists the columns of its parent while compiling, and the parent exists only in production."""
+    down = (
+        "{{ config(materialized='table') }}\n"
+        "{% set cols = adapter.get_columns_in_relation(ref('up')) | map(attribute='name') | list %}\n"
+        "{% if execute and not cols %}{{ exceptions.raise_compiler_error('no columns in ' ~ ref('up')) }}{% endif %}\n"
+        "select {{ cols | join(', ') or 'null as x' }} from {{ ref('up') }}\n"
+    )
+    proj = Project(tmp_path, {"up": UP_V1, "down": down})
+    off = json.dumps({"dbt_virtual": {"enabled": False}})
+    proj.dbt("run", "--target", "prod", "--target-path", "prodstate", "--vars", off)
+    run = ("run", "--target", "staging", "--select", "down")
+    state = ("--defer", "--state", str(proj.dir / "prodstate"))
+
+    with pytest.raises(SystemExit):  # without deferral there is no parent to read
+        _passthrough(proj, *run)
+    capfd.readouterr()
+    assert _passthrough(proj, *run, *state) == 0
+    assert "compiled and fingerprinted" in capfd.readouterr().err
+    assert proj.query("SELECT x FROM analytics_staging.down") == [(1,)]
+
+    # The cache belongs to one set of deferral options.
+    assert _passthrough(proj, "ls", "--target", "staging", *state) == 0
+    assert "reusing cached fingerprints" in capfd.readouterr().err
+    with pytest.raises(SystemExit):
+        _passthrough(proj, "ls", "--target", "staging")
+
+
+def test_deferral_args_keeps_only_what_moves_a_ref() -> None:
+    args = ["build", "--select", "state:modified+", "--defer", "--state=prod", "--favor-state", "--defer-state", "d"]
+    assert _deferral_args(args) == ["--defer", "--favor-state", "--state", "prod", "--defer-state", "d"]
+    assert _deferral_args(["run", "--target", "prod"]) == []
+
+
+@pytest.mark.parametrize("raw", ["{enable_hooks: false}", '{"enable_hooks": false}', "enable_hooks: false"])
+def test_vars_of_plan_and_build_accept_what_dbt_accepts(raw: str) -> None:
+    assert _user_vars(argparse.Namespace(vars=raw)) == {"enable_hooks": False}
+
+
+@pytest.mark.parametrize("raw", ["[1, 2]", "{a: "])
+def test_vars_that_are_not_a_mapping_are_refused(raw: str) -> None:
+    with pytest.raises(SystemExit, match="--vars"):
+        _user_vars(argparse.Namespace(vars=raw))
 
 
 def test_print_fps_is_compact_json_on_stdout(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
