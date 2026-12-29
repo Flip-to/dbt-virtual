@@ -26,7 +26,13 @@ from dbt_virtual.fingerprint import (
     set_virtual_materializations,
     write_fingerprints_file,
 )
-from dbt_virtual.intervals import INTERVAL, IntervalConfigError, fill_kinds, interval_vars
+from dbt_virtual.intervals import (
+    INTERVAL,
+    IntervalConfigError,
+    fill_kinds,
+    interval_vars,
+    interval_writers,
+)
 from dbt_virtual.planner import (
     NodePlanAction,
     classify_plan_actions,
@@ -751,6 +757,7 @@ def cmd_plan(ns: argparse.Namespace) -> int:
     package_vars = _effective_package_vars(project_dir, _user_vars(ns))
     try:
         interval_vars(package_vars)
+        interval_writers(package_vars)
         kinds = fill_kinds(manifest, companion_state=package_vars.get("companion_state"))
     except IntervalConfigError as exc:
         raise SystemExit(f"dbt-virtual: {exc}") from exc

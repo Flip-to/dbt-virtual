@@ -12,6 +12,7 @@ from dbt_virtual.intervals import (
     fill_kinds,
     interval_config,
     interval_vars,
+    interval_writers,
 )
 
 DECLARED = {"column": "event_date", "start": "2024-01-01", "lookback": 3}
@@ -139,3 +140,11 @@ def test_companion_state_decides_the_window_of_the_models_it_tracks() -> None:
     with pytest.raises(IntervalConfigError, match="with Jinja"):
         interval_config(node, companion_state=[{"table": "m", "models": ["{{ target.name }}"]}])
     assert interval_config(node, companion_state=[{"table": "{{ target.schema }}.m", "models": ["other"]}])
+
+
+def test_interval_writers_is_a_list_of_environment_names() -> None:
+    assert interval_writers({}) is None
+    assert interval_writers({"interval_writers": ["prod", "staging"]}) == ["prod", "staging"]
+    for wrong in ("prod", {"prod": 1}, [""], [1]):
+        with pytest.raises(IntervalConfigError, match="interval_writers"):
+            interval_writers({"interval_writers": wrong})

@@ -266,6 +266,55 @@
 {%- endmacro %}
 
 
+{% macro interval_writers() -%}
+  {#- The persistent environments in the order in which they own a table: `vars.dbt_virtual.interval_writers`, then
+      the base environment and the other environments of `env_schemas` that it does not name. -#}
+  {%- set cfg = dbt_virtual.get_config() -%}
+  {%- set listed = cfg.get('interval_writers') -%}
+  {%- if listed is not none and (listed is string or listed is mapping or listed is not sequence) -%}
+    {{ exceptions.raise_compiler_error("dbt-virtual: vars.dbt_virtual.interval_writers must be a list of environment names, not " ~ listed) }}
+  {%- endif -%}
+  {%- set writers = [] -%}
+  {%- for env in (listed or []) + [cfg.get('base_environment', 'prod')] + ((cfg.get('env_schemas', {}) or {}).keys() | list) -%}
+    {%- if env not in writers -%}
+      {%- do writers.append(env) -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {{ return(writers) }}
+{%- endmacro %}
+
+
+{% macro table_writers(phys_schema, identifiers) -%}
+  {#- {table: environment that may write it} for the tables that a persistent environment uses: its pointer, or a
+      release promoted to it that it can roll back to. A table that no persistent environment uses is absent. -#}
+  {%- set writers = dbt_virtual.interval_writers() -%}
+  {%- set literals = [] -%}
+  {%- for identifier in identifiers -%}
+    {%- do literals.append(dbt_virtual.sql_string_literal(identifier)) -%}
+  {%- endfor -%}
+  {%- set among = " IN (" ~ (literals | join(', ')) ~ ")" -%}
+  {%- set sql = "SELECT physical_identifier, environment FROM " ~ dbt_virtual.registry_relation(phys_schema, '_environments')
+    ~ " WHERE physical_identifier" ~ among -%}
+  {%- if adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_releases') is not none -%}
+    {%- set sql = sql ~ " UNION ALL SELECT physical_identifier, target_environment FROM "
+      ~ dbt_virtual.registry_relation(phys_schema, '_releases')
+      ~ " WHERE status IN ('promoted', 'rolled_back') AND physical_identifier" ~ among -%}
+  {%- endif -%}
+  {%- set users = {} -%}
+  {%- set rows = run_query(sql) -%}
+  {%- for row in (rows.rows if rows else []) -%}
+    {%- do users.setdefault(row[0], []).append(row[1]) -%}
+  {%- endfor -%}
+  {%- set found = {} -%}
+  {%- for identifier, envs in users.items() -%}
+    {%- for writer in writers if writer in envs and identifier not in found -%}
+      {%- do found.update({identifier: writer}) -%}
+    {%- endfor -%}
+  {%- endfor -%}
+  {{ return(found) }}
+{%- endmacro %}
+
+
 {% macro prepare_intervals() -%}
   {#- on-run-start, after seeding: removes the days this run is about to write and notes them as `pending`.
       Safe to run twice (the CLI's build runs both hooks). -#}
@@ -297,14 +346,18 @@
   {%- set today = run_started_at.strftime('%Y-%m-%d') -%}
   {%- set records_nothing = (dbt_virtual.build_partial_reasons() | length) > 0 -%}
 
+  {%- set env_name = dbt_virtual.get_current_env() -%}
   {%- set writes = [] -%}
   {%- set unknown = [] -%}
+  {%- set refused = [] -%}
   {%- for phys_schema, nodes in by_schema.items() -%}
     {%- set identifiers = [] -%}
     {%- for node in nodes -%}
       {%- do identifiers.append(dbt_virtual.interval_table_of(node)[1]) -%}
     {%- endfor -%}
     {%- set existing_rows = dbt_virtual.interval_rows(phys_schema, identifiers) -%}
+    {#- DECISION(one_writer_per_interval_table): checked before any table is written. -#}
+    {%- set owners = dbt_virtual.table_writers(phys_schema, identifiers) -%}
     {%- set values = [] -%}
     {%- set rewritten = [] -%}
     {%- for node in nodes -%}
@@ -318,6 +371,16 @@
       {%- set exists = adapter.get_relation(database=relation.database, schema=relation.schema, identifier=relation.identifier) is not none -%}
       {%- set replaces = not exists or not dbt_virtual.appends_to_table(node) -%}
       {%- set tracked = rows | selectattr('origin', 'equalto', 'tracked') | list | length > 0 -%}
+      {%- set owner = owners.get(identifier) -%}
+      {%- if exists and (replaces or tracked) and owner is not none -%}
+        {%- if replaces and window is not none -%}
+          {%- do refused.append(name ~ ": a `--full-refresh` over a window would leave the table that '" ~ owner
+            ~ "' uses with only those days. Rebuild it without a window, or leave the model out") -%}
+        {%- elif owner != env_name -%}
+          {%- do refused.append(name ~ ": only '" ~ owner ~ "' writes the table it uses, and this run is in '" ~ env_name
+            ~ "'. Leave the model out with `--exclude " ~ name ~ "`") -%}
+        {%- endif -%}
+      {%- endif -%}
       {%- if replaces or tracked -%}
         {%- set write_start = declared_start -%}
         {%- set write_end = today -%}
@@ -350,6 +413,11 @@
       {%- do writes.append([phys_schema, dbt_virtual.identifiers_sql(rewritten) ~ " AND origin IS NOT NULL", values]) -%}
     {%- endif -%}
   {%- endfor -%}
+  {%- if refused -%}
+    {%- do dbt_virtual.release_leases_in(by_schema.keys() | list) -%}
+    {{ exceptions.raise_compiler_error(
+      "dbt-virtual: nothing was written. " ~ (refused | sort | join('. ')) ~ ".") }}
+  {%- endif -%}
   {%- if unknown -%}
     {%- do dbt_virtual.release_leases_in(by_schema.keys() | list) -%}
     {{ exceptions.raise_compiler_error(

@@ -259,6 +259,20 @@ vars:
     interval_vars: {start: backfill_start, end: backfill_end}
 ```
 
+### `interval_writers`
+- **Type**: list of environment names
+- **Default**: the base environment, then the other environments of `env_schemas` in their order
+- **Description**:
+  An unchanged model has the same table everywhere, so filling it from a PR would change production without a promotion. A tracked `interval` table that a persistent environment uses (its pointer, or a release promoted to it) has one writer: the first environment of this list that uses it. Environments the list does not name follow in the default order. A run of another environment that would write the table stops before writing anything; leave the model out with `--exclude`. A table that only PR environments use is filled by any of them. `--full-refresh` over a window is refused for such a table, also for its writer. A project whose base is staging sets:
+
+```yaml
+vars:
+  dbt_virtual:
+    interval_writers: [prod, staging]
+```
+
+`dbt-virtual run --env staging` after a promotion to production stops at these tables; exclude them.
+
 ### `meta.dbt_virtual.interval` (model config)
 - **Type**: `{column, start, lookback}`
 - **Default**: unset
