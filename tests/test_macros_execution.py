@@ -1354,3 +1354,6 @@ def test_a_promotable_view_does_not_keep_the_table_defer_resolved(table: str) ->
     assert table not in template
     prod_schema = harness.call_macro("env_schema_for", "prod", None)
     assert f"`test_proj`.`{prod_schema}`.`up`" in harness.call_macro("resolve_env_placeholders_sql", template, "prod")
+
+    harness.vars_dict["dbt_virtual"] = {**harness.vars_dict["dbt_virtual"], "ref_resolution": "physical"}
+    assert table in harness.call_macro("env_placeholders_sql", f"create view v as select * from {table}", env_name="pr_9")
