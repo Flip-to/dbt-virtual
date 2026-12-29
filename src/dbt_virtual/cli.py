@@ -201,9 +201,9 @@ def _plan(
     unless a complete table of the same code exists.
     """
     env_state, base_env_state, existing_tables, registered = _load_state_file(ns.state_file)
-    partial = _load_partial_tables(ns.state_file)
+    partial = _load_state_names(ns.state_file, "partial_physical_tables")
     base_tables = _load_base_tables(ns.state_file)
-    partial_objects = set() if _has_window(ns, project_dir) else _load_partial_objects(ns.state_file)
+    partial_objects = set() if _has_window(ns, project_dir) else _load_state_names(ns.state_file, "partial_objects")
 
     def classify(fps: dict[str, NodeFingerprint], same_window: set[str]) -> dict[str, NodePlanAction]:
         return classify_plan_actions(
@@ -240,20 +240,12 @@ def _plan(
     return named, actions
 
 
-def _load_partial_tables(state_path: str | None) -> set[str]:
-    """Physical tables the state snapshot marks as built from a window or with `--empty`."""
+def _load_state_names(state_path: str | None, key: str) -> set[str]:
+    """A list of the state snapshot: `partial_physical_tables` or `partial_objects` (views and routines)."""
     if not state_path:
         return set()
     raw = json.loads(Path(state_path).read_text(encoding="utf-8"))
-    return set(raw.get("partial_physical_tables") or [])
-
-
-def _load_partial_objects(state_path: str | None) -> set[str]:
-    """Views and routines the state snapshot marks as built over a window."""
-    if not state_path:
-        return set()
-    raw = json.loads(Path(state_path).read_text(encoding="utf-8"))
-    return set(raw.get("partial_objects") or [])
+    return set(raw.get(key) or [])
 
 
 def _load_base_tables(state_path: str | None) -> set[str]:
@@ -579,10 +571,10 @@ def _inputs_hash(
     profiles_dir: str | None,
     deferral: list[str],
 ) -> str:
-    """Hash of what `dbt compile` reads: project files (path, mtime, size), target, vars, profiles, deferral
+    """Hash of the dbt-virtual version and of what `dbt compile` reads: project files (path, mtime, size), target, vars, profiles, deferral
     options and their state manifests, DBT_* env."""
     h = hashlib.sha256()
-    h.update(json.dumps([target, user_vars, deferral], sort_keys=True, default=str).encode("utf-8"))
+    h.update(json.dumps([__version__, target, user_vars, deferral], sort_keys=True, default=str).encode("utf-8"))
     for flag, env_name in (("--state", "STATE"), ("--defer-state", "DEFER_STATE")):
         state = _option_value(deferral, (flag,)) or _dbt_option_env(env_name)
         state_manifest = project_dir / state / "manifest.json" if state else None

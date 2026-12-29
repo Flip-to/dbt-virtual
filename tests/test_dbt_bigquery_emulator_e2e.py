@@ -203,6 +203,24 @@ MULTI_MODELS = {
 }
 
 
+def test_incremental_fingerprint_follows_a_dispatched_macro_of_the_incremental_branch(tmp_path: Path) -> None:
+    events = EVENTS_V1.replace("{% if is_incremental() %}", "{% if is_incremental() %} {{ keep() }}")
+    p = BqProject(tmp_path, {"events": events})
+    macro = p.dir / "macros" / "keep.sql"
+    macro.parent.mkdir(exist_ok=True)
+    text = (
+        "{% macro keep() %}{{ adapter.dispatch(macro_name='keep')() }}{% endmacro %}\n"
+        "{% macro bigquery__keep() %} where event_id > 1 {% endmacro %}\n"
+    )
+    try:
+        macro.write_text(text, encoding="utf-8")
+        before = p.fingerprints()["events"]
+        macro.write_text(text.replace("> 1", "> 2"), encoding="utf-8")
+        assert p.fingerprints()["events"] != before
+    finally:
+        p.drop_everything()
+
+
 def test_multi_dataset_environments_refresh_and_demotion_on_bigquery(tmp_path: Path) -> None:
     """Prod spreads objects over datasets by custom schema (`gold`, `spacetime`); staging uses one.
 
@@ -558,5 +576,12 @@ def test_dates_in_vars_keep_a_windowed_build_out_of_prod(tmp_path: Path, capfd: 
         # A complete incremental table stays complete when a later run with a date only appends to it.
         assert p.cli("run", "--env", "prod", "--select", "events", *window) == 0
         assert ("events", "full") in p.query(qualities + "'prod'")
+
+        # The table is gone: a run with a date creates a `partial` one, and the next loss is repaired in full.
+        table = p.query(f"select physical_identifier from `{PROJECT}.{p.physical}._environments` where model_name = 'events'")[0][0]
+        for args, quality in ((window, "partial"), ((), "full")):
+            p.query(f"drop table `{PROJECT}.{table}`")
+            assert p.cli("build", "--env", "prod", *args) == 0
+            assert ("events", quality) in p.query(qualities + "'prod'")
     finally:
         p.drop_everything()

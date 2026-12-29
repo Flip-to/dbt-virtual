@@ -3,6 +3,7 @@ filling is told apart from a leftover (`docs/decisions/20261228_build_leases_per
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -38,8 +39,8 @@ def _answers(harness: MacroTestHarness, held: list[tuple] | None, registered_aft
         if "SELECT environment, owner, expires_at" in sql:
             rows = [(f"table:{TABLE}", "env:pr_b", "later")] if held is None else held
             return rows, ["environment", "owner", "expires_at"]
-        if "SELECT DISTINCT physical_identifier" in sql and state["leased"]:
-            return registered_after or [], ["physical_identifier"]
+        if "SELECT physical_identifier, build_quality FROM" in sql and state["leased"]:
+            return registered_after or [], ["physical_identifier", "build_quality"]
         return [], []
 
     harness.query_executor = run
@@ -78,7 +79,7 @@ def test_a_leftover_is_leased_before_it_is_dropped() -> None:
 
 def test_a_table_registered_while_waiting_for_the_lease_is_kept() -> None:
     harness = _harness()
-    _answers(harness, held=None, registered_after=[(f"analytics_physical.{TABLE}",)])
+    _answers(harness, held=None, registered_after=[(f"analytics_physical.{TABLE}", "full")])
     harness.call_macro("seed_incremental_clones", model_names=["events"])
     assert not any("DROP TABLE" in q for q in harness.executed_queries)
 
@@ -90,15 +91,52 @@ def test_a_registered_table_missing_from_dbts_cache_is_looked_up(registered_firs
     harness = _harness()
     harness.existing_relations.discard(("test_proj", "analytics_physical", TABLE))
     harness.adapter_extras["get_columns_in_relation"] = lambda rel: ["id"] if still_there else []
-    _answers(harness, held=None, registered_after=[(f"analytics_physical.{TABLE}",)])
+    _answers(harness, held=None, registered_after=[(f"analytics_physical.{TABLE}", "full")])
     if registered_first:
         answer = harness.query_executor
         harness.query_executor = lambda sql: (
-            ([(f"analytics_physical.{TABLE}",)], ["physical_identifier"])
-            if "SELECT DISTINCT physical_identifier" in sql else answer(sql)
+            ([(f"analytics_physical.{TABLE}", "full")], ["physical_identifier", "build_quality"])
+            if "SELECT physical_identifier, build_quality FROM" in sql else answer(sql)
         )
     harness.call_macro("seed_incremental_clones", model_names=["events"])
     assert (TABLE in [r.identifier for r in harness.cache_added_relations]) is still_there
+
+
+def _created(harness: MacroTestHarness) -> bool:
+    return any("MERGE INTO" in q and f"'created:{TABLE}'" in q for q in harness.executed_queries)
+
+
+@pytest.mark.parametrize(
+    ("quality", "window", "noted"),
+    [("partial", False, True), ("partial", True, False), ("full", True, True), ("full", False, False)],
+)
+@pytest.mark.parametrize("config", [{}, {"full_refresh": False}], ids=["", "full_refresh false"])
+def test_a_registered_table_that_is_gone_is_noted_when_its_row_will_be_wrong(quality, window, noted, config) -> None:
+    harness = _harness()
+    harness.graph = {"nodes": {"model.pkg.events": {**NODE, "config": {**NODE["config"], **config}}}}
+    harness.existing_relations.discard(("test_proj", "analytics_physical", TABLE))
+    if window:
+        harness.context_extras["invocation_args_dict"] = {"vars": {"from_day": "2026-01-08"}}
+    harness.query_executor = lambda sql: (
+        ([(f"analytics_physical.{TABLE}", quality)], ["physical_identifier", "build_quality"])
+        if "SELECT physical_identifier, build_quality FROM" in sql
+        else ([(f"table:{TABLE}", "env:pr_b", "later")], ["environment", "owner", "expires_at"])
+        if "SELECT environment, owner, expires_at" in sql else ([], [])
+    )
+    harness.call_macro("seed_incremental_clones", model_names=["events"])
+    assert _created(harness) is noted
+
+
+@pytest.mark.parametrize(("status", "dropped"), [("error", True), ("skipped", True), (None, True), ("success", False), ("partial success", False)])
+def test_a_table_this_run_created_is_dropped_when_its_model_did_not_finish(status, dropped) -> None:
+    harness = _harness()
+    harness.existing_relations.add(("test_proj", "analytics_physical", "_locks"))
+    harness.query_executor = lambda sql: (
+        ([(f"created:{TABLE}",)], ["environment"]) if "LIKE 'created:%'" in sql else ([], [])
+    )
+    results = [] if status is None else [SimpleNamespace(status=status, node=NODE)]
+    harness.call_macro("drop_unfinished_tables", [NODE], results)
+    assert any("DROP TABLE" in q and TABLE in q for q in harness.executed_queries) is dropped
 
 
 def test_a_table_seeded_earlier_in_the_same_build_is_not_leased_again() -> None:

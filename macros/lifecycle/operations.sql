@@ -1700,6 +1700,13 @@
     {%- endfor -%}
   {%- endif -%}
 
+  {#- The pointers of one table can disagree: another environment may have rebuilt it over a window since. -#}
+  {%- set table_quality = dbt_virtual.physical_table_quality(phys_schema) -%}
+  {%- for ptr in env_ptrs.values() if ptr['resource_type'] == 'model'
+        and table_quality.get(ptr['physical_identifier'].split('.')[-1]) == 'partial' -%}
+    {%- do ptr.update({'build_quality': 'partial'}) -%}
+  {%- endfor -%}
+
   {%- set template_query -%}
     SELECT model_name, fingerprint, routine_ddl_template
     FROM {{ releases_rel }}

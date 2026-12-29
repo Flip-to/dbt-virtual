@@ -77,8 +77,8 @@
 
 
 {% macro delete_build_leases(phys_schema, env_name) -%}
-  {#- Deletes every table lease of `env_name` in `phys_schema`, and the `rebuild:` notes of this invocation
-      (`mark_table_rebuilt`); no-op without a `_locks` table. -#}
+  {#- Deletes every table lease of `env_name` in `phys_schema`, and the `created:` notes of this invocation
+      (`note_created_tables`); no-op without a `_locks` table. -#}
   {%- if adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_locks') is not none -%}
     {%- do dbt_virtual.exec_sql_statement(
       "DELETE FROM " ~ dbt_virtual.registry_relation(phys_schema, '_locks')
