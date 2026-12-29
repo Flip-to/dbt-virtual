@@ -61,6 +61,7 @@
     Configurable ref() resolution for virtualized models (see docs/specs/20261027_routing_ref_modes_and_clone_seeding.md):
     - Mode A ('env_view', default): resolves virtualized table models to <env_schema>.<model_name>
       so downstream views & TVFs read the virtual environment view and swap instantaneously on promote/rollback.
+      A parent deferred with `--defer` can resolve elsewhere, see `deferred_parent_relation`.
     - Mode B ('physical'): resolves directly to <physical_schema>.<model_name>__<fp>.
     - Mode C ('hybrid'): physical tables bind to <physical_schema>.<model_name>__<fp>, routines/views bind to <env_schema>.<model_name>.
   -#}
@@ -157,14 +158,17 @@
 
 
 {% macro deferred_parent_relation(ref_node, raw_rel, logical_name) -%}
-  {#- With `--defer`, where to read a virtual parent that this run does not build; none means "resolve it as
+  {#- DECISION(deferred_parents_read_from_finished_tables)
+      With `--defer`, where to read a virtual parent that this run does not build; none means "resolve it as
       usual", i.e. through this environment's view.
       `raw_rel` is the shared physical table of the version this project compiles to, when that table exists.
       Otherwise it is the table the `--state` manifest names, which can be an older version. dbt only looks
       whether the table exists, so this macro adds two checks:
       - this environment's view is used only when it points at that table: it may still show an older version;
-      - a table that no finished full build registered (being filled, left over, or `partial`) is not read. The
-        relation of the `--state` manifest is used instead, or the model stops with an error. -#}
+      - a table that no finished full build registered (being filled, left over, or `partial`) is not read, unless
+        this environment's own view shows it. The relation of the `--state` manifest is used instead, or the model
+        stops with an error.
+      `env_placeholders_sql` maps what this returns back to the environment's view in promotable DDL. -#}
   {%- if ref_node is none or invocation_args_dict is not defined or not invocation_args_dict.get('defer') -%}
     {{ return(none) }}
   {%- endif -%}
@@ -186,12 +190,19 @@
   {%- if registry['pointers'].get(logical_name) == raw_rel.identifier -%}
     {{ return(none) }}
   {%- endif -%}
+  {#- TECH_DEBT(deferred_view_parent_unprotected_from_gc) -#}
   {%- if raw_rel.identifier in registry['quality'] and registry['quality'][raw_rel.identifier] != 'partial' -%}
     {{ return(raw_rel) }}
   {%- endif -%}
 
   {%- set state_rel = dbt_virtual.node_attr(ref_node, 'defer_relation', none) -%}
-  {%- if state_rel and not (state_rel['schema'] == raw_rel.schema and state_rel['alias'] == raw_rel.identifier) -%}
+  {%- if state_rel and (
+    (state_rel['database'] | string | lower) != (raw_rel.database | string | lower)
+    or state_rel['schema'] != raw_rel.schema
+    or state_rel['alias'] == logical_name
+    or registry['quality'].get(state_rel['alias'], 'partial') != 'partial'
+  ) -%}
+    {#- A versioned table in this registry's schema gets the same check as `raw_rel`. -#}
     {{ return(api.Relation.create(database=state_rel['database'], schema=state_rel['schema'], identifier=state_rel['alias'])) }}
   {%- endif -%}
   {%- if compiling -%}
@@ -208,8 +219,9 @@
 
 {% macro deferral_registry(phys_schema) -%}
   {#- `quality`: {physical table: latest build_quality} of the registered tables. `pointers`: {model: physical
-      table} of this environment. Read once per dbt run and kept in `graph`, the one object every node shares:
-      a query per ref() would be a BigQuery job each. -#}
+      table} of this environment. A query per ref() would be a BigQuery job each, so the result is kept in `graph`,
+      which dbt passes to every node. That is only a cache: where dbt does not share it, or when threads start
+      together, the same rows are read again. -#}
   {%- set cache_key = '_dbt_virtual_deferral_' ~ phys_schema -%}
   {%- if cache_key in graph -%}
     {{ return(graph[cache_key]) }}

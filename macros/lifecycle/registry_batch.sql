@@ -10,8 +10,8 @@
 
   In `registry_write_mode: batch` (default) the post-hook (`sync_env_view`) only creates/replaces the
   environment view, which must stay immediate because downstream models read it. The rows are NOT
-  kept in a shared in-run buffer (dbt gives every node its own Jinja context and threads share no
-  mutable state). They are recomputed in `on-run-end` from `results` (which nodes succeeded),
+  kept in a shared in-run buffer (dbt gives every node its own Jinja context, and what threads share,
+  like `graph`, is a dbt internal: fit for a cache, not for rows that must not be lost). They are recomputed in `on-run-end` from `results` (which nodes succeeded),
   the node objects in `results` (alias = `<name>__<fingerprint>`, schema, config, compiled code) and
   vars, i.e. from data dbt already hands the hook. A failed node is not in the "success" set, so its
   pointer is not written.

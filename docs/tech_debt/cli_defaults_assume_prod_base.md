@@ -17,8 +17,8 @@ bean: dbt-virtual-0041
 
 ## Resolution (2026-12-28)
 
-`init-env --from`, `status --base-env` and `run --base-env` default to `base_environment`, and `run` has `--vars` and
-`--target`. Tested on the BigQuery emulator:
+`init-env --from` and `status --base-env` default to `base_environment`, `run --base-env` is ignored (it never had an
+effect), and `run` has `--vars` and `--target`. Tested on the BigQuery emulator:
 `test_a_persistent_staging_as_base_environment`. The rest of this file describes the code at `b17e1b2`.
 
 ## Why it exists
