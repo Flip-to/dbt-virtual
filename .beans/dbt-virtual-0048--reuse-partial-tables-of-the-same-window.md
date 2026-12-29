@@ -17,7 +17,7 @@ measurement.
 | Step | Who | Why | Evidence | When |
 |---|---|---|---|---|
 | Asked | Developer: Yuri Olive | CI over a date window rebuilt every table on each push | chat request: reuse the same window | 2026-12-28 |
-| Built | Agent: Claude (session 063ef052-160e-4993-bb03-b089ee12c219), approved by Yuri Olive | the registry records the window; only the same window matches, only in PR environments | Flip-to/dbt-virtual#PRNUM | 2026-12-28 |
+| Built | Agent: Claude (session 063ef052-160e-4993-bb03-b089ee12c219), approved by Yuri Olive | the registry records the window; only the same window matches, only in PR environments | Flip-to/dbt-virtual#51 | 2026-12-28 |
 | Proven | CI | L3: test_pull_requests_with_the_same_window_share_tables_that_stay_partial on real dbt-bigquery (emulator) | pending: CI run | |
 | Reviewed | pending | | pending | |
 | Shipped | pending | | pending | |
