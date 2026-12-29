@@ -365,7 +365,7 @@
   {#- The state of one registry (see `virtual_export_state`). -#}
 
   {%- set env_query -%}
-    SELECT environment, model_name, fingerprint
+    SELECT environment, model_name, fingerprint, resource_type, build_quality
     FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments') }}
     WHERE environment IN ('{{ env }}', '{{ base_env }}')
   {%- endset -%}
@@ -382,10 +382,15 @@
 
   {%- set env_state = {} -%}
   {%- set base_env_state = {} -%}
+  {#- Views and routines built over a window: the planner deploys them again in a run without one. -#}
+  {%- set partial_objects = [] -%}
   {%- if env_rows -%}
     {%- for r in env_rows.rows -%}
       {%- if r[0] == env -%}
         {%- do env_state.update({r[1]: r[2]}) -%}
+        {%- if r | length > 4 and r[3] != 'model' and r[4] == 'partial' -%}
+          {%- do partial_objects.append(r[1]) -%}
+        {%- endif -%}
       {%- endif -%}
       {%- if r[0] == base_env -%}
         {%- do base_env_state.update({r[1]: r[2]}) -%}
@@ -430,17 +435,6 @@
         {%- do base_tables.append(r[0]) -%}
       {%- endfor -%}
     {%- endif -%}
-  {%- endif -%}
-  {#- Views and routines built over a window: the planner deploys them again in a run without one. -#}
-  {%- set partial_objects = [] -%}
-  {%- if registry_exists -%}
-    {%- set object_rows = run_query(
-      "SELECT model_name FROM " ~ dbt_virtual.registry_relation(phys_schema, '_environments')
-      ~ " WHERE environment = '" ~ env ~ "' AND resource_type <> 'model' AND build_quality = 'partial'"
-    ) -%}
-    {%- for r in (object_rows.rows if object_rows else []) -%}
-      {%- do partial_objects.append(r[0]) -%}
-    {%- endfor -%}
   {%- endif -%}
   {%- set payload = {
     'partial_objects': partial_objects,
