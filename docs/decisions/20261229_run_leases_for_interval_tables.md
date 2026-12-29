@@ -44,11 +44,13 @@ create, and two runs of one environment share it (`20261228_build_leases_per_phy
 
 - `interval` projects add one pre-hook. Nothing changes for models that declare nothing.
 - dbt runs the root project's on-run-start hooks before a package's (dbt-core 1.12.6), so the project's own
-  `on_run_start()` / `seed_incremental_clones()` hook takes the leases too, before it seeds or drops anything.
+  `on_run_start()` / `seed_incremental_clones()` hook takes the leases too, before it seeds or drops anything. Only the first of
+  the two takes over earlier runs; the second stops when a newer run took a table in between.
 - In on-run-end a run reads its leases once more. A table that a newer run took over is neither registered nor dropped,
   and if this run had written it, the run fails and its release is not completed.
-- Cost, per physical schema of a run with `interval` models: three SELECTs, one DELETE and one MERGE on `_locks` at the
-  start (two more SELECTs when the project has its own hook), one SELECT at the end, then one SELECT per model, plus a MERGE and a SELECT when the lease is past its half. A promotion adds one MERGE
+- Cost, per physical schema of a run with `interval` models: two SELECTs, one DELETE and one MERGE on `_locks` at the
+  start (one more SELECT when the project has its own hook), one SELECT at the end, then one SELECT per model
+  (two with `registry_write_mode: per_model`), plus a MERGE and a SELECT when the lease is past its half. A promotion adds one MERGE
   and three SELECTs. The bytes billed were not measured. Projects without `interval` models send no extra statement.
 - A promotion from another project only reads the source's leases, because it does not write that registry
   (`20261105_cross_project_promote_by_clone.md`): a run that starts there during the cloning is not stopped.

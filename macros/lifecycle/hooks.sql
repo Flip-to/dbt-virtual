@@ -551,6 +551,11 @@
 
   {%- if not batched -%}
     {%- do dbt_virtual.ensure_registry(node_loc) -%}
+    {#- `flush_registry` checks this in batch mode. -#}
+    {%- if dbt_virtual.interval_tables_lost_by_this_run([model]) | length > 0 -%}
+      {{ exceptions.raise_compiler_error(
+        "dbt-virtual: a newer run took over the table of " ~ model.name ~ " after this run wrote it. It was not registered by this run.") }}
+    {%- endif -%}
   {%- endif -%}
 
   {%- set existing_env_rel = adapter.get_relation(database=this.database, schema=env_schema, identifier=model.name) -%}

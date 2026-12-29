@@ -7,7 +7,7 @@ import json
 import duckdb
 import pytest
 
-from tests.test_dbt_duckdb_regressions import Project, make_project  # noqa: F401
+from tests.test_dbt_duckdb_regressions import PROJECT_YML, Project, make_project  # noqa: F401
 
 CONFIG = """{{ config(materialized='incremental', incremental_strategy='delete+insert', unique_key='day',
     meta={'dbt_virtual': {'interval': {'column': 'day', 'start': '2026-01-01'}}}%s) }}
@@ -187,8 +187,15 @@ def test_the_projects_own_seed_hook_leases_before_it_drops(make_project, cli: bo
     assert _leases(p) == [("run:prod:live",)]
 
 
-@pytest.mark.parametrize("wrote", [True, False], ids=["after-its-write", "before-its-write"])
-def test_a_taken_over_run_neither_drops_nor_registers_the_newer_runs_table(make_project, wrote: bool) -> None:  # noqa: F811
+def _set_project(p: Project, old: str, new: str) -> None:
+    assert old in PROJECT_YML
+    (p.dir / "dbt_project.yml").write_text(PROJECT_YML.replace(old, new), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("wrote", "mode"), [(True, "batch"), (False, "batch"), (True, "per_model")], ids=["after-its-write", "before-its-write", "per_model"]
+)
+def test_a_taken_over_run_neither_drops_nor_registers_the_newer_runs_table(make_project, wrote: bool, mode: str) -> None:  # noqa: F811
     p: Project = make_project({"events": _model([CHECK])})
     assert p.cli("build", "--env", "staging") == 0
     table = _table(p)
@@ -204,12 +211,36 @@ def test_a_taken_over_run_neither_drops_nor_registers_the_newer_runs_table(make_
         "{% endif %}{% endmacro %}", encoding="utf-8",
     )  # fmt: skip
     if wrote:
-        model = CONFIG % f", pre_hook={[CHECK]!r}, post_hook=['{{{{ newer_run() }}}}']"
+        model = _model([CHECK])
     else:
         model = _model(["{{ newer_run() }}", CHECK])
     p.write_models({"events": model})
+    project = PROJECT_YML.replace("    use_ctas", f"    registry_write_mode: {mode}\n    use_ctas")
+    if wrote:  # between the model's write and its registration
+        project = project.replace("    +post-hook:\n", '    +post-hook:\n      - "{{ newer_run() }}"\n')
+    (p.dir / "dbt_project.yml").write_text(project, encoding="utf-8")
     failed = p.dbt("build", "--target", "staging", "--vars", _dbt_vars(table), expect_ok=False)
     assert ("a newer run took over" if wrote else "lost the lease") in failed.stdout
     assert p.query(f"select id from analytics_physical.{table}") == [(42,)]
     assert p.query("select build_quality from analytics_physical._environments") == [("partial",)]
+    assert _leases(p) == [("run:staging:newer",)]
+
+
+def test_a_project_that_also_lists_the_flush_hook_builds(make_project) -> None:  # noqa: F811
+    p: Project = make_project({"events": _model([CHECK])})
+    _set_project(p, "vars:\n", "on-run-end:\n  - \"{{ dbt_virtual.flush_registry(results) }}\"\nvars:\n")
+    assert p.cli("build", "--env", "staging", "--release", "r1") == 0
+    assert _leases(p) == []
+    assert p.query("select model_name from analytics_physical._releases") == [("events",)]
+
+
+def test_a_newer_run_that_starts_between_the_two_hooks_keeps_the_table(make_project) -> None:  # noqa: F811
+    p: Project = make_project({"events": _model([CHECK])})
+    assert p.cli("build", "--env", "staging") == 0
+    _execute(p, f"update analytics_physical.{_table(p)} set id = 7")
+    steal = "update analytics_physical._locks set owner = 'run:staging:newer' where environment like 'table:%'"
+    seed = '  - "{{ dbt_virtual.seed_incremental_clones() }}"\n'
+    _set_project(p, seed, f'{seed}  - "{steal}"\n')
+    assert p.cli("build", "--env", "staging", "--full-refresh") != 0
+    assert p.query(f"select id from analytics_physical.{_table(p)}") == [(7,)]
     assert _leases(p) == [("run:staging:newer",)]
