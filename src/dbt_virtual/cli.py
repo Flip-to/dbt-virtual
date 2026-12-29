@@ -81,7 +81,7 @@ def _build_window(ns: argparse.Namespace, project_dir: Path) -> dict[str, str] |
     """
     user_vars = _user_vars(ns)
     names = _package_vars(project_dir).get("partial_build_vars")
-    if not isinstance(names, list) or user_vars.get("_dbt_virtual_partial") or os.environ.get("DBT_EMPTY"):
+    if not isinstance(names, list) or user_vars.get("_dbt_virtual_partial") or _dbt_option_env("EMPTY"):
         return None
     window = {str(n): str(user_vars[n]) for n in names if user_vars.get(n) not in (None, "")}
     if not window:
