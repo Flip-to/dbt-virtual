@@ -1191,7 +1191,8 @@ $$
 
 
 {% macro undefer_parent_sql(sql_text, node, env_schema) -%}
-  {#- Point references to the tables `deferred_parent_relation` can return for `node` at its view in `env_schema`. -#}
+  {#- Point references to the tables `deferred_parent_relation` can return for `node` at its view in `env_schema`.
+      TECH_DEBT(promote_does_not_check_deferred_parents): nothing checks that the target has that view. -#}
   {%- set tables = [{
     'database': dbt_virtual.node_attr(node, 'database'),
     'schema': dbt_virtual.node_attr(node, 'schema'),
