@@ -585,3 +585,33 @@ def test_dates_in_vars_keep_a_windowed_build_out_of_prod(tmp_path: Path, capfd: 
             assert ("events", quality) in p.query(qualities + "'prod'")
     finally:
         p.drop_everything()
+
+
+@pytest.mark.parametrize(
+    ("extra", "refused"),
+    [("", None), (", partition_expiration_days=30", "would drop days"), (", incremental_strategy='merge'", "does not replace whole days")],
+)
+def test_plan_checks_an_interval_declaration_of_a_partitioned_model(
+    tmp_path: Path, capfd: pytest.CaptureFixture, extra: str, refused: str | None
+) -> None:
+    """The manifest dbt-bigquery writes for a declaration in a .yml file."""
+    strategy = "" if "strategy" in extra else ", incremental_strategy='insert_overwrite'"
+    p = BqProject(tmp_path, {
+        "events": "{{ config(materialized='incremental', unique_key='day', partition_by={'field': 'day', 'data_type': 'date'}"
+        f"{strategy}{extra}) }}}}\nselect date '2026-01-01' as day\n"
+    })  # fmt: skip
+    (p.dir / "models" / "events.yml").write_text(
+        "version: 2\nmodels:\n  - name: events\n    config:\n      meta:\n        dbt_virtual:\n"
+        "          interval: {column: day, start: 2026-01-01}\n", encoding="utf-8",
+    )  # fmt: skip
+    try:
+        p.dbt("compile", "--target", "staging")
+        if refused:
+            with pytest.raises(SystemExit, match=refused):
+                p.cli("plan", "--env", "staging", "--skip-compile")
+        else:
+            capfd.readouterr()
+            assert p.cli("plan", "--env", "staging", "--skip-compile") == 0
+            assert "fill=interval" in capfd.readouterr().out
+    finally:
+        p.drop_everything()

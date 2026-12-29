@@ -8,17 +8,20 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
 from dbt_virtual.fingerprint import is_virtual_node
 
 INTERVAL, REBUILD, PREVIEW_ONLY = "interval", "rebuild", "preview_only"
 
-_JINJA_RE = re.compile(r"\{\{.*?\}\}|\{%.*?%\}", re.DOTALL)
 _JINJA_COMMENT_RE = re.compile(r"\{#.*?#\}", re.DOTALL)
-_STRING_RE = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"")
-_THIS_RE = re.compile(r"(?<![\w.])this(?!\w)")
+_JINJA_TOKEN_RE = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|\{\{|\{%|\}\}|%\}|[{}]|(?<![\w.])this(?!\w)", re.DOTALL)
+_JINJA_OPEN_RE = re.compile(r"\{\{|\{%")
+_PACKAGE_HOOK_RE = re.compile(r"\s*\{\{-?\s*dbt_virtual\.\w+\([^;]*\)\s*-?\}\}\s*;?\s*")
+_PYTHON_THIS_RE = re.compile(r"\bdbt\s*\.\s*this\b")
+# Where `insert_overwrite` replaces only the partitions the query returns. On Snowflake it replaces the whole table.
+_OVERWRITES_PARTITIONS = {"bigquery", "databricks", "spark"}
 
 
 @dataclass(frozen=True)
@@ -34,27 +37,88 @@ class IntervalConfigError(ValueError):
     """A model declares `interval` and cannot be completed day by day."""
 
 
+_MISSING = object()
+
+
 def _declaration(node: dict[str, Any]) -> Any:
+    """What the model declares; `_MISSING` when it declares nothing, and an empty value as it is."""
     config = node.get("config") or {}
     meta = config.get("meta") or node.get("meta") or {}
-    return (meta.get("dbt_virtual") or {}).get("interval")
+    package = meta.get("dbt_virtual", {}) if isinstance(meta, dict) else {}
+    if not isinstance(package, dict):
+        raise IntervalConfigError(f"Model '{node.get('name')}': `meta.dbt_virtual` must be a mapping, not {package!r}.")
+    return package.get("interval", _MISSING)
 
 
 def _reads_itself(sql: str) -> bool:
     """True when `this` is used in Jinja. A column or a string that is spelled `this` does not count."""
     code = _JINJA_COMMENT_RE.sub(" ", sql)
-    return any(_THIS_RE.search(_STRING_RE.sub("''", tag)) for tag in _JINJA_RE.findall(code))
+    position = 0
+    while opening := _JINJA_OPEN_RE.search(code, position):
+        closing, depth, position = "}}" if opening.group() == "{{" else "%}", 0, opening.end()
+        while token := _JINJA_TOKEN_RE.search(code, position):
+            text, position = token.group(), token.end()
+            if text == "this":
+                return True
+            if depth == 0 and text == closing:
+                break
+            if text[0] in "{}":  # a dict inside the tag; `}}` can close two of them, or one and then the tag
+                step = 1 if text[0] == "{" else -1
+                depth, position = depth + step, token.start() + 1
+        else:
+            break
+    return False
 
 
 def _hook_sql(config: dict[str, Any]) -> list[str]:
+    """The model's hooks, except those that only call one macro of this package."""
     found: list[str] = []
     for key in ("pre-hook", "post-hook", "pre_hook", "post_hook"):
         hooks = config.get(key) or []
         for hook in hooks if isinstance(hooks, list) else [hooks]:
             sql = str(hook.get("sql", "") if isinstance(hook, dict) else hook)
-            if "dbt_virtual." not in sql:  # the package's own hooks
+            if not _PACKAGE_HOOK_RE.fullmatch(sql):
                 found.append(sql)
     return found
+
+
+def _day_column_problem(node: dict[str, Any], column: str, strategy: Any, adapter_type: str) -> str | None:
+    """Why this strategy does not replace whole days of `column`, or None."""
+    config = node.get("config") or {}
+    if strategy == "insert_overwrite":
+        if adapter_type not in _OVERWRITES_PARTITIONS:
+            return f"on {adapter_type}, `insert_overwrite` does not replace only the days the query returns"
+        partition = config.get("partition_by")
+        if isinstance(partition, list) and len(partition) == 1:
+            partition = partition[0]
+        if not isinstance(partition, dict):
+            partition = {"field": partition}
+        if str(partition.get("field") or "").lower() != column.lower():
+            return f"`insert_overwrite` must be partitioned by `{column}`"
+        data_type = str(partition.get("data_type") or "date").lower()
+        if (
+            partition.get("range")
+            or data_type not in {"date", "timestamp", "datetime"}
+            or str(partition.get("granularity") or "day").lower() != "day"
+        ):
+            return "its partitions are not days"
+        return None
+    if strategy == "delete+insert":
+        key = config.get("unique_key")
+        keys = key if isinstance(key, list) else [key]
+        if [str(k).lower() for k in keys] != [column.lower()]:
+            return f"`delete+insert` must use `{column}` as its only `unique_key`, so it replaces whole days"
+        if config.get("incremental_predicates") or config.get("predicates"):
+            return "`incremental_predicates` can leave old rows of a day that is written again"
+        for name, details in (node.get("columns") or {}).items():
+            data_type = str((details or {}).get("data_type") or "date").lower()
+            if str(name).lower() == column.lower() and data_type != "date":
+                return f"`delete+insert` replaces equal values, and `{column}` is a {data_type}, not a date"
+        return None
+    return (
+        f"the strategy {strategy or 'of the adapter (not set)'} does not replace whole days; "
+        "use `insert_overwrite` or `delete+insert`"
+    )
 
 
 def _tracked_by_companion_state(node: dict[str, Any], companion_state: Any) -> bool:
@@ -72,10 +136,30 @@ def _tracked_by_companion_state(node: dict[str, Any], companion_state: Any) -> b
     return False
 
 
-def interval_config(node: dict[str, Any], *, companion_state: Any = None) -> IntervalConfig | None:
+def interval_vars(package_vars: dict[str, Any]) -> tuple[str, str] | None:
+    """`vars.dbt_virtual.interval_vars`, checked: the names of the vars that carry the window. Not used yet."""
+    declared = package_vars.get("interval_vars")
+    if declared is None:
+        return None
+    names = [declared.get("start"), declared.get("end")] if isinstance(declared, dict) else []
+    if (
+        not names
+        or set(declared) != {"start", "end"}
+        or not all(isinstance(n, str) and re.fullmatch(r"\w+", n) for n in names)
+        or names[0] == names[1]
+    ):
+        raise IntervalConfigError(
+            f"vars.dbt_virtual.interval_vars must be {{start: <var name>, end: <another var name>}}, not {declared!r}."
+        )
+    return names[0], names[1]
+
+
+def interval_config(
+    node: dict[str, Any], *, companion_state: Any = None, adapter_type: str = "bigquery"
+) -> IntervalConfig | None:
     """The model's declaration, checked; None without one. Raises `IntervalConfigError`."""
     declared = _declaration(node)
-    if declared is None:
+    if declared is _MISSING:
         return None
     name = node.get("name")
 
@@ -87,39 +171,31 @@ def interval_config(node: dict[str, Any], *, companion_state: Any = None) -> Int
         raise refuse("only incremental models are filled day by day")
     if not isinstance(declared, dict) or not declared.get("column") or not declared.get("start"):
         raise refuse("it needs `column` and `start`")
+    unknown = sorted(str(key) for key in set(declared) - {"column", "start", "lookback"})
+    if unknown:
+        raise refuse(f"unknown setting(s) {', '.join(unknown)}; it takes `column`, `start` and `lookback`")
     column = str(declared["column"])
     try:
-        start = date.fromisoformat(str(declared["start"]))
+        start = datetime.strptime(str(declared["start"]), "%Y-%m-%d").date()
+        if start.isoformat() != str(declared["start"]):
+            raise ValueError
     except ValueError:
         raise refuse(f"`start` is not a date (YYYY-MM-DD): {declared['start']!r}") from None
     lookback = declared.get("lookback", 0)
     if isinstance(lookback, bool) or not isinstance(lookback, int) or lookback < 0:
         raise refuse("`lookback` is a number of days, 0 or more")
 
-    strategy = config.get("incremental_strategy")
-    if strategy == "insert_overwrite":
-        partition = config.get("partition_by")
-        if not isinstance(partition, dict):
-            partition = {"field": partition}
-        if str(partition.get("field") or "").lower() != column.lower():
-            raise refuse(f"`insert_overwrite` must be partitioned by `{column}`")
-        if str(partition.get("granularity") or "day").lower() != "day":
-            raise refuse("its partitions are not days")
-    elif strategy == "delete+insert":
-        key = config.get("unique_key")
-        keys = key if isinstance(key, list) else [key]
-        if [str(k).lower() for k in keys] != [column.lower()]:
-            raise refuse(f"`delete+insert` must use `{column}` as its only `unique_key`, so it replaces whole days")
-    else:
-        raise refuse(
-            f"the strategy {strategy or 'of the adapter (not set)'} does not replace whole days; "
-            "use `insert_overwrite` or `delete+insert`"
-        )
+    problem = _day_column_problem(node, column, config.get("incremental_strategy"), adapter_type)
+    if problem:
+        raise refuse(problem)
     if config.get("partition_expiration_days") not in (None, ""):
         raise refuse("`partition_expiration_days` would drop days that stay recorded")
     raw = str(node.get("raw_code") or node.get("raw_sql") or "")
-    if _reads_itself(raw) or any(_reads_itself(sql) for sql in _hook_sql(config)):
+    reads_itself = _PYTHON_THIS_RE.search(raw) if node.get("language") == "python" else _reads_itself(raw)
+    if reads_itself or any(_reads_itself(sql) for sql in _hook_sql(config)):
         raise refuse("it reads its own table (`this`), so the order in which days are built would matter")
+    if "{{" in str(companion_state) or "{%" in str(companion_state):
+        raise refuse("`companion_state` holds Jinja, so whether it tracks this model cannot be checked")
     if _tracked_by_companion_state(node, companion_state):
         raise refuse("companion state decides its window")
     return IntervalConfig(column=column, start=start, lookback=lookback)
@@ -127,6 +203,7 @@ def interval_config(node: dict[str, Any], *, companion_state: Any = None) -> Int
 
 def fill_kinds(manifest: dict[str, Any], *, companion_state: Any = None) -> dict[str, str]:
     """`unique_id -> fill kind` for the virtual table and incremental models."""
+    adapter_type = str((manifest.get("metadata") or {}).get("adapter_type") or "bigquery").removeprefix("dbt-")
     kinds: dict[str, str] = {}
     problems: list[str] = []
     for uid, node in sorted((manifest.get("nodes") or {}).items()):
@@ -134,7 +211,7 @@ def fill_kinds(manifest: dict[str, Any], *, companion_state: Any = None) -> dict
             continue
         materialized = (node.get("config") or {}).get("materialized")
         try:
-            declared = interval_config(node, companion_state=companion_state)
+            declared = interval_config(node, companion_state=companion_state, adapter_type=adapter_type)
         except IntervalConfigError as exc:
             problems.append(str(exc))
             continue

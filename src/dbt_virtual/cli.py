@@ -25,7 +25,7 @@ from dbt_virtual.fingerprint import (
     set_virtual_materializations,
     write_fingerprints_file,
 )
-from dbt_virtual.intervals import IntervalConfigError, fill_kinds
+from dbt_virtual.intervals import INTERVAL, IntervalConfigError, fill_kinds, interval_vars
 from dbt_virtual.planner import (
     NodePlanAction,
     classify_plan_actions,
@@ -177,14 +177,20 @@ def _built_from_other_data(
     knows what it holds. A seed counts as up to date: no window changes it. The SQL of an ephemeral model is inlined,
     so only the ancestors of that model count.
     """
-    unknown = {uid for uid in stale if uid not in built and fps[uid].materialized != "ephemeral"} | {
+    unknown = {uid for uid in stale if uid not in built and fps[uid].materialized != "ephemeral"}
+    unknown |= _not_virtual(manifest, fps)
+    return {uid for uid in built if _ancestors(manifest, uid) & unknown}
+
+
+def _not_virtual(manifest: dict, fps: dict[str, NodeFingerprint]) -> set[str]:
+    """The models and snapshots that dbt-virtual does not build. The SQL of an ephemeral one is inlined."""
+    return {
         uid
         for uid, node in (manifest.get("nodes") or {}).items()
         if uid not in fps
         and node.get("resource_type") in {"model", "snapshot"}
         and (node.get("config") or {}).get("materialized") != "ephemeral"
     }
-    return {uid for uid in built if _ancestors(manifest, uid) & unknown}
 
 
 def _plan(
@@ -327,12 +333,15 @@ def _base_environment(project_dir: Path) -> str | None:
 _BASE_ENV_MARKER = "DBT_VIRTUAL_BASE_ENV:"
 
 
+def _effective_package_vars(project_dir: Path, user_vars: dict[str, object]) -> dict[str, object]:
+    """`vars.dbt_virtual`, from `--vars` first, then `dbt_project.yml`."""
+    package_vars = user_vars.get("dbt_virtual")
+    return package_vars if isinstance(package_vars, dict) else _package_vars(project_dir)
+
+
 def _virtual_materializations(project_dir: Path, user_vars: dict[str, object]) -> list[str] | None:
     """`vars.dbt_virtual.virtual_materializations`, from `--vars` first, then `dbt_project.yml`."""
-    package_vars = user_vars.get("dbt_virtual")
-    if not isinstance(package_vars, dict):
-        package_vars = _package_vars(project_dir)
-    value = package_vars.get("virtual_materializations")
+    value = _effective_package_vars(project_dir, user_vars).get("virtual_materializations")
     if value is None:
         return None
     if not isinstance(value, list) or not all(isinstance(v, str) and "{" not in v for v in value):
@@ -738,6 +747,12 @@ def cmd_plan(ns: argparse.Namespace) -> int:
         except ValueError as exc:
             raise SystemExit(f"dbt-virtual: {exc}") from exc
         return 0
+    package_vars = _effective_package_vars(project_dir, _user_vars(ns))
+    try:
+        interval_vars(package_vars)
+        kinds = fill_kinds(manifest, companion_state=package_vars.get("companion_state"))
+    except IntervalConfigError as exc:
+        raise SystemExit(f"dbt-virtual: {exc}") from exc
     fps = _fingerprints(manifest, ns)
     out_file = project_dir / ".dbt_virtual" / "fingerprints.json"
     if ns.print_fps:
@@ -747,10 +762,12 @@ def cmd_plan(ns: argparse.Namespace) -> int:
 
     fps, actions = _plan(ns, project_dir, manifest, fps, _build_window(ns, project_dir))
     write_fingerprints_file(fps, out_file)
-    try:
-        kinds = fill_kinds(manifest, companion_state=_package_vars(project_dir).get("companion_state"))
-    except IntervalConfigError as exc:
-        raise SystemExit(f"dbt-virtual: {exc}") from exc
+    # Nothing here knows which days a model that is not virtual holds, so `interval` has no effect below one.
+    not_virtual = _not_virtual(manifest, fps)
+    no_effect: dict[str, str] = {}
+    for uid, kind in kinds.items():
+        if kind == INTERVAL and (above := _ancestors(manifest, uid) & not_virtual):
+            no_effect[uid] = manifest["nodes"][min(above)]["name"]
 
     counts: dict[str, int] = {}
     for act in actions.values():
@@ -768,6 +785,7 @@ def cmd_plan(ns: argparse.Namespace) -> int:
                 "reason": actions[uid].reason,
                 "base_fingerprint": actions[uid].base_fingerprint,
                 "fill_kind": kinds.get(uid),
+                "interval_no_effect_below": no_effect.get(uid),
             }
             for uid, fp in fps.items()
         ],
@@ -784,6 +802,7 @@ def cmd_plan(ns: argparse.Namespace) -> int:
                 f"  - [{act.action:<16}] {fp.name:<32} [{fp.materialized:<14}] "
                 f"fp={fp.fingerprint} -> {fp.physical_identifier} (upstreams={upstreams})"
                 + (f" fill={kinds[uid]}" if uid in kinds else "")
+                + (f" (no effect: below {no_effect[uid]}, which is not virtual)" if uid in no_effect else "")
             )
     return 0
 
