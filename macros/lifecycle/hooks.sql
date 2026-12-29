@@ -243,6 +243,9 @@
   {%- if model_names is none and flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry'] -%}
     {{ return('') }}
   {%- endif -%}
+  {%- if model_names is none -%}
+    {%- do dbt_virtual.acquire_run_leases() -%}
+  {%- endif -%}
   {#- `_dbt_virtual_seeded`: models an earlier pass of this build leased and seeded (or left for dbt to build
       in full). The hook runs twice in a CLI build of a project that lists it. A second look would take a fresh clone for the leftover of a failed run. -#}
   {%- set handled = var('_dbt_virtual_seeded', none) -%}
@@ -282,7 +285,7 @@
   {#- One registry per location: the base tables and the registered tables of a node are read
       from the registry of its own location. -#}
   {%- set has_window = dbt_virtual.build_has_window() -%}
-  {#- `run_start()` leased the `interval` tables of this run. A run-operation (`model_names`) has no such lease. -#}
+  {#- `acquire_run_leases()` above leased the `interval` tables. A run-operation (`model_names`) has no such lease. -#}
   {%- set run_leased = model_names is none and dbt_virtual.build_lease_minutes() > 0 -%}
   {%- set seed_info = {} -%}
   {%- set to_lease = {} -%}
@@ -310,7 +313,8 @@
   {%- set leased = [] -%}
   {%- for phys_schema, identifiers in to_lease.items() -%}
     {%- if (identifiers | length) > 0 and dbt_virtual.build_lease_minutes() > 0 -%}
-      {%- do dbt_virtual.acquire_build_leases(phys_schema, identifiers, leased) -%}
+      {#- A conflict also gives back the run leases taken above, in every schema. -#}
+      {%- do dbt_virtual.acquire_build_leases(phys_schema, identifiers, seed_info.keys() | list) -%}
       {%- do leased.append(phys_schema) -%}
       {%- do seed_info[phys_schema].update({'registered': dbt_virtual.physical_table_quality(phys_schema)}) -%}
     {%- endif -%}
