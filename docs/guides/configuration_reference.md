@@ -247,6 +247,36 @@ The same layout, run on DuckDB, is covered by `tests/test_dbt_duckdb_multi_schem
 
 ---
 
+### `meta.dbt_virtual.interval` (model config)
+- **Type**: `{column, start, lookback}`
+- **Default**: unset
+- **What it does**:
+  Declares that an incremental model replaces whole days of `column` and can be completed day by day ([interval tracking spec](../specs/20261229_interval_tracking.md)). Today it changes nothing but the fill kind `plan` shows: `interval` (declared), `rebuild` (`table` models) or `preview_only` (every other incremental model). By declaring it you state that the model replaces whole days, that the start and end it is given alone decide which days it writes, and that it does not read its own table. `plan` refuses the declaration when it can see that it does not hold:
+  - a strategy other than `insert_overwrite` (partitioned by day on `column`, without a fixed `partitions` list; not on Snowflake, where it replaces the whole table) or `delete+insert` (with `column` as the only `unique_key` and no `incremental_predicates`);
+  - `this` in the model or its hooks, `partition_expiration_days`, or companion state;
+  - an unknown or empty setting, or a `start` that is not `YYYY-MM-DD`.
+
+  It does not look inside the macros the model calls. With `delete+insert`, `column` must be a `DATE`: `plan` refuses another type only when the model's `columns` declare it. Below a model or snapshot that dbt-virtual does not build, the declaration has no effect, and `plan` says so. Set it in a `.yml` file: in `config()` it is part of the raw SQL, so adding it renames the table.
+
+```yaml
+models:
+  - name: daily_events
+    config:
+      meta:
+        dbt_virtual:
+          interval: {column: event_date, start: "2024-01-01", lookback: 3}
+```
+
+---
+
+### `interval_vars`
+- **Type**: `{start: <var name>, end: <var name>}`
+- **Default**: unset
+- **What it does**:
+  Names the two dbt vars that carry the date window of the project. Today `plan` only checks it; nothing uses it yet ([interval tracking spec](../specs/20261229_interval_tracking.md), section 4).
+
+---
+
 ### `coverage_ignore_before`
 - **Type**: date string (e.g. `"2026-01-01"`)
 - **Default**: unset
