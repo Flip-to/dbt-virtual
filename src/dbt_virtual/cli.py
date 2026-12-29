@@ -310,7 +310,7 @@ def _strip_option(args: list[str], name: str) -> list[str]:
 
 def _deferral_args(args: list[str]) -> list[str]:
     """The options among `args` that decide which relation dbt's `ref()` resolves to."""
-    out = [a for a in args if a in ("--defer", "--no-defer", "--favor-state", "--no-favor-state")]
+    out = [a for a in args if a in ("--defer", "--no-defer")]
     for flag in ("--state", "--defer-state"):
         value = _option_value(args, (flag,))
         if value:
@@ -327,12 +327,13 @@ def _parse_vars_arg(raw: str | None) -> dict[str, object]:
     try:
         value = yaml.safe_load(raw)
     except yaml.YAMLError as exc:
-        raise SystemExit(f"dbt-virtual: --vars is not valid YAML/JSON: {exc}") from exc
+        raise SystemExit(f"dbt-virtual: --vars is not valid YAML/JSON: {' '.join(str(exc).split())}") from exc
     if value is None:
         return {}
     if not isinstance(value, dict):
         raise SystemExit("dbt-virtual: --vars must be a YAML/JSON mapping")
-    return value
+    # YAML reads `2026-01-01` as a date, which JSON cannot hold; as text it renders the same in a model.
+    return json.loads(json.dumps(value, default=str))
 
 
 def _manifest_checksum(manifest: dict) -> str:
@@ -356,7 +357,8 @@ def _inputs_hash(
     options and their state manifests, DBT_* env."""
     h = hashlib.sha256()
     h.update(json.dumps([target, user_vars, deferral], sort_keys=True, default=str).encode("utf-8"))
-    for state in (_option_value(deferral, ("--state",)), _option_value(deferral, ("--defer-state",))):
+    for flag, env_name in (("--state", "DBT_STATE"), ("--defer-state", "DBT_DEFER_STATE")):
+        state = _option_value(deferral, (flag,)) or os.environ.get(env_name)
         state_manifest = project_dir / state / "manifest.json" if state else None
         if state_manifest and state_manifest.is_file():
             h.update(state_manifest.read_bytes())
@@ -461,6 +463,12 @@ def cmd_dbt_passthrough(project_dir_arg: str, argv: list[str]) -> int:
     if command is None or command in _NO_FINGERPRINT_COMMANDS or any(a in ("-h", "--help") for a in argv):
         return _run_dbt(argv, project_dir)
 
+    if "--favor-state" in argv:
+        # dbt favors the state only for unselected parents, and the fingerprint compile selects every model.
+        sys.stderr.write(
+            "dbt-virtual: WARNING --favor-state does not reach the fingerprint compile: a model that reads its "
+            "parent's columns while compiling may be named after other SQL than it runs.\n"
+        )
     target = _option_value(argv, ("--target", "-t")) or os.environ.get("DBT_TARGET")
     user_vars = _parse_vars_arg(_option_value(argv, ("--vars",)))
     by_name = _compute_fingerprints(project_dir, argv, target=target, user_vars=user_vars, use_cache=use_cache)

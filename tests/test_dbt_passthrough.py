@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from dbt_virtual.cli import _deferral_args, _user_vars
+from dbt_virtual.cli import _deferral_args, _inputs_hash, _user_vars
 from tests.test_dbt_duckdb_regressions import Project
 
 UP_V1 = "{{ config(materialized='table') }}\nselect 1 as x\n"
@@ -132,17 +132,44 @@ def test_passthrough_compiles_with_the_deferral_options_of_the_command(
     assert "compiled and fingerprinted" in capfd.readouterr().err
     assert proj.query("SELECT x FROM analytics_staging.down") == [(1,)]
 
-    # The cache belongs to one set of deferral options.
-    assert _passthrough(proj, "ls", "--target", "staging", *state) == 0
-    assert "reusing cached fingerprints" in capfd.readouterr().err
-    with pytest.raises(SystemExit):
-        _passthrough(proj, "ls", "--target", "staging")
+    # `dbt-virtual build` gives the model the same fingerprint, so it reuses that table.
+    built = _physical(proj)
+    assert proj.cli("build", "--env", "staging", "--select", "down", *state) == 0
+    assert _physical(proj) == built and len(built) == 1
+
 
 
 def test_deferral_args_keeps_only_what_moves_a_ref() -> None:
     args = ["build", "--select", "state:modified+", "--defer", "--state=prod", "--favor-state", "--defer-state", "d"]
-    assert _deferral_args(args) == ["--defer", "--favor-state", "--state", "prod", "--defer-state", "d"]
+    assert _deferral_args(args) == ["--defer", "--state", "prod", "--defer-state", "d"]
     assert _deferral_args(["run", "--target", "prod"]) == []
+
+
+def test_the_fingerprint_cache_depends_on_the_deferral_and_the_state_manifest(tmp_path: Path, monkeypatch) -> None:
+    project, state = tmp_path / "project", tmp_path / "state"
+    project.mkdir()
+    state.mkdir()
+    monkeypatch.delenv("DBT_STATE", raising=False)
+
+    def key(*args: str) -> str:
+        return _inputs_hash(project, "staging", {}, None, _deferral_args(list(args)))
+
+    def keys() -> list[str]:
+        flags = [key("--defer", "--state", str(state)), key("--defer", "--defer-state", str(state))]
+        with monkeypatch.context() as m:
+            m.setenv("DBT_STATE", str(state))
+            return [*flags, key("--defer")]
+
+    (state / "manifest.json").write_text("{}", encoding="utf-8")
+    before = keys()
+    assert keys() == before
+    assert key("--defer", "--state", str(state)) != key("--state", str(state))
+    (state / "manifest.json").write_text('{"nodes": {}}', encoding="utf-8")
+    assert all(a != b for a, b in zip(before, keys(), strict=True))
+
+
+def test_a_yaml_date_reaches_dbt_as_text() -> None:
+    assert _user_vars(argparse.Namespace(vars="{start_date: 2026-01-01}")) == {"start_date": "2026-01-01"}
 
 
 @pytest.mark.parametrize("raw", ["{enable_hooks: false}", '{"enable_hooks": false}', "enable_hooks: false"])
@@ -152,8 +179,9 @@ def test_vars_of_plan_and_build_accept_what_dbt_accepts(raw: str) -> None:
 
 @pytest.mark.parametrize("raw", ["[1, 2]", "{a: "])
 def test_vars_that_are_not_a_mapping_are_refused(raw: str) -> None:
-    with pytest.raises(SystemExit, match="--vars"):
+    with pytest.raises(SystemExit, match="--vars") as refused:
         _user_vars(argparse.Namespace(vars=raw))
+    assert "\n" not in str(refused.value)
 
 
 def test_print_fps_is_compact_json_on_stdout(tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
