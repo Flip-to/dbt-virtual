@@ -115,6 +115,7 @@ class MacroTestHarness:
             REPO / "macros" / "lifecycle" / "hooks.sql",
             REPO / "macros" / "lifecycle" / "build_leases.sql",
             REPO / "macros" / "lifecycle" / "registry_batch.sql",
+            REPO / "macros" / "lifecycle" / "intervals.sql",
             REPO / "macros" / "lifecycle" / "guards.sql",
             REPO / "macros" / "lifecycle" / "operations.sql",
             REPO / "macros" / "lifecycle" / "companion_state.sql",

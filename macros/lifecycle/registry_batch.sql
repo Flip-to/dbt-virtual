@@ -227,7 +227,7 @@
     {%- if start_ts != '' and end_ts != '' -%}
       {%- set interval_values = [] -%}
       {%- for row in chunk -%}
-        {%- if row['resource_type'] == 'model' -%}
+        {%- if row['resource_type'] == 'model' and not (row.get('node') and dbt_virtual.records_days(row['node'])) -%}
           {%- do interval_values.append(
             "(" ~ dbt_virtual.sql_string_literal(row['name']) ~ ", " ~ dbt_virtual.sql_string_literal(row['fingerprint'])
             ~ ", " ~ dbt_virtual.sql_string_literal(row['physical_identifier']) ~ ", " ~ dbt_virtual.sql_string_literal(start_ts)
@@ -275,6 +275,7 @@
     {%- set incrementals = dbt_virtual.selected_virtual_incrementals() -%}
     {%- do dbt_virtual.leave_vars_for_retry(incrementals, results) -%}
     {%- do dbt_virtual.flush_registry_rows(results) -%}
+    {%- do dbt_virtual.record_intervals(results) -%}
     {%- do dbt_virtual.release_build_leases(incrementals) -%}
   {%- endif -%}
   {{ return('') }}
@@ -360,6 +361,7 @@
   {%- if var('_dbt_virtual_seeded', none) is not none -%}
     {%- do dbt_virtual.seed_incremental_clones() -%}
   {%- endif -%}
+  {%- do dbt_virtual.prepare_intervals() -%}
   {%- set reuse = var('_dbt_virtual_reuse', {}) -%}
   {%- if reuse -%}
     {%- do dbt_virtual.virtual_sync_reused_views(env=dbt_virtual.get_current_env(), release_id=var('_dbt_virtual_release', ''), models_json=reuse) -%}

@@ -55,7 +55,7 @@ Always set the keys you rely on: `vars` are not deep-merged, so a `vars.dbt_virt
      - `analytics_physical._environments` (active model/routine pointers per environment, with the object's custom schema in `schema_key`)
      - `analytics_physical._releases` (immutable release history and routine DDL templates for promotion & rollback)
      - `analytics_physical._locks` (TTL-based concurrency leases: one row per environment being promoted, and one `table:<physical table>` row per incremental table a build is creating)
-     - `analytics_physical._intervals` (processed `[start_ts, end_ts]` backfill intervals per fingerprint)
+     - `analytics_physical._intervals` (days held by tracked `interval` tables, and the `--start` / `--end` notes of other models)
   The registry is created the first time it is needed. A registry created before `schema_key` existed gets the column added (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS schema_key`) on the next run; rows without it mean "the environment's default schema".
 - **Best Practice**:
   Grant write permissions on `analytics_physical` to your CI/CD service account, while BI tools (Looker, Tableau, Metabase, Hex) and end users only query the environment schemas (`analytics`, `analytics_staging`, ...). `dbt-virtual drop-env` refuses to drop this schema.
@@ -242,6 +242,18 @@ The same layout, run on DuckDB, is covered by `tests/test_dbt_duckdb_multi_schem
   A build whose `--vars` hold a value that looks like a date (`YYYY-MM-DD`, with or without a time, or `YYYYMMDD`; also inside a list or mapping) registers what it **creates** as `build_quality = 'partial'`: `table` models, new or full-refreshed incremental tables, and views and routines with a new fingerprint. A run that only adds to an incremental table an environment already points at as complete leaves it `full`, and one that only adds to a `partial` table leaves it `partial` until `--full-refresh`. `dbt-virtual build --start` / `--end` are not detected. List here the vars that hold a date and are not a window (for example a run date written into an audit column). Not detected: a window given as a number (`days: 3`), by an environment variable or in `dbt_project.yml`; use `partial_build_vars` for those ([decision](../decisions/20261229_dates_in_vars_make_new_objects_partial.md)).
 
 ---
+
+### `interval_vars`
+- **Type**: mapping `{start: <var name>, end: <var name>}`
+- **Default**: unset (no days are recorded)
+- **Description**:
+  Names the two vars that carry an `interval` model's window, and turns on the record of days in `_intervals` ([interval tracking spec](../specs/20261229_interval_tracking.md), section 2). `end` is exclusive: `start: 2026-01-01, end: 2026-01-04` is three days. Days that have not ended are never recorded. A run that creates or replaces a table with neither var set records every day from the model's `start`; a later run on that table with neither set is refused, so give the vars a default in `dbt_project.yml`. Recording needs the `on-run-end` hook (`flush_registry`). Nothing reads the days yet; `dbt-virtual status` shows them. Below a model that dbt-virtual does not build, `interval` records nothing.
+
+```yaml
+vars:
+  dbt_virtual:
+    interval_vars: {start: backfill_start, end: backfill_end}
+```
 
 ### `meta.dbt_virtual.interval` (model config)
 - **Type**: `{column, start, lookback}`

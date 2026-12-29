@@ -28,7 +28,9 @@
     {%- set releases_rel = adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_releases') -%}
     {%- if releases_rel is not none and adapter.get_columns_in_relation is defined -%}
       {%- set column_names = adapter.get_columns_in_relation(releases_rel) | map(attribute='name') | map('lower') | list -%}
-      {%- if 'schema_key' not in column_names or 'build_quality' not in column_names or 'sealed_at' not in column_names -%}
+      {%- set intervals_rel = adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_intervals') -%}
+      {%- set interval_columns = adapter.get_columns_in_relation(intervals_rel) | map(attribute='name') | map('lower') | list if intervals_rel is not none else ['origin'] -%}
+      {%- if 'schema_key' not in column_names or 'build_quality' not in column_names or 'sealed_at' not in column_names or 'origin' not in interval_columns -%}
         {%- if model is defined and model and dbt_virtual.node_attr(model, 'resource_type', '') in ['model', 'snapshot', 'seed'] -%}
           {#- Inside a model's hooks dbt commits the transaction itself. (In an operation or an `on-run-end`
               hook `model` is the operation node, so it must be checked by resource type.) -#}
@@ -51,7 +53,9 @@
       Checks `require_cli_fingerprints`, then seeds incremental clones for the selected models. -#}
   {%- do dbt_virtual.assert_cli_fingerprints() -%}
   {%- do dbt_virtual.assert_shared_tables_safe() -%}
-  {{ return(dbt_virtual.seed_incremental_clones()) }}
+  {%- do dbt_virtual.seed_incremental_clones() -%}
+  {%- do dbt_virtual.prepare_intervals() -%}
+  {{ return('') }}
 {%- endmacro %}
 
 
@@ -403,6 +407,8 @@
         {#- dbt has already cached the schema listing; register the clone so the materialization
             and `is_incremental()` see it as an existing table. -#}
         {%- do adapter.cache_added(target_rel) -%}
+        {%- do dbt_virtual.inherit_intervals(node, source_rel, base_loc['schema'] if base_loc['cross'] else phys_schema,
+          base_loc['database'] if base_loc['cross'] else none, base_env) -%}
         {%- set cloned = true -%}
       {%- endif -%}
     {%- endif -%}
@@ -621,7 +627,7 @@
 
     {%- set start_ts = var('_dbt_virtual_start', '') -%}
     {%- set end_ts = var('_dbt_virtual_end', '') -%}
-    {%- if start_ts != '' and end_ts != '' %}
+    {%- if start_ts != '' and end_ts != '' and not dbt_virtual.records_days(model) %}
     INSERT INTO {{ dbt_virtual.registry_relation(phys_schema, '_intervals') }} (
       model_name,
       fingerprint,

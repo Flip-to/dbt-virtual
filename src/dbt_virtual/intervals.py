@@ -147,3 +147,22 @@ def fill_kinds(manifest: dict[str, Any], *, companion_state: Any = None) -> dict
     if problems:
         raise IntervalConfigError("\n".join(problems))
     return kinds
+
+
+def below_unmanaged(manifest: dict[str, Any], uid: str) -> bool:
+    """True when a model or snapshot above `uid` is not built by dbt-virtual, so `interval` records nothing."""
+    nodes = manifest.get("nodes") or {}
+    todo, seen = [uid], set()
+    while todo:
+        for parent_id in ((nodes.get(todo.pop()) or {}).get("depends_on") or {}).get("nodes") or []:
+            parent = nodes.get(parent_id)
+            if parent is None or parent_id in seen:
+                continue
+            seen.add(parent_id)
+            kind = parent.get("resource_type")
+            ephemeral = (parent.get("config") or {}).get("materialized") == "ephemeral"
+            if kind == "snapshot" or (kind == "model" and not ephemeral and not is_virtual_node(parent)):
+                return True
+            if kind == "model":
+                todo.append(parent_id)
+    return False

@@ -1,0 +1,122 @@
+"""Real dbt-duckdb: `_intervals` records which days an `interval` table holds (spec, section 2)."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+
+import pytest
+
+from tests.test_dbt_duckdb_regressions import PROJECT_YML, Project
+
+YML = PROJECT_YML.replace(
+    "    use_ctas_for_clone: true\n",
+    "    use_ctas_for_clone: true\n    interval_vars: {start: from_day, end: to_day}\n",
+)
+CONFIG = (
+    "{{ config(materialized='incremental', incremental_strategy='delete+insert', unique_key='day',\n"
+    "    pre_hook=['{{ dbt_virtual.check_run_lease() }}'],\n"
+    "    meta={'dbt_virtual': {'interval': {'column': 'day', 'start': '2026-01-01'%s}}}) }}\n"
+)
+DAYS = (
+    "select cast(range as date) as day from range(date '2026-01-01', date '2026-01-11', interval 1 day)\n"
+    "where range >= cast('{{ var('from_day', '2026-01-01') }}' as date)\n"
+    "  and range < cast('{{ var('to_day', '2026-01-11') }}' as date)\n"
+)
+PARENT = CONFIG % "" + DAYS
+CHILD = CONFIG % ", 'lookback': 2" + "select * from {{ ref('parent') }}\n" + DAYS.split("\n", 1)[1].replace("where range", "where day").replace("and range", "and day")
+
+
+def _window(start: str, end: str) -> tuple[str, str]:
+    return "--vars", json.dumps({"from_day": f"2026-01-{start}", "to_day": f"2026-01-{end}"})
+
+
+def _days(p: Project, model: str, env: str = "staging") -> list[tuple[str, str, str]]:
+    return [
+        (start[-2:], end[-2:], origin)
+        for start, end, origin in p.query(
+            "select i.start_ts, i.end_ts, i.origin from analytics_physical._intervals i "
+            "join analytics_physical._environments e using (physical_identifier) "
+            f"where e.environment = '{env}' and e.model_name = '{model}' "
+            "and i.origin not in ('tracked') order by i.start_ts"
+        )
+    ]
+
+
+def _run(p: Project, fps: dict, start: str = "", end: str = "", env: str = "staging", *args: str, **extra) -> None:
+    """A run with fixed fingerprints: one table whatever the window, as PR 7 of the spec will name them."""
+    window = {"from_day": f"2026-01-{start}", "to_day": f"2026-01-{end}"} if start else {}
+    dbt_vars = {"_dbt_virtual_env": env, "_dbt_virtual_fps": fps, **window, **extra}
+    p.dbt("run", "--target", env, "--vars", json.dumps(dbt_vars), *args)
+
+
+@pytest.fixture
+def project(tmp_path):
+    def make(models: dict[str, str]) -> Project:
+        return Project(tmp_path, models, project_yml=YML)
+
+    return make
+
+
+def test_days_of_each_window_are_recorded_and_a_full_refresh_starts_over(project) -> None:
+    p = project({"parent": PARENT})
+    fps = p.fingerprints("staging")
+    _run(p, fps, "01", "04")
+    assert _days(p, "parent") == [("01", "04", "built")]
+    _run(p, fps, "06", "08")
+    assert _days(p, "parent") == [("01", "04", "built"), ("06", "08", "built")]
+    # Rewriting some days replaces their record.
+    _run(p, fps, "03", "07")
+    assert _days(p, "parent") == [("01", "03", "built"), ("03", "07", "built"), ("07", "08", "built")]
+    _run(p, fps, "09", "10", "staging", "--full-refresh")
+    assert _days(p, "parent") == [("09", "10", "built")]
+
+
+def test_a_child_records_only_days_its_parent_held_with_the_lookback(project) -> None:
+    p = project({"parent": PARENT, "child": CHILD})
+    fps = p.fingerprints("staging")
+    _run(p, fps, "04", "08", "staging", "--select", "parent")
+    _run(p, fps, "01", "11", "staging", "--select", "child")
+    # Days 4 and 5 look back to days the parent lacks; days before the parent's start need nothing.
+    assert _days(p, "child") == [("06", "08", "built")]
+
+
+def test_empty_removes_the_days_it_writes_and_a_failed_run_records_none(project) -> None:
+    p = project({"parent": PARENT})
+    fps = p.fingerprints("staging")
+    _run(p, fps, "01", "06")
+    _run(p, fps, "02", "03", _dbt_virtual_partial=True)
+    assert _days(p, "parent") == [("01", "02", "built"), ("03", "06", "built")]
+    p.write_models({"parent": PARENT + "  and error('boom') is null\n"})
+    with pytest.raises(AssertionError):
+        _run(p, fps, "04", "05")
+    assert _days(p, "parent") == [("01", "02", "built"), ("03", "04", "built"), ("05", "06", "built")]
+
+
+def test_a_run_without_a_window_on_a_tracked_table_is_refused(tmp_path, capfd: pytest.CaptureFixture) -> None:
+    nodefault = CONFIG % "" + "select date '2026-01-02' as day\n"
+    p = Project(tmp_path, {"parent": nodefault}, project_yml=YML)
+    assert p.cli("build", "--env", "staging") == 0
+    assert [d[:1] for d in _days(p, "parent")] == [("01",)]
+    capfd.readouterr()
+    assert p.cli("build", "--env", "staging") != 0
+    assert "no window is set" in capfd.readouterr().out
+
+
+def test_a_clone_inherits_the_days_of_its_source(project) -> None:
+    p = project({"parent": PARENT})
+    _run(p, p.fingerprints("prod"), env="prod")
+    # A run without a window records every day from `start` that has ended.
+    today = datetime.now(timezone.utc).strftime("%d")
+    assert _days(p, "parent", "prod") == [("01", today, "built")]
+    p.write_models({"parent": PARENT + "  and true\n"})
+    _run(p, p.fingerprints("staging"), "05", "07")
+    assert _days(p, "parent") == [("01", "05", "inherited"), ("05", "07", "built"), ("07", today, "inherited")]
+
+
+def test_status_shows_the_days(project, tmp_path) -> None:
+    p = project({"parent": PARENT})
+    assert p.cli("build", "--env", "staging", *_window("01", "04")) == 0
+    assert p.cli("status", "--env", "staging", "--output", str(tmp_path / "s.json")) == 0
+    state = json.loads((tmp_path / "s.json").read_text("utf-8"))
+    assert state["intervals"] == {"parent": [{"start": "2026-01-01", "end": "2026-01-04", "origin": "built"}]}

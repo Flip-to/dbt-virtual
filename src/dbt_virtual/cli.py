@@ -25,7 +25,7 @@ from dbt_virtual.fingerprint import (
     set_virtual_materializations,
     write_fingerprints_file,
 )
-from dbt_virtual.intervals import IntervalConfigError, fill_kinds
+from dbt_virtual.intervals import INTERVAL, IntervalConfigError, below_unmanaged, fill_kinds
 from dbt_virtual.planner import (
     NodePlanAction,
     classify_plan_actions,
@@ -760,6 +760,8 @@ def cmd_plan(ns: argparse.Namespace) -> int:
     except IntervalConfigError as exc:
         raise SystemExit(f"dbt-virtual: {exc}") from exc
 
+    no_effect = {uid for uid, kind in kinds.items() if kind == INTERVAL and below_unmanaged(manifest, uid)}
+
     counts: dict[str, int] = {}
     for act in actions.values():
         counts[act.action] = counts.get(act.action, 0) + 1
@@ -776,6 +778,7 @@ def cmd_plan(ns: argparse.Namespace) -> int:
                 "reason": actions[uid].reason,
                 "base_fingerprint": actions[uid].base_fingerprint,
                 "fill_kind": kinds.get(uid),
+                "interval_has_no_effect": uid in no_effect,
             }
             for uid, fp in fps.items()
         ],
@@ -792,6 +795,7 @@ def cmd_plan(ns: argparse.Namespace) -> int:
                 f"  - [{act.action:<16}] {fp.name:<32} [{fp.materialized:<14}] "
                 f"fp={fp.fingerprint} -> {fp.physical_identifier} (upstreams={upstreams})"
                 + (f" fill={kinds[uid]}" if uid in kinds else "")
+                + (" (no effect: a model above it is not virtual)" if uid in no_effect else "")
             )
     return 0
 

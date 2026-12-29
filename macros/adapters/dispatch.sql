@@ -375,7 +375,10 @@
     physical_identifier STRING NOT NULL,
     start_ts STRING NOT NULL,
     end_ts STRING NOT NULL,
-    recorded_at TIMESTAMP NOT NULL
+    recorded_at TIMESTAMP NOT NULL,
+    origin STRING,
+    table_created_at STRING,
+    run_id STRING
   )
   CLUSTER BY model_name, fingerprint;
 {%- endmacro %}
@@ -427,7 +430,10 @@
     physical_identifier VARCHAR NOT NULL,
     start_ts VARCHAR NOT NULL,
     end_ts VARCHAR NOT NULL,
-    recorded_at TIMESTAMP NOT NULL
+    recorded_at TIMESTAMP NOT NULL,
+    origin VARCHAR,
+    table_created_at VARCHAR,
+    run_id VARCHAR
   );
 {%- endmacro %}
 
@@ -483,7 +489,10 @@
     physical_identifier VARCHAR,
     start_ts VARCHAR,
     end_ts VARCHAR,
-    recorded_at TIMESTAMP
+    recorded_at TIMESTAMP,
+    origin VARCHAR,
+    table_created_at VARCHAR,
+    run_id VARCHAR
   );
 {%- endmacro %}
 
@@ -497,6 +506,9 @@
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS schema_key STRING;
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_environments', database) }} ADD COLUMN IF NOT EXISTS build_quality STRING;
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS build_quality STRING;
+  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_intervals', database) }} ADD COLUMN IF NOT EXISTS origin STRING;
+  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_intervals', database) }} ADD COLUMN IF NOT EXISTS table_created_at STRING;
+  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_intervals', database) }} ADD COLUMN IF NOT EXISTS run_id STRING;
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS sealed_at TIMESTAMP
 {%- endmacro %}
 
@@ -505,6 +517,9 @@
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS schema_key VARCHAR;
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_environments', database) }} ADD COLUMN IF NOT EXISTS build_quality VARCHAR;
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS build_quality VARCHAR;
+  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_intervals', database) }} ADD COLUMN IF NOT EXISTS origin VARCHAR;
+  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_intervals', database) }} ADD COLUMN IF NOT EXISTS table_created_at VARCHAR;
+  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_intervals', database) }} ADD COLUMN IF NOT EXISTS run_id VARCHAR;
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS sealed_at TIMESTAMP
 {%- endmacro %}
 
