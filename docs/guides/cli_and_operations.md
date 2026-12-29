@@ -84,8 +84,8 @@ dbt-virtual dbt build --target staging --select state:modified+ --vars '{start_d
 dbt-virtual dbt --env pr_42 run --target ci          # --env sets _dbt_virtual_env
 ```
 
-- It compiles once with the same `--target` / `--vars` / `--profiles-dir` (never your selection), computes the fingerprints, and runs dbt with `_dbt_virtual_fps` merged into your `--vars` (your vars are kept; dbt-virtual's win on a clash). `--env NAME` and `--no-cache` go right after `dbt`; everything after is passed to dbt untouched.
-- `.dbt_virtual/fingerprints.json` is reused (no compile) while the project files, target, vars, profiles, `DBT_*` environment and the manifest checksum are unchanged. `--no-cache` forces a compile. Status lines go to stderr, so `dbt ls --output json` stays parseable on stdout.
+- It compiles once with the same `--target` / `--vars` / `--profiles-dir` and deferral options (`--defer`, `--state`, `--defer-state`), never your selection, computes the fingerprints, and runs dbt with `_dbt_virtual_fps` merged into your `--vars` (your vars are kept; dbt-virtual's win on a clash). `--env NAME` and `--no-cache` go right after `dbt`; everything after is passed to dbt untouched. `--favor-state` reaches dbt but not that compile, and prints a warning: with it, a model that reads its parent's columns while compiling can be named after other SQL than it runs.
+- `.dbt_virtual/fingerprints.json` is reused (no compile) while the project files, target, vars, profiles, deferral options and their state manifests, `DBT_*` environment and the manifest checksum are unchanged. `--no-cache` forces a compile. Status lines go to stderr, so `dbt ls --output json` stays parseable on stdout.
 - `deps`, `clean`, `init`, `debug` and `parse` run as-is. dbt's exit code is returned unchanged.
 - Docker / CI entrypoint: `ENTRYPOINT ["dbt-virtual", "dbt"]`, then `docker run image build --target prod`. Without the CLI, use the environment variable below.
 
