@@ -204,7 +204,7 @@ MICROBATCH = (
 EVENT_TIMES = ("--event-time-start", "2026-01-03", "--event-time-end", "2026-01-06")
 
 
-@pytest.mark.parametrize("existed", [False, True], ids=["new table", "gone table"])
+@pytest.mark.parametrize("existed", [False, True], ids=["new-table", "gone-table"])
 def test_a_microbatch_window_is_partial_also_after_a_retry(make_project, existed: bool) -> None:  # noqa: F811
     days = "{{ config(materialized='view', virtual_env=false, event_time='day') }}\n" + DAYS + "\n"
     # One batch fails while `stop` is 1.
