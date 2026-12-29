@@ -679,7 +679,8 @@ def test_an_interval_table_has_one_writer(tmp_path: Path, capfd: pytest.CaptureF
 
 def test_interval_days_are_recorded_and_inherited(tmp_path: Path) -> None:
     # Static partitions: the emulator does not run the script dbt writes for dynamic ones (`DECLARE`). `plan`
-    # refuses a fixed list, so this test runs dbt directly: what is under test is the record of days.
+    # refuses a fixed list, so this test runs dbt directly, with fixed fingerprints: what is under test is the
+    # record of days.
     events = (
         "{{ config(materialized='incremental', incremental_strategy='insert_overwrite',\n"
         "    partition_by={'field': 'day', 'data_type': 'date'}, partitions=[\"date '2026-01-09'\"],\n"
@@ -696,8 +697,8 @@ def test_interval_days_are_recorded_and_inherited(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    def run(env: str, window: dict) -> None:
-        dbt_vars = {"_dbt_virtual_env": env, "_dbt_virtual_fps": p.fingerprints(env), **window}
+    def run(env: str, fingerprint: str, window: dict) -> None:
+        dbt_vars = {"_dbt_virtual_env": env, "_dbt_virtual_fps": {"events": fingerprint}, **window}
         p.dbt("run", "--target", env, "--vars", json.dumps(dbt_vars))
 
     days = (
@@ -706,11 +707,10 @@ def test_interval_days_are_recorded_and_inherited(tmp_path: Path) -> None:
         "where e.environment = '{env}' and i.origin != 'tracked' order by i.start_ts"
     )
     try:
-        run("prod", {})
+        run("prod", "aaaaaaaaaaaa", {})
         ((start, today, origin),) = p.query(days.format(env="prod"))
         assert (start, origin) == ("2026-01-01", "built")
-        p.write_models({"events": events + "where true\n"})
-        run("staging", {"from_day": "2026-01-05", "to_day": "2026-01-07"})
+        run("staging", "bbbbbbbbbbbb", {"from_day": "2026-01-05", "to_day": "2026-01-07"})
         assert p.query(days.format(env="staging")) == [
             ("2026-01-01", "2026-01-05", "inherited"),
             ("2026-01-05", "2026-01-07", "built"),
