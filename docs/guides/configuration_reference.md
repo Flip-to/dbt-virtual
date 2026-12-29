@@ -128,6 +128,22 @@ Always set the keys you rely on: `vars` are not deep-merged, so a `vars.dbt_virt
 
 ---
 
+### `virtual_materializations`
+- **Type**: `list` of materialization names, no Jinja
+- **Default**: unset (every node with `virtual_env: true` is virtualized)
+- **What it does**:
+  Limits virtualization to the listed materializations, so a folder or project can carry `+virtual_env: true` while, for example, its views and routines deploy as usual:
+  ```yaml
+  vars:
+    dbt_virtual:
+      virtual_materializations: ["table", "incremental"]
+  ```
+  The macros (`is_virtual_node`) and the CLI read the same var. The CLI reads it from `--vars` or from the top-level `vars.dbt_virtual` of `dbt_project.yml`, not from a project-scoped `vars.<project>.dbt_virtual`. Anything but a list of literal names fails.
+
+  Limiting the list after releases exist leaves the excluded objects to dbt: `promote` and `rollback` neither deploy nor drop them, and forget their environment pointers, except that of a table whose environment object is still the view, which keeps `gc` off the physical table it reads. The check is only that the object is a view, so a model changed to a `view` keeps its old table protected too.
+
+---
+
 ### `ref_resolution`
 - **Type**: `string` (`"env_view"` | `"physical"` | `"hybrid"`)
 - **Default**: `"env_view"`

@@ -1,9 +1,10 @@
 ---
-status: open
+status: paid
 area: routing
 impact: medium
 effort: s
 bean: dbt-virtual-0041
+paid_by: Flip-to/dbt-virtual#45
 ---
 
 # `virtual_env` cannot be limited to table and incremental models
@@ -14,8 +15,12 @@ bean: dbt-virtual-0041
 `virtual_env` flag only. A folder-level `+virtual_env: true` also virtualizes the views, table functions,
 functions and procedures below it. There is no setting to name the materializations that take part.
 
-The code marker `TECH_DEBT(virtual_gate_not_per_materialization)` is not in place yet: the review that wrote this
-file was not allowed to change package code (2026-12-28). Add it at both `is_virtual_node` with the fix.
+Paid in #45 with `vars.dbt_virtual.virtual_materializations` and a parity test between the two
+`is_virtual_node`. The project build is covered with dbt-duckdb only: the BigQuery emulator test asked for below
+was not written.
+
+`dbt-virtual build` still builds virtual nodes only, so with the setting the excluded views and routines need their
+own `dbt build` step.
 
 ## Why it exists
 
