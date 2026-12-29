@@ -118,7 +118,7 @@ def test_a_hash_in_a_code_block_is_not_a_heading(repo: Path) -> None:
         "- ```bash\n  uv run pytest\n  ```",
         "~~~\n```\nuv run pytest\n~~~",
         "The regex `<!--` opens a comment.",
-        "<!-- a comment\nwith a ``` fence -->\nIt reads the days.",
+        "<!-- a comment\n```\nwith a fence -->\nIt reads the days.",
     ],
 )
 def test_markdown_that_must_not_hide_later_sections(text: str, repo: Path) -> None:
@@ -138,7 +138,7 @@ def test_an_unclosed_comment_hides_the_rest_as_on_github(repo: Path) -> None:
 
 def test_a_long_crafted_body_is_read_in_linear_time(repo: Path) -> None:
     start = time.perf_counter()
-    for line in ("# a" + " " * 60_000 + "x", "-" + " " * 60_000 + "x", "<!--" * 15_000):
+    for line in ("# a" + " " * 60_000 + "x", "-" + " " * 60_000 + "x", "<!--" * 15_000, "x" + "`" * 60_000 + "x"):
         check.body_problems(f"## Summary\n{line}\n", repo)
     assert time.perf_counter() - start < 5  # the first version took about 25 s on one of these lines
 
@@ -170,6 +170,13 @@ def test_ticket(text: str, ok: bool, repo: Path) -> None:
             "- **Breaking change:**\n  - `plan` needs a target\n  - `gc` too\n- **Fingerprints:** no\n- **Registry:** no\n- **Warehouse cost:** no",
             True,
         ),
+        ("1. Breaking changes: no\n2. Fingerprints: no\n- [x] Registry: no\n- **Warehouse cost** - none", True),
+        (
+            "- **Breaking change:**\n  - Fingerprints change for every model\n- **Fingerprints:** all\n- **Registry:** no\n- **Warehouse cost:** no",
+            True,
+        ),
+        ("- **Breaking change:**\n  - None.\n- **Fingerprints:**\n- **Registry:** no\n- **Warehouse cost:** no", False),
+        ("None: docs only\n- **Breaking change:**\n- **Fingerprints:**", True),
         ("### Breaking change\nno\n### Fingerprints\nno\n### Registry\nno\n### Warehouse cost\nno", True),
         ("- **Breaking change:** no\n- **Fingerprints:**\n- **Registry:** no\n- **Warehouse cost:** no", False),
         ("- Breaking change: no\n- Fingerprints: no\n- Registry: no\n- Warehouse cost: 0 bytes", True),
@@ -266,6 +273,8 @@ def test_hook_reads_a_body_of_several_lines(hook, checkout: Path) -> None:
         "GH_REPO=Flip-to/other gh pr create --title x",
         "cd ../other && gh pr create --title x",
         "cp new.md body.md && gh pr create --title x --body-file body.md",
+        "git show HEAD:n.md > body.md && gh pr create --title x --body-file body.md",
+        "git checkout other && gh pr create --title x",
         "ALLOW_PR_CREATE=1 gh pr create --title x",
         "$env:ALLOW_PR_CREATE=1; gh pr create --title x",
     ],

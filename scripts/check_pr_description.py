@@ -44,12 +44,16 @@ REQUIRED_SECTIONS = (
     "Test plan",
 )
 SIDE_EFFECT_FIELDS = ("Breaking change", "Fingerprints", "Registry", "Warehouse cost")
-SIDE_EFFECT_RE = re.compile(rf"^[^\w\n]*({'|'.join(SIDE_EFFECT_FIELDS)})\b", re.IGNORECASE | re.MULTILINE)
+# The field as a label: after any bullet, number or checkbox, and before a colon, a dash, a table bar or the line's end.
+SIDE_EFFECT_RE = re.compile(
+    rf"^[^\w\n]*(?:(?:\d+[.)]|\[[xX]\])[^\w\n]*)?({'|'.join(SIDE_EFFECT_FIELDS)})s?(?=[ *_`]*(?:[:|(\u2013\u2014-]|$))",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*)$")
 # An opening fence, also on a bullet line. "```x```" on one line is inline code, not a fence.
 FENCE_RE = re.compile(r"^\s*(?:(?:[-*+]|\d+[.)])\s+)*(`{3,}(?=[^`]*$)|~{3,})")
-CODE_OR_COMMENT_RE = re.compile(r"(`+).+?\1|<!--")
+CODE_OR_COMMENT_RE = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)|<!--")
 BULLET_RE = re.compile(r"^(?:[-*+]|\d+[.)])(?:\s|$)(?:\s*\[[ xX]\])?")
 LABEL_RE = re.compile(r"^[A-Z][\w ]*:$")
 # "None", "None: why", "None. Why", "None (why)", but not "None of the models ...".
@@ -143,10 +147,10 @@ def ticket_problems(text: str, repo: Path | None) -> list[str]:
 
 
 def side_effect_problems(text: str) -> list[str]:
-    reason = none_reason(content(text))
+    labels = list(SIDE_EFFECT_RE.finditer(text))
+    reason = none_reason(content(text[: labels[0].start()] if labels else text))
     if reason is not None:
         return [] if reason else ['## Side effects: None needs a reason ("None: <reason>")']
-    labels = list(SIDE_EFFECT_RE.finditer(text))
     answered = set()
     for i, m in enumerate(labels):  # an answer runs to the next label, so it can be a list or a paragraph
         end = labels[i + 1].start() if i + 1 < len(labels) else len(text)

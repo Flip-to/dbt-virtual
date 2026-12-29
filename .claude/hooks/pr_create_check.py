@@ -1,7 +1,7 @@
 """PreToolUse hook: stop `gh pr create` when the title or the body would fail the `PR description` check.
 
-Early feedback only; CI is the gate. It judges a line that is `gh pr create ...`, alone or after `git` commands, run
-from a checkout of this repository. It lets everything else pass: a body from a heredoc, a variable or a
+Early feedback only; CI is the gate. It judges a line that is `gh pr create ...`, alone or after a `git push`,
+`commit`, `add`, `fetch` or `status`, run from a checkout of this repository. It lets everything else pass: a body from a heredoc, a variable or a
 substitution, a file that is not there yet, a `cd` or a `cp` before it, any prefix such as `GH_REPO=...`. So
 `ALLOW_PR_CREATE=1 gh pr create ...` skips it. How to turn it on: docs/conventions/pull_requests.md.
 """
@@ -21,6 +21,7 @@ import check_pr_description as check
 
 UNREADABLE = re.compile(r"<<|[$`]")
 MARKER = Path("scripts", "check_pr_description.py")  # a checkout of this repository, worktrees included
+SAFE_GIT = (["add"], ["commit"], ["fetch"], ["push"], ["status"])
 SEPARATORS = set(";&|\n")
 
 
@@ -51,7 +52,7 @@ def create_args(command: str) -> list[str] | None:
     for words in commands:
         if words[:3] in (["gh", "pr", "create"], ["gh", "pr", "new"]):
             return words[3:]
-        if words and words[0] != "git":
+        if words and (words[0] != "git" or words[1:2] not in SAFE_GIT or any(">" in w for w in words)):
             return None  # it may change the folder, the repository or the body file
     return None
 

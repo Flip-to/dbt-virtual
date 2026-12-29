@@ -60,8 +60,8 @@ in this repository. To turn it on, add this to `.claude/settings.json` (everyone
 }
 ```
 
-It judges `gh pr create` alone or after `git` commands, and lets everything else through: a heredoc, a variable, a `cd`
-before it, another repository. To skip it, start the command with `ALLOW_PR_CREATE=1` (PowerShell:
+It judges `gh pr create` alone or after a `git push`, `commit`, `add`, `fetch` or `status`, and lets everything else
+through: a heredoc, a variable, a `cd` before it, another repository. To skip it, start the command with `ALLOW_PR_CREATE=1` (PowerShell:
 `$env:ALLOW_PR_CREATE=1;`). It does not look up the bean's file; CI does. It starts Python on every shell call: 0.45 s
 each on one Windows machine (measured on 2026-12-29).
 
