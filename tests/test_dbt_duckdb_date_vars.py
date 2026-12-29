@@ -94,7 +94,8 @@ def test_full_refresh_over_dates_and_listed_vars(make_project) -> None:  # noqa:
         encoding="utf-8",
     )
     _build(proj, "staging", "r2", WINDOW)
-    assert set(_quality(proj, "staging").values()) == {"full"}
+    # `events` is the table prod full-refreshed over the window above: appending to it does not complete it.
+    assert _quality(proj, "staging") == {"events": "partial", "totals": "full", "recent": "full"}
 
 
 def test_an_append_leaves_a_partial_table_partial(make_project) -> None:  # noqa: F811
