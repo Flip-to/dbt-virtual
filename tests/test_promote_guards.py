@@ -406,8 +406,24 @@ def test_cli_promote_options(tmp_path: Path) -> None:
     assert args["coverage_ignore_before"] == "2026-01-01"
 
 
-def test_cli_promote_audits_by_default_only_for_the_configured_base_environment(tmp_path: Path) -> None:
+def test_cli_promote_audits_by_default_for_the_base_and_for_listed_environments(tmp_path: Path) -> None:
     _manifest(tmp_path)
-    (tmp_path / "dbt_project.yml").write_text("name: p\nvars:\n  dbt_virtual:\n    base_environment: main\n", encoding="utf-8")
+    (tmp_path / "dbt_project.yml").write_text("name: p\nvars:\n  dbt_virtual:\n    base_environment: main\n    env_schemas:\n      live: analytics\n", encoding="utf-8")
     assert _operation_args(_promote_cli(tmp_path, "--skip-compile", "--to", "main"))["audit"] is True
-    assert _operation_args(_promote_cli(tmp_path, "--skip-compile", "--to", "prod"))["audit"] is False
+    assert _operation_args(_promote_cli(tmp_path, "--skip-compile", "--to", "live"))["audit"] is True
+    assert _operation_args(_promote_cli(tmp_path, "--skip-compile", "--to", "pr_9"))["audit"] is False
+    assert _operation_args(_promote_cli(tmp_path, "--skip-compile", "--to", "live", "--no-audit"))["audit"] is False
+    # Without `env_schemas` the macros list staging and prod.
+    (tmp_path / "dbt_project.yml").write_text("name: p\nvars:\n  dbt_virtual:\n    base_environment: staging\n", encoding="utf-8")
+    assert _operation_args(_promote_cli(tmp_path, "--skip-compile", "--to", "prod"))["audit"] is True
+
+
+def test_init_env_refuses_a_persistent_environment_with_objects() -> None:
+    """It promotes with no audit, lock or seal check: only an empty persistent environment may use it."""
+    for env, config in (("prod", {"base_environment": "staging"}), ("staging", {"base_environment": "staging"})):
+        harness = MacroTestHarness(vars_dict={"dbt_virtual": {"physical_schema": "phys", **config}})
+        harness.existing_relations.add(("test_proj", "phys", "_environments"))
+        harness.query_responses.append(FakeResult([("orders",)]))
+        with pytest.raises(RuntimeError, match=f"Refusing to repoint '{env}'"):
+            harness.call_macro("virtual_init_env", env=env)
+        assert not any(q.startswith("CREATE") for q in harness.executed_queries)

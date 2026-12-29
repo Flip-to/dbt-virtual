@@ -74,4 +74,4 @@ Canonical references (maintain DRY — consult these guides for full CLI flags a
    dbt-virtual gc --dry-run
    ```
    - `pr_123` is not in `env_schemas`, so it gets one schema, `<prod default schema>_pr_123`.
-   - `drop-env` refuses `base_environment`, `physical_schema`, and schemas of other listed environments.
+   - `drop-env` refuses `base_environment`, environments listed in `env_schemas` (unless `--allow-listed`), `physical_schema`, and schemas of other listed environments.

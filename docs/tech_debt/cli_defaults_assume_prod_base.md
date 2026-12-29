@@ -1,5 +1,6 @@
 ---
-status: open
+status: paid
+paid_by: Flip-to/dbt-virtual#48
 area: lifecycle
 impact: medium
 effort: s
@@ -14,8 +15,11 @@ bean: dbt-virtual-0041
 (`src/dbt_virtual/cli.py:1386`, `:1355`, `:1204`), whatever `base_environment` says. `run` also has no `--vars` and no
 `--target` (`cli.py:1197-1222`), which `plan` and `build` have.
 
-The code marker `TECH_DEBT(cli_defaults_assume_prod_base)` is not in place yet: the review that wrote this file
-changed no package code (2026-12-28).
+## Resolution (2026-12-28)
+
+`init-env --from` and `status --base-env` default to `base_environment`, `run --base-env` is ignored (it never had an
+effect), and `run` has `--vars` and `--target`. Tested on the BigQuery emulator:
+`test_a_persistent_staging_as_base_environment`. The rest of this file describes the code at `b17e1b2`.
 
 ## Why it exists
 

@@ -4,8 +4,8 @@
 
 Every subcommand accepts the global flag `--project-dir <path>` (default: current directory) before the subcommand name, e.g. `dbt-virtual --project-dir ./analytics plan --env staging`.
 
-!!! note "`--env` is also the dbt target for `plan` and `build`"
-    `plan` and `build` pass `--target <env>` to every dbt command they run, so `profiles.yml` needs an output with the environment's name (`staging`, `prod`, `pr_42`, ...). The other subcommands run `dbt run-operation` with your profile's default target. For a PR environment, write an output named after it in the CI job's `profiles.yml`.
+!!! note "`--env` is also the dbt target for `plan`, `build` and `run`"
+    `plan`, `build` and `run` pass `--target <env>` to every dbt command they run, so `profiles.yml` needs an output with the environment's name (`staging`, `prod`, `pr_42`, ...). The other subcommands run `dbt run-operation` with your profile's default target. For a PR environment, write an output named after it in the CI job's `profiles.yml`.
 
 ---
 
@@ -162,11 +162,13 @@ Executes zero-rebuild promotion from `--from` (`staging`) to `--to` (`prod`):
 1. Compiles the project for `--to` and passes the expected fingerprints to `virtual_promote` (see the guards below).
 2. Takes the lease lock on `--to` in `_locks` (skip with `--no-lock`); it is released when the promote finishes, is refused or fails (the CLI releases it after a failed run-operation, so a retry needs no `--no-lock`).
 3. **Refuses, before changing anything**, a release that is partial, unsealed or built from other code (guards below).
-4. Runs `virtual_audit` (row counts and, on BigQuery, partition coverage) when `--audit` is on; it is on by default when `--to` is the base environment.
+4. Runs `virtual_audit` (row counts and, on BigQuery, partition coverage) when `--audit` is on; it is on by default when `--to` is the base environment or is listed in `env_schemas`.
 5. Verifies all physical tables of the release exist in `physical_schema`.
 6. Skips objects whose fingerprint is already active in `--to` (partial promotion).
 7. Deploys **environment views first**, then **routines in DAG order** (each after the views and routines it reads; at equal depth UDFs, then table functions, then procedures), each into the target environment's schema for its custom schema.
 8. **Demotes** (`DROP VIEW` / `DROP FUNCTION` / ...) objects active in `--to` that are not in the release **and** are no longer virtual nodes in the project.
+
+With `physical_schemas_by_location`, every location is locked first, then steps 3 to 5 run in all of them before one changes, so a refusal in one location leaves the others as they were.
 
 **Promotion guards** (an incomplete table never reaches `--to`):
 
@@ -188,7 +190,7 @@ dbt-virtual promote \
 |---|---|---|
 | `--from` / `--to` | `staging` / `prod` | Source and target environments. |
 | `--release` | required | Release to promote. |
-| `--audit` / `--no-audit` | on when `--to` is the base environment | Run the `audit` gate first. |
+| `--audit` / `--no-audit` | on when `--to` is the base environment or listed in `env_schemas` | Run the `audit` gate first. |
 | `--max-row-drop-pct` | `100.0` | Row-drop threshold for `--audit`. |
 | `--no-coverage-check` / `--coverage-ignore-before` | off / unset | Coverage part of the audit (BigQuery). |
 | `--skip-fingerprint-check` | `False` | **Dangerous**: do not compare fingerprints with the code of `--to`. A windowed, `--empty` or other-branch build can then be promoted. |
@@ -235,7 +237,9 @@ dbt-virtual init-env --env pr_42 --from prod
 dbt-virtual drop-env --env pr_42
 ```
 
-`drop-env` drops every schema the environment used (one per custom schema for a mapped environment) with `CASCADE`, and refuses to run when the environment is `base_environment` or when one of those schemas is `physical_schema` or belongs to another environment listed in `env_schemas`. Physical tables are never dropped; `gc` handles them.
+`init-env` refuses `base_environment` and an environment listed in `env_schemas` once it has objects: it promotes with no audit, lock or seal check, so use `promote` there.
+
+`drop-env` drops every schema the environment used (one per custom schema for a mapped environment) with `CASCADE`, and refuses to run when the environment is `base_environment`, when it is listed in `env_schemas` (a persistent environment; `--allow-listed` overrides), or when one of those schemas is `physical_schema` or belongs to another environment listed in `env_schemas`. Physical tables are never dropped; `gc` handles them.
 
 ---
 
@@ -266,7 +270,7 @@ dbt-virtual adopt --env prod --release v_initial_adopt [--keep-existing-table] [
 Every lifecycle operation can also be called directly via `dbt run-operation` without the Python CLI:
 
 ```bash
-# Promote (the macro takes the lock only when asked: lock: true, lock_owner: <name>)
+# Promote (the macro audits and takes the lock only when asked: audit: true, lock: true, lock_owner: <name>)
 dbt run-operation virtual_promote --args '{from_env: staging, to_env: prod, release_id: v1, audit: true, lock: true}'
 
 # Audit

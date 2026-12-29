@@ -169,7 +169,6 @@ def run_snowflake_emulator_e2e(endpoint: str) -> None:
                 "env_schemas": {
                     "staging": "analytics_staging",
                     "prod": "analytics",
-                    "pr_42": "analytics_pr_42",
                 },
             },
             "_dbt_virtual_release": "v1",
@@ -352,7 +351,6 @@ def run_postgres_e2e(dsn: str) -> None:
                     "env_schemas": {
                         "staging": "analytics_staging",
                         "prod": "analytics",
-                        "pr_42": "analytics_pr_42",
                     },
                 },
                 "_dbt_virtual_release": "v1",

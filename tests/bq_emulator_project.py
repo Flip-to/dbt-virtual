@@ -61,8 +61,10 @@ class BqProject:
         models: dict[str, str],
         extra_targets: tuple[str, ...] = ("pr_1",),
         prod_datasets: dict[str, str] | None = None,
+        base_environment: str = "prod",
     ) -> None:
-        """`prod_datasets` maps each custom schema of prod to a dataset suffix (`default` is the
+        """`extra_targets` are ephemeral: not in `env_schemas`, so they get `<base dataset>_<env>`.
+        `prod_datasets` maps each custom schema of prod to a dataset suffix (`default` is the
         dbt target schema); by default prod is one dataset."""
         tag = uuid.uuid4().hex[:8]
         self.tag = tag
@@ -70,7 +72,7 @@ class BqProject:
         self.raw = f"p{tag}_raw"
         self.schemas = {"staging": f"p{tag}_staging", "prod": f"p{tag}_prod"}
         for t in extra_targets:
-            self.schemas[t] = f"p{tag}_{t}"
+            self.schemas[t] = f"{self.schemas[base_environment]}_{t}"
         self.dir = root / "proj"
         (self.dir / "models").mkdir(parents=True)
         (self.dir / "macros").mkdir()
@@ -81,9 +83,7 @@ class BqProject:
         (self.dir / "packages.yml").write_text(
             f'packages:\n  - local: "{pkg_dir.as_posix()}"\n', encoding="utf-8"
         )
-        env_schemas = "".join(
-            f'      {k}: "{v}"\n' for k, v in self.schemas.items() if k != "prod"
-        )
+        env_schemas = f'      staging: "{self.schemas["staging"]}"\n'
         if prod_datasets:
             env_schemas += "      prod:\n" + "".join(
                 f'        {key}: "p{tag}_{suffix}"\n' for key, suffix in prod_datasets.items()
@@ -103,7 +103,7 @@ class BqProject:
             "  dbt_virtual:\n"
             f'    physical_schema: "{self.physical}"\n'
             "    environment: \"{{ var('_dbt_virtual_env', target.name) }}\"\n"
-            '    base_environment: "prod"\n'
+            f'    base_environment: "{base_environment}"\n'
             "    env_schemas:\n"
             f"{env_schemas}"
             "models:\n"
