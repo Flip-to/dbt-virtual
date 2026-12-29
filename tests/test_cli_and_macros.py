@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import jinja2
+import pytest
 
 from dbt_virtual.cli import _load_state_file, main
 from dbt_virtual.fingerprint import compute_manifest_fingerprints
@@ -736,7 +738,7 @@ def test_jinja_sql_macros_parse_cleanly() -> None:
 def test_cli_build_seeds_incremental_clones_in_the_build_run_start_hook(tmp_path: Path) -> None:
     """dbt's incremental materialization loads `existing_relation` before model pre-hooks run, so
     SEED_INCREMENTAL clones must exist before the models run: `dbt_virtual.run_start()` (the
-    package's on-run-start hook) clones the models the CLI passes in `_dbt_virtual_seed`."""
+    package's on-run-start hook) seeds the selected ones because the CLI sets `_dbt_virtual_seeded`."""
     manifest = _sample_manifest()
     target_dir = tmp_path / "target"
     target_dir.mkdir(parents=True)
@@ -764,9 +766,7 @@ def test_cli_build_seeds_incremental_clones_in_the_build_run_start_hook(tmp_path
     assert [cmd[0] for cmd in recorded_cmds] == ["build"]
     build_cmd = recorded_cmds[0]
     assert build_cmd[build_cmd.index("--target") + 1] == "staging"
-    assert json.loads(build_cmd[build_cmd.index("--vars") + 1])["_dbt_virtual_seed"] == [
-        "orders_metrics"
-    ]
+    assert json.loads(build_cmd[build_cmd.index("--vars") + 1])["_dbt_virtual_seeded"] == []
 
 
 def test_cli_build_target_vars_and_defer_are_separate_from_env(tmp_path: Path) -> None:
@@ -785,13 +785,16 @@ def test_cli_build_target_vars_and_defer_are_separate_from_env(tmp_path: Path) -
             [
                 "--project-dir", str(tmp_path), "build", "--env", "pr_42", "--target", "ci",
                 "--vars", json.dumps({"enable_prod_hooks": False, "_dbt_virtual_env": "spoofed"}),
-                "--defer", "--state", "/tmp/prodstate", "--skip-compile",
+                "--defer", "--state", "/tmp/prodstate", "--defer-state", "/tmp/deferstate", "--skip-compile",
+                "--indirect-selection", "cautious", "--fail-fast",
             ]
         )
     assert rc == 0
     build_cmd = next(cmd for cmd in recorded if cmd[0] == "build")
     assert build_cmd[build_cmd.index("--target") + 1] == "ci"
     assert "--defer" in build_cmd and build_cmd[build_cmd.index("--state") + 1] == "/tmp/prodstate"
+    assert build_cmd[build_cmd.index("--defer-state") + 1] == "/tmp/deferstate"
+    assert build_cmd[build_cmd.index("--indirect-selection") + 1] == "cautious" and "--fail-fast" in build_cmd
     build_vars = json.loads(build_cmd[build_cmd.index("--vars") + 1])
     assert build_vars["enable_prod_hooks"] is False
     # dbt-virtual's own vars cannot be overridden by --vars.
@@ -810,3 +813,19 @@ def test_cli_operations_pass_the_requested_target(tmp_path: Path) -> None:
         assert main(["--project-dir", str(tmp_path), "gc", "--dry-run", "--target", "ci"]) == 0
         assert main(["--project-dir", str(tmp_path), "drop-env", "--env", "pr_1", "--target", "ci"]) == 0
     assert all(cmd[cmd.index("--target") + 1] == "ci" for cmd in recorded)
+
+
+@pytest.mark.parametrize("command", [["status", "--output", "state.json"], ["diff-data"]], ids=["status", "diff-data"])
+def test_commands_that_capture_output_find_dbt_without_path_and_keep_the_target(
+    tmp_path: Path, command: list[str]
+) -> None:
+    """`status --output` ran on the profile's default target, whatever `--target` said."""
+    done = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="")
+    with (
+        patch("dbt_virtual.cli.shutil.which", return_value=None),
+        patch("dbt_virtual.cli.subprocess.run", return_value=done) as run,
+    ):
+        assert main(["--project-dir", str(tmp_path), *command, "--target", "ci"]) == 1
+    called = run.call_args.args[0]
+    assert called[:3] == [sys.executable, "-m", "dbt.cli.main"]
+    assert called[called.index("--target") + 1] == "ci"

@@ -9,9 +9,11 @@ d) the audit compares BigQuery partitions of the candidate with the current targ
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from unittest.mock import patch
 
+import duckdb
 import pytest
 
 from dbt_virtual.cli import main
@@ -141,19 +143,27 @@ def test_export_state_lists_partial_physical_tables_by_latest_registration() -> 
         [
             FakeResult([]),  # env pointers
             FakeResult([]),  # existing tables
-            FakeResult([]),  # registered tables
-            FakeResult(
-                [
-                    ("analytics_physical.orders__fp1", "partial", "t1"),
-                    ("analytics_physical.events__fp2", "partial", "t1"),
-                    ("analytics_physical.events__fp2", "full", "t2"),  # rebuilt in full later
-                ]
+            FakeResult(  # the latest registration of each table
+                [("analytics_physical.orders__fp1", "partial"), ("analytics_physical.events__fp2", "full")]
             ),
         ]
     )
     harness.call_macro("virtual_export_state", env="staging", base_env="prod")
     state = json.loads(next(m for m in harness.logs if "DBT_VIRTUAL_STATE_JSON:" in m).split(":", 1)[1])
     assert state["partial_physical_tables"] == ["orders__fp1"]
+    assert state["registered_physical_tables"] == ["events__fp2", "orders__fp1"]
+    # A table rebuilt in full after a partial build counts as full.
+    con = duckdb.connect()
+    con.execute("create schema analytics_physical")
+    for registry, ts in (("_environments", "updated_at"), ("_releases", "created_at")):
+        con.execute(
+            f"create table analytics_physical.{registry}"
+            f"(physical_identifier text, build_quality text, resource_type text, {ts} timestamp)"
+        )
+    con.execute("insert into analytics_physical._releases values ('p.e', 'partial', 'model', '2026-01-01')")
+    con.execute("insert into analytics_physical._environments values ('p.e', 'full', 'model', '2026-01-02')")
+    query = next(q for q in harness.executed_queries if "ROW_NUMBER" in q)
+    assert con.execute(re.sub(r"`[^`]*`\.`|`", "", query)).fetchall() == [("p.e", "full")]
 
 
 def _node(name: str, sql: str) -> dict:
@@ -396,8 +406,24 @@ def test_cli_promote_options(tmp_path: Path) -> None:
     assert args["coverage_ignore_before"] == "2026-01-01"
 
 
-def test_cli_promote_audits_by_default_only_for_the_configured_base_environment(tmp_path: Path) -> None:
+def test_cli_promote_audits_by_default_for_the_base_and_for_listed_environments(tmp_path: Path) -> None:
     _manifest(tmp_path)
-    (tmp_path / "dbt_project.yml").write_text("name: p\nvars:\n  dbt_virtual:\n    base_environment: main\n", encoding="utf-8")
+    (tmp_path / "dbt_project.yml").write_text("name: p\nvars:\n  dbt_virtual:\n    base_environment: main\n    env_schemas:\n      live: analytics\n", encoding="utf-8")
     assert _operation_args(_promote_cli(tmp_path, "--skip-compile", "--to", "main"))["audit"] is True
-    assert _operation_args(_promote_cli(tmp_path, "--skip-compile", "--to", "prod"))["audit"] is False
+    assert _operation_args(_promote_cli(tmp_path, "--skip-compile", "--to", "live"))["audit"] is True
+    assert _operation_args(_promote_cli(tmp_path, "--skip-compile", "--to", "pr_9"))["audit"] is False
+    assert _operation_args(_promote_cli(tmp_path, "--skip-compile", "--to", "live", "--no-audit"))["audit"] is False
+    # Without `env_schemas` the macros list staging and prod.
+    (tmp_path / "dbt_project.yml").write_text("name: p\nvars:\n  dbt_virtual:\n    base_environment: staging\n", encoding="utf-8")
+    assert _operation_args(_promote_cli(tmp_path, "--skip-compile", "--to", "prod"))["audit"] is True
+
+
+def test_init_env_refuses_a_persistent_environment_with_objects() -> None:
+    """It promotes with no audit, lock or seal check: only an empty persistent environment may use it."""
+    for env, config in (("prod", {"base_environment": "staging"}), ("staging", {"base_environment": "staging"})):
+        harness = MacroTestHarness(vars_dict={"dbt_virtual": {"physical_schema": "phys", **config}})
+        harness.existing_relations.add(("test_proj", "phys", "_environments"))
+        harness.query_responses.append(FakeResult([("orders",)]))
+        with pytest.raises(RuntimeError, match=f"Refusing to repoint '{env}'"):
+            harness.call_macro("virtual_init_env", env=env)
+        assert not any(q.startswith("CREATE") for q in harness.executed_queries)

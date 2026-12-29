@@ -61,6 +61,7 @@
     Configurable ref() resolution for virtualized models (see docs/specs/20261027_routing_ref_modes_and_clone_seeding.md):
     - Mode A ('env_view', default): resolves virtualized table models to <env_schema>.<model_name>
       so downstream views & TVFs read the virtual environment view and swap instantaneously on promote/rollback.
+      A parent deferred with `--defer` can resolve elsewhere, see `deferred_parent_relation`.
     - Mode B ('physical'): resolves directly to <physical_schema>.<model_name>__<fp>.
     - Mode C ('hybrid'): physical tables bind to <physical_schema>.<model_name>__<fp>, routines/views bind to <env_schema>.<model_name>.
   -#}
@@ -125,7 +126,12 @@
   {%- endif -%}
   {%- if raw_rel.schema in phys_schemas and virtual_relation.valid -%}
     {%- set logical_name = virtual_relation.logical_name -%}
-    {%- set ref_env_schema = dbt_virtual.env_schema_for(none, dbt_virtual.node_schema_key(dbt_virtual.virtual_node_by_name(logical_name))) -%}
+    {%- set ref_node = dbt_virtual.virtual_node_by_name(logical_name) -%}
+    {%- set ref_env_schema = dbt_virtual.env_schema_for(none, dbt_virtual.node_schema_key(ref_node)) -%}
+    {%- set deferred_rel = dbt_virtual.deferred_parent_relation(ref_node, raw_rel, logical_name) -%}
+    {%- if deferred_rel is not none -%}
+      {{ return(deferred_rel) }}
+    {%- endif -%}
     {%- if mode == 'env_view' -%}
       {{ return(api.Relation.create(
         database=raw_rel.database,
@@ -148,4 +154,93 @@
   {%- endif -%}
 
   {{ return(raw_rel) }}
+{%- endmacro %}
+
+
+{% macro deferred_parent_relation(ref_node, raw_rel, logical_name) -%}
+  {#- DECISION(deferred_parents_read_from_finished_tables)
+      With `--defer`, where to read a virtual parent that this run does not build; none means "resolve it as
+      usual", i.e. through this environment's view.
+      `raw_rel` is the shared physical table of the version this project compiles to, when that table exists.
+      Otherwise it is the table the `--state` manifest names, which can be an older version. dbt only looks
+      whether the table exists, so this macro adds two checks:
+      - this environment's view is used only when it points at that table: it may still show an older version;
+      - a table that no finished full build registered (being filled, left over, or `partial`) is not read, unless
+        this environment's own view shows it. The relation of the `--state` manifest is used instead, or the model
+        stops with an error.
+      `env_placeholders_sql` maps what this returns back to the environment's view in promotable DDL. -#}
+  {%- if ref_node is none or invocation_args_dict is not defined or not invocation_args_dict.get('defer') -%}
+    {{ return(none) }}
+  {%- endif -%}
+  {#- `dbt compile` builds nothing, although every model is in its `selected_resources`. -#}
+  {%- set compiling = flags.WHICH is defined and flags.WHICH == 'compile' -%}
+  {%- if not compiling and (
+    not selected_resources
+    or dbt_virtual.node_attr(ref_node, 'unique_id') in selected_resources
+    or logical_name in var('_dbt_virtual_reuse', {})
+  ) -%}
+    {{ return(none) }}
+  {%- endif -%}
+  {%- if (raw_rel.database | string | lower) != (dbt_virtual.active_database() | string | lower) -%}
+    {#- Another project's table, named by the `--state` manifest: its registry is not ours to read. -#}
+    {{ return(raw_rel) }}
+  {%- endif -%}
+
+  {%- set registry = dbt_virtual.deferral_registry(raw_rel.schema) -%}
+  {%- if registry['pointers'].get(logical_name) == raw_rel.identifier -%}
+    {{ return(none) }}
+  {%- endif -%}
+  {#- TECH_DEBT(deferred_view_parent_unprotected_from_gc) -#}
+  {%- if raw_rel.identifier in registry['quality'] and registry['quality'][raw_rel.identifier] != 'partial' -%}
+    {{ return(raw_rel) }}
+  {%- endif -%}
+
+  {%- set state_rel = dbt_virtual.node_attr(ref_node, 'defer_relation', none) -%}
+  {%- if state_rel and (
+    (state_rel['database'] | string | lower) != (raw_rel.database | string | lower)
+    or state_rel['schema'] != raw_rel.schema
+    or state_rel['alias'] == logical_name
+    or registry['quality'].get(state_rel['alias'], 'partial') != 'partial'
+  ) -%}
+    {#- A versioned table in this registry's schema gets the same check as `raw_rel`. -#}
+    {{ return(api.Relation.create(database=state_rel['database'], schema=state_rel['schema'], identifier=state_rel['alias'])) }}
+  {%- endif -%}
+  {%- if compiling -%}
+    {#- The build may select this parent, or its table may be ready by then. -#}
+    {{ return(none) }}
+  {%- endif -%}
+  {{ exceptions.raise_compiler_error(
+    "dbt-virtual: cannot defer ref('" ~ logical_name ~ "'): no finished full build registered " ~ raw_rel
+    ~ ", and --state names no other table for it. Another build may still be filling it. Select '" ~ logical_name
+    ~ "' too, or retry once that build is done."
+  ) }}
+{%- endmacro %}
+
+
+{% macro deferral_registry(phys_schema) -%}
+  {#- `quality`: {physical table: latest build_quality} of the registered tables. `pointers`: {model: physical
+      table} of this environment. A query per ref() would be a BigQuery job each, so the result is kept in `graph`,
+      which dbt passes to every node. That is only a cache: where dbt does not share it, or when threads start
+      together, the same rows are read again. -#}
+  {%- set cache_key = '_dbt_virtual_deferral_' ~ phys_schema -%}
+  {%- if cache_key in graph -%}
+    {{ return(graph[cache_key]) }}
+  {%- endif -%}
+  {%- set registry = {'quality': {}, 'pointers': {}} -%}
+  {%- set env_rel = adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_environments') -%}
+  {%- if env_rel is not none -%}
+    {%- do registry.update({'quality': dbt_virtual.physical_table_quality(phys_schema)}) -%}
+    {%- set env_name = dbt_virtual.get_current_env() -%}
+    {%- set rows = run_query(
+      "SELECT model_name, physical_identifier FROM " ~ dbt_virtual.registry_relation(phys_schema, '_environments')
+      ~ " WHERE environment = '" ~ env_name ~ "' AND resource_type = 'model'"
+    ) -%}
+    {%- if rows -%}
+      {%- for row in rows.rows -%}
+        {%- do registry['pointers'].update({row[0]: row[1].split('.')[-1]}) -%}
+      {%- endfor -%}
+    {%- endif -%}
+  {%- endif -%}
+  {%- do graph.update({cache_key: registry}) -%}
+  {{ return(registry) }}
 {%- endmacro %}

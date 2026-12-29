@@ -1,5 +1,6 @@
 ---
-status: open
+status: paid
+paid_by: Flip-to/dbt-virtual#47
 area: routing
 impact: medium
 effort: m
@@ -14,9 +15,20 @@ bean: dbt-virtual-0041
 relation is the shared physical table `<model>__<fp>`, so as soon as any environment has built it, dbt stops
 deferring. `virtual_ref` then routes the ref to this environment's view, which nobody created.
 
-The code marker `TECH_DEBT(defer_blocked_by_other_env_table)` is not in place yet: the review that wrote this file
-was not allowed to change package code (2026-12-28). Add it at `virtual_ref` in
-`macros/routing/virtual_routing.sql` with the fix.
+## Resolution (2026-12-28)
+
+Under `--defer`, a parent that is not selected is read (`deferred_parent_relation`,
+`macros/routing/virtual_routing.sql`):
+
+1. through this environment's view, when it points at the table dbt resolved;
+2. else from that shared physical table, when a finished full build registered it;
+3. else from the relation the `--state` manifest names, or the model stops with an error when there is none.
+
+The table dbt resolves is the version this project compiles to when some environment built it, and otherwise the one
+the state names, which can be older. Both orders are tested with real dbt on DuckDB
+(`tests/test_dbt_duckdb_defer.py`) and on the BigQuery emulator
+(`test_defer_with_state_selectors_and_a_parent_another_environment_built`). One limit stays open:
+`deferred_view_parent_unprotected_from_gc.md`. The rest of this file describes the code at `b17e1b2`.
 
 ## Why it exists
 

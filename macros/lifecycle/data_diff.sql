@@ -473,7 +473,7 @@
 {%- endmacro %}
 
 
-{% macro virtual_data_diff(from_env='staging', to_env='prod', release_id='', models=none, threshold=10000, branching=16, max_depth=8, sample_limit=10, exclude_columns=none, where='', window_days=none, max_mismatch_pct=none, source_database='', source_schema='') -%}
+{% macro virtual_data_diff(from_env='staging', to_env='prod', release_id='', models=none, threshold=10000, branching=16, max_depth=8, sample_limit=10, exclude_columns=none, where='', window_days=none, max_mismatch_pct=none, source_database='', source_schema='', location=none) -%}
   {#-
     Row-level diff of the candidate (`release_id`, else `from_env`) against `to_env`, per model.
     Fails (after logging the JSON summary) when a model's mismatch percentage exceeds
@@ -481,9 +481,10 @@
     With `physical_locations` each side is read from its own location: the candidate from
     `from_env`'s (or `source_database` / `source_schema`, as `promote` passes for a release that
     is not cloned yet) and `to_env` from its own. DECISION(cross_project_promote_by_clone).
+    `location` picks the registry of one location of `physical_schemas_by_location` (`promote` passes it).
   -#}
   {%- set cfg = dbt_virtual.get_config() -%}
-  {%- set phys_schema = cfg.get('physical_schema') -%}
+  {%- set phys_schema = dbt_virtual.physical_schema_for(location) -%}
   {%- set cand_loc = dbt_virtual.registry_location_for(from_env, phys_schema, source_database, source_schema) -%}
   {%- set base_loc = dbt_virtual.registry_location_for(to_env, phys_schema) -%}
   {%- set wanted = dbt_virtual.diff_as_list(models) -%}

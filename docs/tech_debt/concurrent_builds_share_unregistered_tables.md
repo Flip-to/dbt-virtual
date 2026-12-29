@@ -1,5 +1,6 @@
 ---
-status: open
+status: paid
+paid_by: Flip-to/dbt-virtual#46
 area: lifecycle
 impact: high
 effort: m
@@ -16,8 +17,12 @@ rows are written by `flush_registry` in on-run-end (batched mode, the default), 
 still filling looks exactly like a leftover. `dbt-virtual build` takes no lock, and the lease in `_locks` is
 per environment, so two environments never exclude each other.
 
-The code marker `TECH_DEBT(concurrent_builds_share_unregistered_tables)` is not in place yet: the review that
-wrote this file was not allowed to change package code (2026-12-28). Add it at `hooks.sql:303` with the fix.
+## Resolution (2026-12-28)
+
+Paid by a lease per physical table, `docs/decisions/20261228_build_leases_per_physical_table.md`; proven by
+`test_two_overlapping_builds_never_drop_each_others_table` in `tests/test_dbt_bigquery_emulator_e2e.py`. Still not
+covered: `--full-refresh`, `table` models and two builds of one environment at once. The rest of this file, line
+numbers included, describes the code at `b17e1b2`.
 
 ## Why it exists
 

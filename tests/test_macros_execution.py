@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import jinja2
+import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -76,6 +77,10 @@ class MacroTestHarness:
         self.model: dict[str, Any] = {}
         self.this: FakeRelation | None = None
         self.ref_relations: dict[str, FakeRelation] = {}
+        # Extra context variables for one test (e.g. `selected_resources`, unset outside a run).
+        self.context_extras: dict[str, Any] = {}
+        # Python stand-ins for package macros, by name.
+        self.macro_overrides: dict[str, Any] = {}
         # Extra adapter methods for one test (e.g. BigQuery-only `is_replaceable`).
         self.adapter_extras: dict[str, Any] = {}
         # Optional live warehouse (e.g. the BigQuery emulator E2E): `query_executor(sql)` returns
@@ -108,6 +113,7 @@ class MacroTestHarness:
             REPO / "macros" / "routing" / "locations.sql",
             REPO / "macros" / "adapters" / "dispatch.sql",
             REPO / "macros" / "lifecycle" / "hooks.sql",
+            REPO / "macros" / "lifecycle" / "build_leases.sql",
             REPO / "macros" / "lifecycle" / "registry_batch.sql",
             REPO / "macros" / "lifecycle" / "guards.sql",
             REPO / "macros" / "lifecycle" / "operations.sql",
@@ -155,6 +161,11 @@ class MacroTestHarness:
             if self.query_executor is not None:
                 rows, column_names = self.query_executor(sql)
                 return FakeResult(rows, column_names)
+            if "table:" in sql and "SELECT environment, owner, expires_at" in sql:
+                # Build leases: nobody else holds one, so every key asked for is this environment's.
+                env = self.vars_dict.get("dbt_virtual", {}).get("environment") or self.target["name"]
+                keys = re.findall(r"'(table:[^']+)'", sql)
+                return FakeResult([(k, f"env:{env}", "later") for k in keys], ["environment", "owner", "expires_at"])
             if self.query_responses:
                 return self.query_responses.pop(0)
             # Routine existence checks see routines whose CREATE statement already ran, like a warehouse.
@@ -186,9 +197,11 @@ class MacroTestHarness:
         ns_dict: dict[str, Any] = {}
         mod_ref: list[Any] = []
 
+        harness_overrides = self.macro_overrides
+
         class NamespaceProxy:
             def __getattr__(self, item: str) -> Any:
-                fn = getattr(mod_ref[0], item)
+                fn = harness_overrides.get(item) or getattr(mod_ref[0], item)
 
                 def _wrapped(*a: Any, **kw: Any) -> Any:
                     try:
@@ -298,6 +311,7 @@ class MacroTestHarness:
                 return ""
 
             ctx["statement"] = _statement
+        ctx.update(self.context_extras)
         ctx["dbt_virtual"] = NamespaceProxy()
         tmpl = self.env.from_string(src, globals=ctx)
         mod = tmpl.make_module(ctx)
@@ -542,7 +556,7 @@ def test_seed_incremental_clones_seeds_before_materialization() -> None:
     assert "ADD COLUMN IF NOT EXISTS discount_amount NUMERIC" in executed
     assert "ADD COLUMN IF NOT EXISTS coupon_code STRING" in executed
     # The clone is registered in dbt's relation cache so the materialization treats it as existing.
-    assert [str(r) for r in harness.cache_added_relations] == [
+    assert [str(r) for r in harness.cache_added_relations if r.identifier != "_locks"] == [
         "`test_proj`.`analytics_physical`.`orders_metrics__newfp123456`"
     ]
 
@@ -739,7 +753,6 @@ def test_virtual_promote_rollback_init_drop_and_gc_operations() -> None:
                 "env_schemas": {
                     "staging": "analytics_staging",
                     "prod": "analytics",
-                    "pr_42": "analytics_pr_42",
                 },
             }
         }
@@ -1187,11 +1200,27 @@ def test_get_config_renders_jinja_nested_in_the_vars_mapping() -> None:
     assert harness.call_macro("get_env_schema", "staging") == "stg_staging"
 
 
+def test_drop_env_refuses_an_environment_listed_in_env_schemas() -> None:
+    """With `base_environment: staging`, prod is only a listed environment: it must not be droppable."""
+    harness = _bq_harness()
+    harness.vars_dict["dbt_virtual"]["base_environment"] = "staging"
+    harness.vars_dict["dbt_virtual"]["env_schemas"] = {"staging": "analytics_staging", "prod": "analytics"}
+    try:
+        harness.call_macro("virtual_drop_env", env="prod")
+    except RuntimeError as exc:
+        assert "listed in vars.dbt_virtual.env_schemas" in str(exc) and "--allow-listed" in str(exc)
+    else:
+        raise AssertionError("drop-env must refuse a listed environment")
+    assert not any("DROP SCHEMA" in q or "DELETE FROM" in q for q in harness.executed_queries)
+    harness.call_macro("virtual_drop_env", env="prod", allow_listed=True)
+    assert any("DROP SCHEMA" in q and "`analytics`" in q for q in harness.executed_queries)
+
+
 def test_drop_env_refuses_schemas_of_other_environments() -> None:
     harness = _bq_harness()
     harness.vars_dict["dbt_virtual"]["env_schemas"]["oops"] = "analytics_physical"
     try:
-        harness.call_macro("virtual_drop_env", env="oops")
+        harness.call_macro("virtual_drop_env", env="oops", allow_listed=True)
     except RuntimeError as exc:
         assert "Refusing to drop schema 'analytics_physical'" in str(exc)
     else:
@@ -1268,3 +1297,82 @@ def test_databricks_logs_an_experimental_warning_and_other_adapters_do_not() -> 
         other = MacroTestHarness(adapter_type=adapter_type, target_name="prod")
         other.call_macro("warn_if_experimental_adapter")
         assert not any("EXPERIMENTAL" in m for m in other.logs)
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ({}, "shared"),
+        ({"defer": False}, "view"),
+        ({"selected": "model.p.up"}, "view"),
+        ({"selected": "model.p.up", "which": "compile"}, "shared"),
+        ({"reuse": {"up": "abcdef123456"}}, "view"),
+        ({"pointer": "up__abcdef123456"}, "view"),
+        ({"pointer": "up__000000000000"}, "shared"),
+        ({"quality": "partial"}, "state"),
+        ({"quality": None}, "state"),
+        ({"quality": "partial", "pointer": "up__abcdef123456"}, "view"),
+        ({"quality": "partial", "state": ("prod_proj", "analytics_physical", "up__abcdef123456")}, "other project"),
+        ({"state": ("test_proj", "analytics_physical", "up__0123456789ab"), "quality": None, "state_quality": "full"}, "older"),
+        ({"state": ("test_proj", "analytics_physical", "up__0123456789ab"), "quality": None, "state_quality": "partial"}, "error"),
+        ({"state": ("test_proj", "analytics_physical", "up__abcdef123456"), "quality": None}, "error"),
+    ],
+    ids=["other env built it", "no --defer", "parent is built", "compile selects all", "parent is REUSE", "own view",
+         "own view is older", "partial", "not registered", "own partial view", "same names in another project",
+         "older version", "partial older version", "state names the same table"],
+)  # fmt: skip
+def test_where_a_deferred_parent_is_read(change: dict, expected: str) -> None:
+    harness = _bq_harness()
+    up = {"unique_id": "model.p.up", "name": "up", "resource_type": "model", "database": "test_proj",
+          "schema": "analytics_physical", "alias": "up__abcdef123456",
+          "defer_relation": dict(zip(("database", "schema", "alias"), change.get("state", ("test_proj", "analytics", "up")))),
+          "config": {"materialized": "table", "virtual_env": True}}  # fmt: skip
+    harness.graph = {"nodes": {"model.p.up": up}}
+    harness.vars_dict["_dbt_virtual_env"] = "pr_9"
+    harness.vars_dict["_dbt_virtual_reuse"] = change.get("reuse", {})
+    harness.flags.WHICH = change.get("which", "build")
+    harness.context_extras = {
+        "selected_resources": [change.get("selected", "model.p.down")],
+        "invocation_args_dict": {"defer": change.get("defer", True)},
+    }
+    harness.existing_relations.add(("test_proj", "analytics_physical", "_environments"))
+    table = "analytics_physical.up__abcdef123456"
+    quality = change.get("quality", "full")
+    pointer = change.get("pointer")
+    harness.query_responses = [
+        FakeResult(
+            ([(table, quality)] if quality else [])
+            + ([("analytics_physical.up__0123456789ab", change["state_quality"])] if "state_quality" in change else [])
+        ),
+        FakeResult([("up", f"analytics_physical.{pointer}")] if pointer else []),
+    ]
+    env_schema = harness.call_macro("get_env_schema")
+    where = {"shared": "`analytics_physical`.`up__abcdef123456`", "state": "`analytics`.`up`", "view": f"`{env_schema}`.`up`",
+             "other project": "`prod_proj`.`analytics_physical`.`up__abcdef123456`",
+             "older": "`analytics_physical`.`up__0123456789ab`"}
+    if expected == "error":
+        with pytest.raises(RuntimeError, match="cannot defer"):
+            harness.call_macro("virtual_ref", "up")
+        return
+    for _ in range(2):  # the second ref() reads the registry from `graph`
+        assert where[expected] in str(harness.call_macro("virtual_ref", "up"))
+    assert len(harness.executed_queries) in (0, 2)
+
+
+@pytest.mark.parametrize("table", ["`test_proj`.`analytics_physical`.`up__abcdef123456`", "`prod_proj`.`analytics`.`up`"])
+def test_a_promotable_view_does_not_keep_the_table_defer_resolved(table: str) -> None:
+    """Promoted with the table in it, production's view would read a version production never promoted."""
+    harness = _bq_harness()
+    up = {"unique_id": "model.p.up", "name": "up", "resource_type": "model", "database": "test_proj",
+          "schema": "analytics_physical", "alias": "up__abcdef123456",
+          "defer_relation": {"database": "prod_proj", "schema": "analytics", "alias": "up"},
+          "config": {"materialized": "table", "virtual_env": True}}  # fmt: skip
+    harness.graph = {"nodes": {"model.p.up": up}}
+    harness.context_extras = {"invocation_args_dict": {"defer": True}}
+    template = harness.call_macro("env_placeholders_sql", f"create view v as select * from {table}", env_name="pr_9")
+    assert table not in template
+    prod_schema = harness.call_macro("env_schema_for", "prod", None)
+    assert f"`test_proj`.`{prod_schema}`.`up`" in harness.call_macro("resolve_env_placeholders_sql", template, "prod")
+
+    harness.vars_dict["dbt_virtual"] = {**harness.vars_dict["dbt_virtual"], "ref_resolution": "physical"}
+    assert table in harness.call_macro("env_placeholders_sql", f"create view v as select * from {table}", env_name="pr_9")

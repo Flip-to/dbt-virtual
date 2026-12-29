@@ -143,7 +143,8 @@ def test_promote_audits_by_default_on_the_rendered_base_environment(tmp_path: Pa
         return json.loads(op[op.index("--args") + 1])["audit"]
 
     assert audit_flag("main") is True
-    assert audit_flag("prod") is False
+    assert audit_flag("prod") is True  # listed by the default `env_schemas`
+    assert audit_flag("pr_9") is False
 
 
 # -- fingerprints do not depend on --empty --------------------------------------------------------

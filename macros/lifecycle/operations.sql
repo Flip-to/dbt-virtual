@@ -125,7 +125,7 @@
   {%- do dbt_virtual.ensure_registry(location) -%}
   {%- do dbt_virtual.ensure_locks_unique_key(phys_schema, locks_rel) -%}
 
-  {%- do dbt_virtual.exec_sql_statement(dbt_virtual.lock_upsert_sql(locks_rel, env, owner, ttl_minutes)) -%}
+  {%- do dbt_virtual.exec_sql_statement(dbt_virtual.lock_upsert_sql(locks_rel, [env], owner, ttl_minutes)) -%}
 
   {%- set live_query -%}
     SELECT owner, expires_at
@@ -196,7 +196,7 @@
   -#}
   {%- if location is none and dbt_virtual.is_multi_location() -%}
     {%- for loc in dbt_virtual.physical_locations() -%}
-      {%- do dbt_virtual.virtual_audit(from_env=from_env, to_env=to_env, release_id=release_id, allow_empty=allow_empty, max_row_drop_pct=max_row_drop_pct, location=loc, source_database=source_database, source_schema=source_schema) -%}
+      {%- do dbt_virtual.virtual_audit(from_env=from_env, to_env=to_env, release_id=release_id, allow_empty=allow_empty, max_row_drop_pct=max_row_drop_pct, location=loc, check_coverage=check_coverage, coverage_ignore_before=coverage_ignore_before, source_database=source_database, source_schema=source_schema) -%}
     {%- endfor -%}
     {{ return('') }}
   {%- endif -%}
@@ -330,13 +330,15 @@
 {%- endmacro %}
 
 
-{% macro virtual_export_state(env='staging', base_env='prod') -%}
+{% macro virtual_export_state(env='staging', base_env=none) -%}
   {#-
     Live warehouse state introspection:
     Queries `_environments`, `_intervals`, and physical fingerprint tables, then logs a
     machine-readable `DBT_VIRTUAL_STATE_JSON:{...}` line that `dbt-virtual status` / `plan` can consume.
     With `physical_schemas_by_location` the state of every location's registry is merged.
+    `base_env` defaults to the `base_environment` config.
   -#}
+  {%- set base_env = base_env or dbt_virtual.get_config().get('base_environment', 'prod') -%}
   {%- set parts = [] -%}
   {%- for location in dbt_virtual.physical_locations() -%}
     {%- do parts.append(dbt_virtual.export_state_payload(env, base_env, dbt_virtual.physical_schema_for(location))) -%}
@@ -398,36 +400,10 @@
   {%- endif -%}
 
   {#- Physical tables some environment or release points at, i.e. written by a successful build.
-      A table that exists but is not registered (e.g. a clone whose build failed) must not be reused. -#}
-  {%- set registered_query -%}
-    SELECT DISTINCT physical_identifier FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments') }} WHERE resource_type = 'model'
-    UNION DISTINCT
-    SELECT DISTINCT physical_identifier FROM {{ dbt_virtual.registry_relation(phys_schema, '_releases') }} WHERE resource_type = 'model'
-  {%- endset -%}
-  {%- set registered_rows = run_query(registered_query | replace('UNION DISTINCT', 'UNION') if target.type != 'bigquery' else registered_query) if registry_exists else none -%}
-  {%- set registered_tables = [] -%}
-  {%- if registered_rows -%}
-    {%- for r in registered_rows.rows -%}
-      {%- do registered_tables.append(r[0].split('.')[-1]) -%}
-    {%- endfor -%}
-  {%- endif -%}
-
-  {#- Tables whose latest registration is a windowed / `--empty` build: never reuse or clone them. -#}
-  {%- set quality_query -%}
-    SELECT physical_identifier, build_quality, ts FROM (
-      SELECT physical_identifier, build_quality, updated_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments') }} WHERE resource_type = 'model'
-      UNION ALL
-      SELECT physical_identifier, build_quality, created_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_releases') }} WHERE resource_type = 'model'
-    ) AS q
-    ORDER BY ts ASC
-  {%- endset -%}
-  {%- set quality_rows = run_query(quality_query) if registry_exists else none -%}
-  {%- set latest_quality = {} -%}
-  {%- if quality_rows -%}
-    {%- for r in quality_rows.rows -%}
-      {%- do latest_quality.update({r[0].split('.')[-1]: r[1]}) -%}
-    {%- endfor -%}
-  {%- endif -%}
+      A table that exists but is not registered (e.g. a clone whose build failed) must not be reused, and one
+      whose latest registration is a windowed / `--empty` build must not be reused or cloned. -#}
+  {%- set latest_quality = dbt_virtual.physical_table_quality(phys_schema) if registry_exists else {} -%}
+  {%- set registered_tables = latest_quality.keys() | list -%}
   {%- set partial_tables = [] -%}
   {%- for tbl, quality in latest_quality.items() -%}
     {%- if quality == 'partial' -%}
@@ -534,7 +510,7 @@
 {%- endmacro %}
 
 
-{% macro virtual_promote(from_env='staging', to_env='prod', release_id='', audit=false, max_row_drop_pct=100.0, lock=false, lock_owner='', location=none, skip_empty=false, expected_fps_json='', allow_unsealed=false, require_sealed=false, check_coverage=true, coverage_ignore_before='', data_diff=false, data_diff_max_mismatch_pct=none, source_database='', source_schema='') -%}
+{% macro virtual_promote(from_env='staging', to_env='prod', release_id='', audit=false, max_row_drop_pct=100.0, lock=false, lock_owner='', location=none, skip_empty=false, expected_fps_json='', allow_unsealed=false, require_sealed=false, check_coverage=true, coverage_ignore_before='', data_diff=false, data_diff_max_mismatch_pct=none, source_database='', source_schema='', check_only=false) -%}
   {%- do dbt_virtual.warn_if_experimental_adapter() -%}
   {#-
     Zero-rebuild promotion:
@@ -562,11 +538,30 @@
     4. Validates promoted routines via `validate_routine_exists_sql` and updates `_environments` / `_releases`.
   -#}
   {%- if location is none and dbt_virtual.is_multi_location() -%}
-    {#- One job per location: each registry holds the objects of its own location. -#}
+    {#- One job per location: each registry holds the objects of its own location. Every location passes
+        the gates and guards (`check_only`) before the first one changes, so a refusal in one location
+        does not leave another promoted. All locations are locked first and released last: `lock='held'` tells the
+        per-location calls that the lease is ours, so that a guard or pre-flight refusal releases every one. After a
+        failed audit, data diff or lock conflict the CLI releases them; a bare run-operation waits for the TTL. -#}
+    {%- set owner = lock_owner if lock_owner != '' else ('dbt-virtual:' ~ (invocation_id if invocation_id is defined else 'run')) -%}
+    {%- if lock -%}
+      {%- do dbt_virtual.virtual_acquire_lock(env=to_env, owner=owner) -%}
+    {%- endif -%}
+    {%- set held = 'held' if lock else false -%}
+    {%- for loc in dbt_virtual.physical_locations() -%}
+      {%- do dbt_virtual.virtual_promote(from_env=from_env, to_env=to_env, release_id=release_id, audit=audit, max_row_drop_pct=max_row_drop_pct, location=loc, skip_empty=true, expected_fps_json=expected_fps_json, allow_unsealed=allow_unsealed, require_sealed=require_sealed, check_coverage=check_coverage, coverage_ignore_before=coverage_ignore_before, data_diff=data_diff, data_diff_max_mismatch_pct=data_diff_max_mismatch_pct, source_database=source_database, source_schema=source_schema, check_only=true, lock=held, lock_owner=owner) -%}
+    {%- endfor -%}
+    {%- if lock -%}
+      {#- The checks may have outlasted the lease: refresh it, or stop here if another runner took over. -#}
+      {%- do dbt_virtual.virtual_acquire_lock(env=to_env, owner=owner) -%}
+    {%- endif -%}
     {%- set outcomes = [] -%}
     {%- for loc in dbt_virtual.physical_locations() -%}
-      {%- do outcomes.append(dbt_virtual.virtual_promote(from_env=from_env, to_env=to_env, release_id=release_id, audit=audit, max_row_drop_pct=max_row_drop_pct, lock=lock, lock_owner=lock_owner, location=loc, skip_empty=true) | trim) -%}
+      {%- do outcomes.append(dbt_virtual.virtual_promote(from_env=from_env, to_env=to_env, release_id=release_id, lock=held, lock_owner=owner, location=loc, skip_empty=true, expected_fps_json=expected_fps_json, allow_unsealed=allow_unsealed, require_sealed=require_sealed, source_database=source_database, source_schema=source_schema) | trim) -%}
     {%- endfor -%}
+    {%- if lock -%}
+      {%- do dbt_virtual.virtual_release_lock(env=to_env, owner=owner) -%}
+    {%- endif -%}
     {%- if (outcomes | select('equalto', 'skipped') | list | length) == (outcomes | length) -%}
       {{ exceptions.raise_compiler_error("dbt-virtual promote: nothing found in any location (" ~ (dbt_virtual.physical_locations() | join(', ')) ~ ") for env=" ~ from_env ~ " release=" ~ release_id) }}
     {%- endif -%}
@@ -580,10 +575,12 @@
   {%- set src_schema = source['schema'] -%}
   {%- set src_db = source['database'] -%}
   {%- set cross_release_values = [] -%}
-  {%- do dbt_virtual.ensure_registry() -%}
+  {%- do dbt_virtual.ensure_registry(location) -%}
   {%- set authorized_schemas = [] -%}
   {%- set owner = lock_owner if lock_owner != '' else ('dbt-virtual:' ~ (invocation_id if invocation_id is defined else 'run')) -%}
-  {%- if lock -%}
+  {%- set own_lock = lock and lock != 'held' -%}
+  {%- set lock_location = location if own_lock else none -%}
+  {%- if own_lock -%}
     {%- do dbt_virtual.virtual_acquire_lock(env=to_env, owner=owner, location=location) -%}
   {%- endif -%}
 
@@ -593,7 +590,7 @@
 
   {%- if data_diff -%}
     {#- Row-level diff against `to_env`; fails above `data_diff_max_mismatch_pct` (report only when none). -#}
-    {%- do dbt_virtual.virtual_data_diff(from_env=from_env, to_env=to_env, release_id=release_id, max_mismatch_pct=data_diff_max_mismatch_pct, source_database=(src_db if cross else ''), source_schema=(src_schema if cross else '')) -%}
+    {%- do dbt_virtual.virtual_data_diff(from_env=from_env, to_env=to_env, release_id=release_id, max_mismatch_pct=data_diff_max_mismatch_pct, location=location, source_database=(src_db if cross else ''), source_schema=(src_schema if cross else '')) -%}
   {%- endif -%}
 
   {%- if release_id != '' -%}
@@ -647,12 +644,12 @@
   {%- if not rows or (rows.rows | length) == 0 -%}
     {%- if skip_empty -%}
       {{ log("dbt-virtual promote [" ~ to_env ~ "]: nothing to promote in " ~ phys_schema ~ " (location " ~ location ~ ").", info=True) }}
-      {%- if lock -%}
+      {%- if own_lock -%}
         {%- do dbt_virtual.virtual_release_lock(env=to_env, owner=owner, location=location) -%}
       {%- endif -%}
       {{ return('skipped') }}
     {%- endif -%}
-    {{ dbt_virtual.fail_releasing_lock(lock, to_env, owner, location, "dbt-virtual promote: No models found for env=" ~ from_env ~ " release=" ~ release_id) }}
+    {{ dbt_virtual.fail_releasing_lock(lock, to_env, owner, lock_location, "dbt-virtual promote: No models found for env=" ~ from_env ~ " release=" ~ release_id) }}
   {%- endif -%}
 
   {%- set excluded_names = dbt_virtual.excluded_by_materialization() -%}
@@ -667,7 +664,7 @@
     release_rows, to_env, release_id, expected_fps_json, allow_unsealed, require_sealed, 7, 8 if release_id != '' else none
   ) if release_rows | length > 0 else [] -%}
   {%- if guard_problems | length > 0 -%}
-    {{ dbt_virtual.fail_releasing_lock(lock, to_env, owner, location, "dbt-virtual promote refused (nothing was changed): " ~ (guard_problems | join(' | '))) }}
+    {{ dbt_virtual.fail_releasing_lock(lock, to_env, owner, lock_location, "dbt-virtual promote refused (nothing was changed): " ~ (guard_problems | join(' | '))) }}
   {%- endif -%}
 
   {%- set ordered = dbt_virtual.ordered_registry_rows(release_rows, 6) -%}
@@ -681,10 +678,14 @@
       {%- set phys_table = phys_ident.split('.')[-1] -%}
       {%- set exists_rel = adapter.get_relation(database=src_db, schema=src_schema, identifier=phys_table) -%}
       {%- if exists_rel is none -%}
-        {{ dbt_virtual.fail_releasing_lock(lock, to_env, owner, location, "dbt-virtual promote pre-flight failed: physical table " ~ src_db ~ "." ~ src_schema ~ "." ~ phys_table ~ " for model " ~ model_name ~ " does not exist.") }}
+        {{ dbt_virtual.fail_releasing_lock(lock, to_env, owner, lock_location, "dbt-virtual promote pre-flight failed: physical table " ~ src_db ~ "." ~ src_schema ~ "." ~ phys_table ~ " for model " ~ model_name ~ " does not exist.") }}
       {%- endif -%}
     {%- endif -%}
   {%- endfor -%}
+
+  {%- if check_only -%}
+    {{ return('checked') }}
+  {%- endif -%}
 
   {#- Phase 1.5: Query existing pointers in `to_env` for partial promotion & demotion detection -#}
   {%- set existing_env_query -%}
@@ -859,7 +860,7 @@
   {%- elif release_id != '' -%}
     {%- do dbt_virtual.exec_ddl_dml("UPDATE " ~ dbt_virtual.registry_relation(phys_schema, '_releases') ~ " SET status = 'promoted', target_environment = '" ~ to_env ~ "', promoted_at = " ~ dbt_virtual.current_timestamp_sql() ~ " WHERE release_id = '" ~ release_id ~ "'") -%}
   {%- endif -%}
-  {%- if lock -%}
+  {%- if own_lock -%}
     {%- do dbt_virtual.virtual_release_lock(env=to_env, owner=owner, location=location) -%}
   {%- endif -%}
 {%- endmacro %}
@@ -996,14 +997,33 @@
 {%- endmacro %}
 
 
-{% macro virtual_init_env(env='pr_env', from_env='prod') -%}
+{% macro virtual_init_env(env='pr_env', from_env=none) -%}
   {%- do dbt_virtual.warn_if_experimental_adapter() -%}
   {#-
     SQLMesh-style instant virtual environment bootstrap:
     Creates schema `<env_schema>` and points all virtual views at `from_env`'s active physical tables
-    in zero compute time.
+    in zero compute time. `from_env` defaults to the `base_environment` config.
+    A persistent environment (the base, or one listed in `env_schemas`) can only be bootstrapped while it has
+    no pointers: this promotes without audit, lock or seal check. DECISION(listed_envs_are_persistent).
   -#}
+  {%- set from_env = from_env or dbt_virtual.get_config().get('base_environment', 'prod') -%}
   {%- set env_schema = dbt_virtual.get_env_schema(env) -%}
+
+  {%- set cfg = dbt_virtual.get_config() -%}
+  {%- if env == cfg.get('base_environment', 'prod') or env in (cfg.get('env_schemas', {}) or {}) -%}
+    {%- for loc in dbt_virtual.physical_locations() -%}
+      {%- set phys_schema = dbt_virtual.physical_schema_for(loc) -%}
+      {%- if adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_environments') is not none -%}
+        {%- set pointers = run_query("SELECT model_name FROM " ~ dbt_virtual.registry_relation(phys_schema, '_environments') ~ " WHERE environment = '" ~ env ~ "' LIMIT 1") -%}
+        {%- if pointers and (pointers.rows | length) > 0 -%}
+          {{ exceptions.raise_compiler_error(
+            "dbt-virtual init-env: Refusing to repoint '" ~ env ~ "': it is a persistent environment and already has objects. "
+            ~ "Promote a release into it instead: `dbt-virtual promote --from <env> --to " ~ env ~ " --release <release>` audits it and takes the lock."
+          ) }}
+        {%- endif -%}
+      {%- endif -%}
+    {%- endfor -%}
+  {%- endif -%}
 
   {#- A multi-location project creates each environment schema in its own location while promoting. -#}
   {%- if not dbt_virtual.is_multi_location() -%}
@@ -1013,19 +1033,29 @@
 {%- endmacro %}
 
 
-{% macro virtual_drop_env(env, location=none) -%}
+{% macro virtual_drop_env(env, location=none, allow_listed=false) -%}
   {#-
     Tears down an ephemeral virtual environment's schemas (e.g. `pr_123`) and removes its pointers
-    from `_environments` without touching shared `<physical_schema>` tables.
+    from `_environments` without touching shared `<physical_schema>` tables. Its unpromoted `candidate`
+    releases are marked `expired` (kept as history): GC protects the last N releases of every
+    environment, also of one that is gone.
   -#}
   {%- set cfg = dbt_virtual.get_config() -%}
   {%- set base_env = cfg.get('base_environment', 'prod') -%}
   {%- if env == base_env -%}
     {{ exceptions.raise_compiler_error("dbt-virtual drop-env: Refusing to drop base_environment '" ~ base_env ~ "'.") }}
   {%- endif -%}
+  {#- DECISION(listed_envs_are_persistent): an environment named in `env_schemas` (prod, when the base is
+      staging) serves readers; `gc --expire-env-days` keeps it too. -#}
+  {%- if env in (cfg.get('env_schemas', {}) or {}) and not allow_listed -%}
+    {{ exceptions.raise_compiler_error(
+      "dbt-virtual drop-env: Refusing to drop '" ~ env ~ "': it is listed in vars.dbt_virtual.env_schemas, which "
+      ~ "makes it a persistent environment. Pass --allow-listed (allow_listed: true) to drop it anyway."
+    ) }}
+  {%- endif -%}
   {%- if location is none and dbt_virtual.is_multi_location() -%}
     {%- for loc in dbt_virtual.physical_locations() -%}
-      {%- do dbt_virtual.virtual_drop_env(env, location=loc) -%}
+      {%- do dbt_virtual.virtual_drop_env(env, location=loc, allow_listed=allow_listed) -%}
     {%- endfor -%}
     {{ return('') }}
   {%- endif -%}
@@ -1089,7 +1119,14 @@
     {{ log("dbt-virtual drop-env: Dropping schema " ~ schema_name ~ " of env=" ~ env, info=True) }}
     {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.drop_schema_cascade_sql(schema_name)) -%}
   {%- endfor -%}
+  {#- Releases first: `gc --expire-env-days` finds an environment by its pointers, so a failure here is retried. -#}
+  {%- do dbt_virtual.exec_ddl_dml(
+    "UPDATE " ~ dbt_virtual.registry_relation(phys_schema, '_releases')
+    ~ " SET status = 'expired' WHERE status = 'candidate' AND target_environment IS NULL AND source_environment = '" ~ env ~ "'"
+  ) -%}
   {%- do dbt_virtual.exec_ddl_dml("DELETE FROM " ~ env_rel ~ " WHERE environment = '" ~ env ~ "'") -%}
+  {#- A killed build of this environment may have left table leases. -#}
+  {%- do dbt_virtual.delete_build_leases(phys_schema, env) -%}
 {%- endmacro %}
 
 
@@ -1305,34 +1342,37 @@
   {#-
     Drops abandoned environments (e.g. a PR env nobody dropped) whose newest `_environments.updated_at`
     is older than `expire_env_days` days, so their physical tables stop being protected by GC.
-    NEVER expires `base_environment` or an environment listed in `env_schemas`. Their unpromoted
-    `candidate` releases are marked `expired` (kept as history, no longer protected): GC protects
-    the last N releases of every environment, and non-BigQuery table age comes from release rows.
+    NEVER expires `base_environment` or an environment listed in `env_schemas`. With several physical
+    locations, an environment expires only when it is idle in the registry of every location that has it.
     `dry_run` only logs. Returns the list of expired (or, in a dry run, expirable) environments.
   -#}
   {%- set cfg = dbt_virtual.get_config() -%}
-  {%- set phys_schema = cfg.get('physical_schema') -%}
   {%- set base_env = cfg.get('base_environment', 'prod') -%}
   {%- set mapped = (cfg.get('env_schemas', {}) or {}).keys() | list -%}
-  {%- set expired = [] -%}
-  {%- set rows = run_query(dbt_virtual.expired_environments_sql(phys_schema, expire_env_days)) -%}
-  {%- if rows -%}
-    {%- for row in rows.rows -%}
-      {%- if row[0] != base_env and row[0] not in mapped -%}
-        {%- do expired.append(row[0]) -%}
-      {%- endif -%}
+  {%- set idle = [] -%}
+  {%- set active = [] -%}
+  {%- for location in dbt_virtual.physical_locations() -%}
+    {%- set phys_schema = dbt_virtual.physical_schema_for(location) -%}
+    {%- set idle_here = [] -%}
+    {%- set rows = run_query(dbt_virtual.expired_environments_sql(phys_schema, expire_env_days)) -%}
+    {%- for row in (rows.rows if rows else []) -%}
+      {%- do idle_here.append(row[0]) -%}
     {%- endfor -%}
-  {%- endif -%}
+    {%- do idle.extend(idle_here) -%}
+    {%- if dbt_virtual.is_multi_location() -%}
+      {%- set all_rows = run_query("SELECT DISTINCT environment FROM " ~ dbt_virtual.registry_relation(phys_schema, '_environments')) -%}
+      {%- for row in (all_rows.rows if all_rows else []) if row[0] not in idle_here -%}
+        {%- do active.append(row[0]) -%}
+      {%- endfor -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {%- set expired = idle | unique | reject('in', [base_env] + mapped + active) | list -%}
   {%- for env in expired -%}
     {%- if dry_run -%}
       {{ log("dbt-virtual gc [DRY-RUN]: Would drop expired environment " ~ env ~ " (no update in " ~ expire_env_days ~ " days)", info=True) }}
     {%- else -%}
       {{ log("dbt-virtual gc: Dropping expired environment " ~ env ~ " (no update in " ~ expire_env_days ~ " days)", info=True) }}
       {%- do dbt_virtual.virtual_drop_env(env) -%}
-      {%- do dbt_virtual.exec_ddl_dml(
-        "UPDATE " ~ dbt_virtual.registry_relation(phys_schema, '_releases')
-        ~ " SET status = 'expired' WHERE status = 'candidate' AND target_environment IS NULL AND source_environment = '" ~ env ~ "'"
-      ) -%}
     {%- endif -%}
   {%- endfor -%}
   {{ return(expired) }}
@@ -1345,21 +1385,23 @@
     Identifies `<model>__<fp>` tables in `<physical_schema>` older than `retention_days`
     that are not referenced by any environment in `_environments` or by the last `retention_releases`
     releases in `_releases`.
+    With `location`, only that location's tables are collected and no environment is expired: an environment is
+    idle only when it is idle in every location.
   -#}
+  {%- if location is not none and expire_env_days is not none -%}
+    {{ exceptions.raise_compiler_error("dbt-virtual gc: expire_env_days applies to every location; run gc without `location`.") }}
+  {%- endif -%}
+  {%- set expire_days = expire_env_days if expire_env_days is not none else dbt_virtual.get_config().get('expire_env_days') -%}
+  {%- if location is none and expire_days is not none and (expire_days | int) > 0 -%}
+    {%- do dbt_virtual.virtual_expire_envs(expire_days, dry_run) -%}
+  {%- endif -%}
   {%- if location is none and dbt_virtual.is_multi_location() -%}
     {%- for loc in dbt_virtual.physical_locations() -%}
       {%- do dbt_virtual.virtual_gc(dry_run=dry_run, retention_releases=retention_releases, retention_days=retention_days, location=loc) -%}
     {%- endfor -%}
     {{ return('') }}
   {%- endif -%}
-  {%- set cfg = dbt_virtual.get_config() -%}
   {%- set phys_schema = dbt_virtual.physical_schema_for(location) -%}
-
-  {%- set expire_days = expire_env_days if expire_env_days is not none else cfg.get('expire_env_days') -%}
-  {%- if expire_days is not none and (expire_days | int) > 0 -%}
-    {%- do dbt_virtual.virtual_expire_envs(expire_days, dry_run) -%}
-  {%- endif -%}
-
   {%- set orphan_query = dbt_virtual.find_orphan_tables_sql(phys_schema, retention_releases, retention_days) -%}
   {%- set orphans = run_query(orphan_query) -%}
   {%- if not orphans or (orphans.rows | length) == 0 -%}
@@ -1594,7 +1636,9 @@
 
 
 {% macro virtual_seed_incremental_clones(model_names=[]) -%}
-  {#- run-operation entry point for `seed_incremental_clones` (called by `dbt-virtual build`). -#}
+  {#- run-operation entry point for `seed_incremental_clones` (manual use: the CLI seeds in on-run-start).
+      The `dbt build` after it needs `_dbt_virtual_seeded: [<model names>]` in its `--vars`, or its hook takes the
+      clones for leftovers. If no build follows, `virtual_release_build_leases` gives the leases back. -#}
   {%- do dbt_virtual.seed_incremental_clones(model_names=(model_names or [])) -%}
 {%- endmacro %}
 
@@ -1625,7 +1669,7 @@
   {%- do dbt_virtual.ensure_registry(location) -%}
 
   {%- set in_release = [] -%}
-  {%- set rel_rows = run_query("SELECT model_name FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "'") -%}
+  {%- set rel_rows = run_query("SELECT model_name FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND status != 'expired'") -%}
   {%- if rel_rows -%}
     {%- for row in rel_rows.rows -%}
       {%- do in_release.append(row[0]) -%}
@@ -1684,6 +1728,12 @@
     {%- endif -%}
   {%- endfor -%}
 
+  {#- Rows `drop-env` expired: this build reopened the environment under the same release. Deleted only now,
+      because their DDL templates were read above. -#}
+  {%- do dbt_virtual.exec_sql_statement(
+    "DELETE FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND source_environment = '" ~ env
+    ~ "' AND status = 'expired'"
+  ) -%}
   {%- for batch in values | batch(200) -%}
     {%- set insert_sql -%}
       INSERT INTO {{ releases_rel }} (

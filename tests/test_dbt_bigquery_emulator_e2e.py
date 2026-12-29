@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -301,3 +303,164 @@ def test_adopt_clones_legacy_tables_through_the_real_clone_script(proj: BqProjec
     )
     assert pointers["orders"].endswith(f"orders__{fp['orders']}"), pointers
     assert pointers["events"].endswith(f"events__{fp['events']}"), pointers
+
+
+def test_drop_env_frees_the_tables_of_its_releases_once_they_are_old_enough(tmp_path: Path) -> None:
+    """Built with two dbt threads and `--release`, dropped, then collected; a fresh table is kept."""
+    model = (
+        "{{ config(materialized='table') }}\nselect n from (select %d as n, date '2026-01-01' as day)\n"
+        "where day >= date '{{ var('start_date', '2000-01-01') }}'\n"
+    )
+    p = BqProject(tmp_path, {"one": model % 1, "two": model % 2}, extra_targets=("pr_a",), threads=2)
+    config = p.dir / "dbt_project.yml"
+    config.write_text(
+        config.read_text("utf-8").replace("    env_schemas:\n", "    partial_build_vars: [start_date]\n    env_schemas:\n"),
+        encoding="utf-8",
+    )
+    try:
+        assert p.cli("build", "--env", "pr_a", "--release", "pr1-sha") == 0
+        tables = p.tables(p.physical)
+        assert len([t for t, _ in tables if t.startswith(("one__", "two__"))]) == 2
+        assert p.cli("drop-env", "--env", "pr_a") == 0
+        releases = _fq(p, p.physical, "_releases")
+        assert p.query(f"select distinct status from {releases}") == [("expired",)]
+
+        # Reopened: one row per model again, none of them expired.
+        assert p.cli("build", "--env", "pr_a", "--release", "pr1-sha") == 0
+        assert p.query(f"select model_name, status from {releases} order by 1") == [
+            ("one", "candidate"), ("two", "candidate")
+        ]  # fmt: skip
+        assert p.cli("drop-env", "--env", "pr_a") == 0
+
+        # Nothing refers to the tables any more, but they are younger than `--retention-days`.
+        assert p.cli("gc", "--retention-days", "1", "--retention-releases", "1") == 0
+        assert p.tables(p.physical) == tables
+        assert p.cli("gc", "--retention-days", "0", "--retention-releases", "1") == 0
+        assert not [t for t, _ in p.tables(p.physical) if t.startswith(("one__", "two__"))]
+
+        # Plain dbt with fingerprints from the CLI, over a date window: the tables are `partial`.
+        window = json.dumps({"start_date": "2026-06-01"})
+        assert p.cli("dbt", "--env", "pr_a", "build", "--target", "pr_a", "--vars", window) == 0
+        built = [t for t, _ in p.tables(p.physical) if t.startswith(("one__", "two__"))]
+        assert len(built) == 2 and p.query(f"select count(*) from {_fq(p, p.physical, built[0])}") == [(0,)]
+        pointers = _fq(p, p.physical, "_environments")
+        assert p.query(f"select distinct environment, build_quality from {pointers}") == [("pr_a", "partial")]
+    finally:
+        p.drop_everything()
+
+
+def test_a_persistent_staging_as_base_environment(tmp_path: Path, capfd: pytest.CaptureFixture) -> None:
+    """`base_environment: staging`: PR environments start from staging, prod keeps its guards, and the CLI
+    defaults follow the base."""
+    dated = "{{ config(materialized='table') }}\nselect 1 as id, '{{ var('label', 'none') }}' as label\n"
+    p = BqProject(tmp_path, {"dated": dated}, base_environment="staging")
+    label = ("--vars", json.dumps({"label": "ci"}))
+    try:
+        assert p.cli("build", "--env", "staging", "--release", "r1", "--vars", json.dumps({"label": "old"})) == 0
+        assert p.cli("promote", "--from", "staging", "--to", "prod", "--release", "r1", "--skip-fingerprint-check") == 0
+        assert "dbt-virtual audit" in capfd.readouterr().out  # on by default: prod is listed
+        assert p.cli("build", "--env", "staging", "--release", "r2", *label) == 0  # staging is ahead of prod
+
+        # init-env and status without --from / --base-env read staging.
+        assert p.cli("init-env", "--env", "pr_1") == 0
+        assert p.schemas["pr_1"].endswith("_staging_pr_1")
+        assert p.query(f"select label from {_fq(p, p.schemas['pr_1'], 'dated')}") == [("ci",)]
+        out = p.dir / "state.json"
+        assert p.cli("status", "--env", "pr_1", "--output", str(out)) == 0
+        state = json.loads(out.read_text("utf-8"))
+        assert state["base_env_state"] and state["base_env_state"] == state["env_state"]
+
+        # init-env would promote staging into prod with no audit, lock or seal check.
+        capfd.readouterr()
+        assert p.cli("init-env", "--env", "prod") != 0
+        assert "Refusing to repoint 'prod'" in capfd.readouterr().out
+
+        # The refresh takes the vars of the build; without them the fingerprint differs and it refuses.
+        assert p.cli("run", "--env", "staging", *label) == 0
+        assert p.cli("run", "--env", "staging") == 2
+
+        assert p.cli("drop-env", "--env", "prod", "--target", "staging") != 0
+        assert p.query(f"select label from {_fq(p, p.schemas['prod'], 'dated')}") == [("old",)]
+        assert p.cli("drop-env", "--env", "pr_1", "--target", "staging") == 0
+    finally:
+        p.drop_everything()
+
+
+def test_defer_with_state_selectors_and_a_parent_another_environment_built(tmp_path: Path) -> None:
+    """A CI selection (`state:modified` with `--defer`) builds the same whether or not another environment
+    has already built the unselected parent."""
+    up = "{{ config(materialized='table') }}\nselect 1 as a\n"
+    down = "{{ config(materialized='table') }}\nselect a from {{ ref('up') }}\n"
+    p = BqProject(tmp_path, {"up": up, "down": down}, extra_targets=("pr_a", "pr_b"))
+    try:
+        # Production runs without the package; its manifest is the comparison state.
+        p.dbt("run", "--target", "prod", "--target-path", "prodstate",
+              "--vars", json.dumps({"dbt_virtual": {"enabled": False}}))  # fmt: skip
+        p.query(f"update {_fq(p, p.schemas['prod'], 'up')} set a = 100 where true")
+        ci = ["--select", "state:modified.body", "--exclude", "up",
+              "--defer", "--state", str(p.dir / "prodstate")]  # fmt: skip
+
+        p.write_models({"down": down.replace("select a ", "select a + 1 as a ")})
+        assert p.cli("build", "--env", "pr_a", *ci) == 0
+        assert p.query(f"select a from {_fq(p, p.schemas['pr_a'], 'down')}") == [(101,)]  # deferred to prod
+
+        assert p.cli("build", "--env", "pr_b", "--select", "up") == 0  # now the shared table exists
+        p.write_models({"down": down.replace("select a ", "select a + 2 as a ")})
+        assert p.cli("build", "--env", "pr_a", *ci) == 0
+        assert p.query(f"select a from {_fq(p, p.schemas['pr_a'], 'down')}") == [(3,)]
+        assert [t for t, _ in p.tables(p.schemas["pr_a"])] == ["down"]
+    finally:
+        p.drop_everything()
+
+
+def test_two_overlapping_builds_never_drop_each_others_table(tmp_path: Path) -> None:
+    """`pr_b` builds the same new incremental while `pr_a` is still running a later model. Before the build
+    leases, `pr_b` took the unregistered table for a leftover, dropped it and both builds exited 0."""
+    # Runs until a row appears in the table named by `wait`, or until the time `until`.
+    waits = (
+        "{{ config(materialized='table') }}\n"
+        "{% if execute and var('wait', none) %}{% set ns = namespace(done=false) %}"
+        "{% for i in range(100000) %}{% if not ns.done %}"
+        "{% set n = run_query('select count(*) from `' ~ var('wait') ~ '`').rows[0][0] %}"
+        "{% set ns.done = n > 0 or modules.datetime.datetime.now().timestamp() > (var('until') | float) %}"
+        "{% endif %}{% endfor %}{% endif %}select id from {{ ref('inc') }}\n"
+    )
+    inc = "{{ config(materialized='incremental', unique_key='id') }}\nselect 1 as id\n"
+    p = BqProject(tmp_path, {"inc": inc, "waits": waits}, extra_targets=("pr_a", "pr_b"))
+    try:
+        gate = f"{PROJECT}.{p.raw}.release_pr_a"
+        p.query(f"create table `{gate}` (id int64)")
+        fps = p.fingerprints("pr_a")
+        assert fps["inc"] == p.fingerprints("pr_b")["inc"]
+        table = f"inc__{fps['inc']}"
+
+        def build(env: str, *args: str, **extra):
+            dbt_vars = json.dumps({"_dbt_virtual_fps": fps, "_dbt_virtual_env": env, **extra})
+            return p.dbt(
+                "build", "--target", env, "--target-path", f"t_{env}", "--vars", dbt_vars, *args, expect_ok=False
+            )
+
+        with ThreadPoolExecutor(1) as pool:
+            first = pool.submit(build, "pr_a", wait=gate, until=time.time() + 300)
+            try:
+                while table not in dict(p.tables(p.physical)):
+                    assert not first.done(), first.result().stdout
+                    time.sleep(0.5)
+                p.query(f"insert into `{PROJECT}.{p.physical}.{table}` (id) values (99)")  # marks pr_a's table
+                second = build("pr_b", "--select", "inc")
+                assert not first.done(), "pr_a finished before pr_b: the builds did not overlap"
+                assert second.returncode != 0, second.stdout
+                assert "another build is creating the same physical table" in second.stdout, second.stdout
+                assert sorted(p.query(f"select id from `{PROJECT}.{p.physical}.{table}`")) == [(1,), (99,)]
+            finally:
+                p.query(f"insert into `{gate}` (id) values (1)")
+            result = first.result()
+        assert result.returncode == 0, result.stdout
+        # pr_a is done, so the table is registered: the retry of pr_b uses it.
+        retry = build("pr_b", "--select", "inc")
+        assert retry.returncode == 0, retry.stdout
+        assert "never registered" not in retry.stdout
+        assert (99,) in p.query(f"select id from `{PROJECT}.{p.physical}.{table}`")
+        assert p.query(f"select environment from `{PROJECT}.{p.physical}._locks`") == []
+    finally:
+        p.drop_everything()

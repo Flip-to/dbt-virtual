@@ -232,23 +232,14 @@ def _base_registry_row() -> FakeResult:
 def test_a_clone_made_earlier_in_the_invocation_is_not_dropped_and_recloned() -> None:
     harness = _seed_harness([])
     harness.query_responses.append(_base_registry_row())
-    harness.call_macro("seed_incremental_clones", model_names=["events"])  # the CLI's seeding
+    harness.call_macro("run_start")  # the package's on-run-start hook
     assert sum("CLONE" in q for q in harness.executed_queries) == 1
 
     # The clone now exists, unregistered: dbt has not built the model yet.
     harness.existing_relations.add(("test_proj", "analytics_physical", "events__newfp"))
     harness.query_responses.append(_base_registry_row())
-    harness.call_macro("seed_incremental_clones")  # the on-run-start hook
+    harness.call_macro("seed_incremental_clones")  # the project's own hook
     assert sum("CLONE" in q for q in harness.executed_queries) == 1
-    assert not any(q.startswith("DROP TABLE") for q in harness.executed_queries)
-    assert not any("never registered" in m for m in harness.logs)
-
-
-def test_a_clone_seeded_by_the_cli_process_is_recognized_by_the_build_process() -> None:
-    harness = _seed_harness(["events"])  # `dbt-virtual run`: seeded by a run-operation before
-    harness.existing_relations.add(("test_proj", "analytics_physical", "events__newfp"))
-    harness.query_responses.append(_base_registry_row())
-    harness.call_macro("seed_incremental_clones")
     assert not any(q.startswith("DROP TABLE") for q in harness.executed_queries)
     assert not any("never registered" in m for m in harness.logs)
 
@@ -277,8 +268,7 @@ def test_build_passes_an_empty_seeded_list_to_the_build(tmp_path: Path) -> None:
     ):
         assert main(["--project-dir", str(tmp_path), "build", "--env", "staging", "--skip-compile"]) == 0
     variables = _cli_vars(next(c for c in calls if c[0] == "build"))
-    assert variables["_dbt_virtual_seed"] == ["orders_metrics"]
-    assert variables["_dbt_virtual_seeded"] == []  # the seeding hook appends what it cloned
+    assert variables["_dbt_virtual_seeded"] == []  # the seeding hook appends what it handled
 
 
 # --- 4. BigQuery clone chains are limited to 3: fall back to a copy ---------------------------------

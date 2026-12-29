@@ -7,6 +7,7 @@
     'environment': target.name,
     'base_environment': 'prod',
     'guard_shared_tables': true,
+    'build_lease_minutes': 120,
     'ref_resolution': 'env_view',
     'env_schemas': {
       'staging': 'staging',
