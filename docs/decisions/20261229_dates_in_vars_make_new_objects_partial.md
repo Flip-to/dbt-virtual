@@ -49,6 +49,9 @@ costs a rebuild or one line of config.
   loses reuse there: set `partial_build_vars` and unlist them.
 - A var that holds a date and is not a window has to be listed in `complete_build_vars`.
 - A partial incremental table becomes `full` only through `--full-refresh`.
+- A model that reads no date var keeps its fingerprint, so a windowed build of an environment that creates it
+  shares that table with production: production appends to it and records `partial` until `--full-refresh`.
+  Before this change it was recorded as `full`. Who may write into a shared table is PR 6 of the spec.
 - A run that passes dates or builds an incremental model reads the registry once or twice more per location (per
   model with `registry_write_mode: per_model`, and per view or routine with dates).
 - Still not seen: windows given as numbers, environment variables or `dbt_project.yml` vars.
