@@ -48,8 +48,8 @@ SIDE_EFFECT_FIELDS = ("Breaking change", "Fingerprints", "Registry", "Warehouse 
 # before closing bold, punctuation or the line's end. "Fingerprints change for every model" is a sentence, not a label.
 SIDE_EFFECT_RE = re.compile(
     rf"^[^\w\n]*(?:(?:\d+[.)]|\[[xX]\])[^\w\n]*)?({'|'.join(SIDE_EFFECT_FIELDS)})s?"
-    r"(?:\]\([^)\n]*\)|(?: [\w-]+){1,3}(?=[*_`]*:))?"
-    r"(?=\*\*|__|[ *_`]*(?:[:|(?.,=\u2192\u2013\u2014-]|$))",
+    r"(?:\]\([^)\n]*\)|(?: [\w-]{1,40}){1,3}(?=[*_`]*:))?"
+    r"(?=\*\*|__|[ *_`]*(?:[:|(?.=\u2192\u2013\u2014-]|$))",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -149,8 +149,14 @@ def ticket_problems(text: str, repo: Path | None) -> list[str]:
     return [f"## Ticket: no file in .beans/ on this branch for {', '.join(dict.fromkeys(beans))}"]
 
 
+def indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" \t"))
+
+
 def side_effect_problems(text: str) -> list[str]:
     labels = list(SIDE_EFFECT_RE.finditer(text))
+    # A field named on a line deeper than the first label is part of an answer: a nested bullet or a wrapped line.
+    labels = [m for m in labels if indent(m.group()) <= indent(labels[0].group())]
     reason = none_reason(content(text[: labels[0].start()] if labels else text))
     if reason:
         return []

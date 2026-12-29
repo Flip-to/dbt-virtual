@@ -140,6 +140,7 @@ def test_a_long_crafted_body_is_read_in_linear_time(repo: Path) -> None:
     start = time.perf_counter()
     for line in ("# a" + " " * 60_000 + "x", "-" + " " * 60_000 + "x", "<!--" * 15_000, "x" + "`" * 60_000 + "x"):
         check.body_problems(f"## Summary\n{line}\n", repo)
+    check.body_problems(f"## Side effects\nRegistry {'_' * 60_000}\n", repo)
     assert time.perf_counter() - start < 5  # the first version took about 25 s on one of these lines
 
 
@@ -185,6 +186,8 @@ def test_ticket(text: str, ok: bool, repo: Path) -> None:
         ("- **Breaking change** no\n- **Fingerprints changed:** no\n- [Registry](x): no\n- **Warehouse cost impact:** no", True),
         ("- **Breaking change?** No\n- Fingerprints. No\n- Registry = no\n- Warehouse cost \u2192 no", True),
         ("- **Breaking change:** no\n- **Fingerprints changed:**\n- **Registry:** no\n- **Warehouse cost:** no", False),
+        ("- **Breaking change:**\n  - Registry columns added: `x`\n- **Fingerprints:** no\n- **Registry:** no\n- **Warehouse cost:** no", True),
+        ("- **Breaking change:** rewrites the\n  registry: once\n- **Fingerprints:** no\n- **Registry:**\n- **Warehouse cost:** no", False),
         ("- **Breaking change to CLI:**\n  - None: x\n- **Fingerprints:**\n- **Registry:**\n- **Warehouse cost:**", False),
     ],
 )
