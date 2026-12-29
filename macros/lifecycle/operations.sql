@@ -399,22 +399,10 @@
   {%- endif -%}
 
   {#- Physical tables some environment or release points at, i.e. written by a successful build.
-      A table that exists but is not registered (e.g. a clone whose build failed) must not be reused. -#}
-  {%- set registered_query -%}
-    SELECT DISTINCT physical_identifier FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments') }} WHERE resource_type = 'model'
-    UNION DISTINCT
-    SELECT DISTINCT physical_identifier FROM {{ dbt_virtual.registry_relation(phys_schema, '_releases') }} WHERE resource_type = 'model'
-  {%- endset -%}
-  {%- set registered_rows = run_query(registered_query | replace('UNION DISTINCT', 'UNION') if target.type != 'bigquery' else registered_query) if registry_exists else none -%}
-  {%- set registered_tables = [] -%}
-  {%- if registered_rows -%}
-    {%- for r in registered_rows.rows -%}
-      {%- do registered_tables.append(r[0].split('.')[-1]) -%}
-    {%- endfor -%}
-  {%- endif -%}
-
-  {#- Tables whose latest registration is a windowed / `--empty` build: never reuse or clone them. -#}
+      A table that exists but is not registered (e.g. a clone whose build failed) must not be reused, and one
+      whose latest registration is a windowed / `--empty` build must not be reused or cloned. -#}
   {%- set latest_quality = dbt_virtual.physical_table_quality(phys_schema) if registry_exists else {} -%}
+  {%- set registered_tables = latest_quality.keys() | list -%}
   {%- set partial_tables = [] -%}
   {%- for tbl, quality in latest_quality.items() -%}
     {%- if quality == 'partial' -%}

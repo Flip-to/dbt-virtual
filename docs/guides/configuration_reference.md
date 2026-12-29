@@ -140,6 +140,8 @@ Always set the keys you rely on: `vars` are not deep-merged, so a `vars.dbt_virt
 | **`"physical"`** *(Option B)* | `analytics_physical.orders__58cce796d2a1` (the exact physical table) | Pure table/incremental pipelines with no TVFs where you want every compiled table query pinned directly to its upstream physical table identifier at compile time. |
 | **`"hybrid"`** *(Option C)* | Routes routine/view callers (`table_function`, `virtual_function`, `function`, `procedure`, `view`) to `analytics_staging.orders`, and table/incremental callers to `analytics_physical.orders__58cce796d2a1` | Projects that mix incremental tables with BigQuery TVFs and want direct physical table reads during incremental builds while keeping TVFs bound to stable environment view names. |
 
+With `--defer`, a parent that is not selected can resolve to the shared physical table or to the relation the `--state` manifest names, in every mode (see [the decision](../decisions/20261228_deferred_parents_read_from_finished_tables.md)).
+
 `"explicit"` (the former Option D) and unknown values are rejected with a compile error; `"explicit"` used to behave exactly like `"physical"` (see [the decision](../decisions/20261105_ref_resolution_explicit_is_rejected.md)).
 
 ---
