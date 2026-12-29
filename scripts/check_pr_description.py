@@ -3,8 +3,8 @@
 Title: `<type>(<scope>): <subject>`, or the `Revert "..."` title GitHub writes.
 Description (.github/pull_request_template.md):
 
-1. Every required section is present and has content once comments and empty bullets are removed.
-2. "Ticket" names a bean that exists in .beans/ (others may be mentioned too), or says "None: <reason>".
+1. Every required section is present and says something besides the template's own text.
+2. "Ticket" names a bean that exists in .beans/. Others may be mentioned too.
 3. "Side effects" answers its four lines, or says "None: <reason>".
 
 Pull requests opened by Dependabot pass: nobody writes their title or body. Pull requests created before
@@ -44,12 +44,14 @@ REQUIRED_SECTIONS = (
     "Test plan",
 )
 SIDE_EFFECT_FIELDS = ("Breaking change", "Fingerprints", "Registry", "Warehouse cost")
+SIDE_EFFECT_RE = re.compile(rf"^[^\w\n]*({'|'.join(SIDE_EFFECT_FIELDS)})\b", re.IGNORECASE | re.MULTILINE)
 
-COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*?)[ \t#]*$")
-FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-# A bullet with nothing after it, or with only a label ("- Added:"): the template's own text.
-EMPTY_LINE_RE = re.compile(r"^\s*(?:[-*]\s*)?(?:\[[ xX]\]\s*)?(?:\*\*[^*]+:\*\*|[A-Z][\w ]*:)?\s*$")
+HEADING_RE = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.*)$")
+# An opening fence, also on a bullet line. "```x```" on one line is inline code, not a fence.
+FENCE_RE = re.compile(r"^\s*(?:(?:[-*+]|\d+[.)])\s+)*(`{3,}(?=[^`]*$)|~{3,})")
+CODE_OR_COMMENT_RE = re.compile(r"(`+).+?\1|<!--")
+BULLET_RE = re.compile(r"^(?:[-*+]|\d+[.)])(?:\s|$)(?:\s*\[[ xX]\])?")
+LABEL_RE = re.compile(r"^[A-Z][\w ]*:$")
 # "None", "None: why", "None. Why", "None (why)", but not "None of the models ...".
 NONE_RE = re.compile(r"^\W*none\b(?:\s*$|\s*[^\w\s]+(.*))", re.IGNORECASE | re.DOTALL)
 PLACEHOLDER_RE = re.compile(r"<[^<>\n]*>")
@@ -60,30 +62,63 @@ def normalize(heading: str) -> str:
     return re.sub(r"[^a-z0-9 ]+", "", heading.lower()).strip()
 
 
+def visible_lines(body: str) -> list[tuple[str, bool]]:
+    """(line, is it in a code block) as GitHub shows them: comments are gone, but not the ones quoted in code."""
+    out: list[tuple[str, bool]] = []
+    fence, in_comment = "", False
+    for line in body.replace("\r\n", "\n").split("\n"):
+        if fence:
+            closing = line.strip()
+            if closing.startswith(fence) and not closing.strip(fence[0]):
+                fence = ""
+            out.append((line, True))
+            continue
+        if not in_comment and (m := FENCE_RE.match(line)):
+            fence = m.group(1)
+            out.append((line, True))
+            continue
+        shown, pos = "", 0
+        while pos < len(line):
+            if in_comment:
+                end = line.find("-->", pos)
+                if end < 0:
+                    break
+                in_comment, pos = False, end + 3
+                continue
+            m = CODE_OR_COMMENT_RE.search(line, pos)
+            if m is None:
+                shown += line[pos:]
+                break
+            in_comment = m.group() == "<!--"
+            shown += line[pos : m.start() if in_comment else m.end()]
+            pos = m.end()
+        out.append((shown, False))
+    return out
+
+
 def sections(body: str) -> dict[str, str]:
     """Heading -> its text, sub-headings included. The first heading of a name wins; `#` in a code block is text."""
-    lines = COMMENT_RE.sub("", body.replace("\r\n", "\n")).split("\n")
-    headings: list[tuple[int, int, str]] = []  # line, level, name
-    fence = ""
-    for i, line in enumerate(lines):
-        mark = FENCE_RE.match(line)
-        if fence:
-            if mark and mark.group(1).startswith(fence):
-                fence = ""
-        elif mark:
-            fence = mark.group(1)
-        elif m := HEADING_RE.match(line):
-            headings.append((i, len(m.group(1)), normalize(m.group(2))))
+    lines = visible_lines(body)
+    headings = [
+        (i, len(m.group(1)), normalize(m.group(2)))
+        for i, (line, code) in enumerate(lines)
+        if not code and (m := HEADING_RE.match(line))
+    ]
     found: dict[str, str] = {}
     for n, (start, level, name) in enumerate(headings):
         end = next((i for i, other, _ in headings[n + 1 :] if other <= level), len(lines))
-        found.setdefault(name, "\n".join(lines[start + 1 : end]))
+        found.setdefault(name, "\n".join(line for line, _ in lines[start + 1 : end]))
     return found
 
 
+def says_something(line: str) -> bool:
+    """False for what a template or an empty section holds: a rule, a bare bullet, a sub-heading, a label with no answer."""
+    text = BULLET_RE.sub("", line.strip()).replace("*", "").strip()
+    return bool(re.search(r"\w", text)) and not LABEL_RE.match(text) and not HEADING_RE.match(line)
+
+
 def content(text: str) -> str:
-    """The text without the lines the template already had."""
-    return "\n".join(line for line in text.split("\n") if not EMPTY_LINE_RE.match(line)).strip()
+    return "\n".join(line for line in text.split("\n") if says_something(line)).strip()
 
 
 def none_reason(text: str) -> str | None:
@@ -101,36 +136,40 @@ def title_problems(title: str) -> list[str]:
 def ticket_problems(text: str, repo: Path | None) -> list[str]:
     beans = BEAN_RE.findall(text)
     if not beans:
-        return [] if none_reason(text) else ['## Ticket: name the bean (`dbt-virtual-NNNN`), or write "None: <reason>"']
+        return ["## Ticket: name the bean this PR carries (`dbt-virtual-NNNN`, a file in .beans/)"]
     if repo is None or any(next((repo / ".beans").glob(f"**/{bean}--*.md"), None) for bean in beans):
         return []
     return [f"## Ticket: no file in .beans/ on this branch for {', '.join(dict.fromkeys(beans))}"]
 
 
 def side_effect_problems(text: str) -> list[str]:
-    reason = none_reason(text)
+    reason = none_reason(content(text))
     if reason is not None:
         return [] if reason else ['## Side effects: None needs a reason ("None: <reason>")']
-    out = []
-    for field in SIDE_EFFECT_FIELDS:
-        m = re.search(rf"^[^\w\n]*{field}[^\w\n]*(.*)$", text, re.IGNORECASE | re.MULTILINE)
-        if not m or not m.group(1).strip():
-            out.append(f'## Side effects: answer "{field}", or write "None: <reason>" for the whole section')
-    return out
+    labels = list(SIDE_EFFECT_RE.finditer(text))
+    answered = set()
+    for i, m in enumerate(labels):  # an answer runs to the next label, so it can be a list or a paragraph
+        end = labels[i + 1].start() if i + 1 < len(labels) else len(text)
+        if re.search(r"\w", text[m.end() : end]):
+            answered.add(m.group(1).lower())
+    return [
+        f'## Side effects: answer "{field}", or write "None: <reason>" for the whole section'
+        for field in SIDE_EFFECT_FIELDS
+        if field.lower() not in answered
+    ]
 
 
 def body_problems(body: str, repo: Path | None = REPO) -> list[str]:
     """`repo` is the checkout whose .beans/ holds the PR's bean; None skips that lookup."""
     if not body.strip():
         return ["the description is empty: fill in .github/pull_request_template.md"]
-    found = {name: content(text) for name, text in sections(body).items()}
+    found = sections(body)
     out = []
     for name in REQUIRED_SECTIONS:
         text = found.get(normalize(name))
         if text is None:
             out.append(f"missing section: ## {name}")
-        elif not text:
-            # Side effects with only unanswered labels lands here too.
+        elif not content(text):
             out.append(f"section is empty or still the template: ## {name}")
         elif name == "Ticket":
             out += ticket_problems(text, repo)

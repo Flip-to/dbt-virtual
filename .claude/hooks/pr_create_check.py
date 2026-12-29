@@ -1,8 +1,9 @@
 """PreToolUse hook: stop `gh pr create` when the title or the body would fail the `PR description` check.
 
-Early feedback only; CI is the gate. It lets the command pass whenever it cannot read it with certainty: a body
-from a heredoc, a variable or a substitution, a file that is not there yet, another repository. To skip it, put
-ALLOW_PR_CREATE=1 in front of the command. How to turn it on: docs/conventions/pull_requests.md.
+Early feedback only; CI is the gate. It judges a line that is `gh pr create ...`, alone or after `git` commands, run
+from a checkout of this repository. It lets everything else pass: a body from a heredoc, a variable or a
+substitution, a file that is not there yet, a `cd` or a `cp` before it, any prefix such as `GH_REPO=...`. So
+`ALLOW_PR_CREATE=1 gh pr create ...` skips it. How to turn it on: docs/conventions/pull_requests.md.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import check_pr_description as check
 
 UNREADABLE = re.compile(r"<<|[$`]")
+MARKER = Path("scripts", "check_pr_description.py")  # a checkout of this repository, worktrees included
 SEPARATORS = set(";&|\n")
 
 
@@ -40,14 +42,17 @@ def create_args(command: str) -> list[str] | None:
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
     lexer.commenters = ""
-    tokens = list(lexer)
-    for i in range(len(tokens) - 2):
-        if tokens[i] == "gh" and tokens[i + 1] == "pr" and tokens[i + 2] in ("create", "new"):
-            before = tokens[:i]
-            if "ALLOW_PR_CREATE=1" in before:
-                return None
-            end = next((j for j in range(i, len(tokens)) if tokens[j] and set(tokens[j]) <= SEPARATORS), len(tokens))
-            return tokens[i + 3 : end]
+    commands: list[list[str]] = [[]]
+    for token in lexer:
+        if token and set(token) <= SEPARATORS:
+            commands.append([])
+        else:
+            commands[-1].append(token)
+    for words in commands:
+        if words[:3] in (["gh", "pr", "create"], ["gh", "pr", "new"]):
+            return words[3:]
+        if words and words[0] != "git":
+            return None  # it may change the folder, the repository or the body file
     return None
 
 
@@ -59,7 +64,8 @@ def body_path(raw: str, cwd: str) -> Path:
 
 def decide(command: str, cwd: str) -> str | None:
     """The reason to stop the command, or None to let it run."""
-    if UNREADABLE.search(command):
+    here = Path(cwd)
+    if UNREADABLE.search(command) or not any((d / MARKER).is_file() for d in (here, *here.parents)):
         return None
     args = create_args(command)
     if args is None:
@@ -79,7 +85,8 @@ def decide(command: str, cwd: str) -> str | None:
     return (
         "The PR would fail its `PR description` check:\n"
         + "\n".join(f"- {p}" for p in problems)
-        + "\nTemplate: .github/pull_request_template.md. To skip this check, put ALLOW_PR_CREATE=1 in front."
+        + "\nTemplate: .github/pull_request_template.md. To skip this check, put "
+        "`ALLOW_PR_CREATE=1` in front (PowerShell: `$env:ALLOW_PR_CREATE=1;`)."
     )
 
 

@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -111,14 +112,44 @@ def test_a_hash_in_a_code_block_is_not_a_heading(repo: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    "text",
+    [
+        "```uv run pytest```",
+        "- ```bash\n  uv run pytest\n  ```",
+        "~~~\n```\nuv run pytest\n~~~",
+        "The regex `<!--` opens a comment.",
+        "<!-- a comment\nwith a ``` fence -->\nIt reads the days.",
+    ],
+)
+def test_markdown_that_must_not_hide_later_sections(text: str, repo: Path) -> None:
+    assert check.body_problems(replace_section("Mechanism", text), repo) == []
+
+
+@pytest.mark.parametrize("text", ["---", "1.", "- [ ]", "***", "### Macros", "- Added:", "<!-- what changed -->"])
+def test_a_section_that_says_nothing_is_empty(text: str, repo: Path) -> None:
+    assert check.body_problems(replace_section("Summary", text), repo) == [
+        "section is empty or still the template: ## Summary"
+    ]
+
+
+def test_an_unclosed_comment_hides_the_rest_as_on_github(repo: Path) -> None:
+    assert "missing section: ## Ticket" in check.body_problems(replace_section("Summary", "<!-- what changed"), repo)
+
+
+def test_a_long_crafted_body_is_read_in_linear_time(repo: Path) -> None:
+    start = time.perf_counter()
+    for line in ("# a" + " " * 60_000 + "x", "-" + " " * 60_000 + "x", "<!--" * 15_000):
+        check.body_problems(f"## Summary\n{line}\n", repo)
+    assert time.perf_counter() - start < 5  # the first version took about 25 s on one of these lines
+
+
+@pytest.mark.parametrize(
     ("text", "ok"),
     [
         ("dbt-virtual-0001, follows dbt-virtual-9999", True),
         ("dbt-virtual-9999", False),
-        ("None: a typo in the README", True),
-        ("None", False),
-        ("None: <reason>", False),
-        ("FTK-1234", False),
+        ("None: a typo in the README", False),
+        ("ABC-1234", False),
     ],
 )
 def test_ticket(text: str, ok: bool, repo: Path) -> None:
@@ -135,6 +166,12 @@ def test_ticket(text: str, ok: bool, repo: Path) -> None:
         ("None of the models change names.", False),
         ("- **Breaking change:** ?\n- **Fingerprints:** no\n- **Registry:** no\n- **Warehouse cost:** no", False),
         ("- **Breaking change:** no\n- **Fingerprints:** no\n- **Registry:** no", False),
+        (
+            "- **Breaking change:**\n  - `plan` needs a target\n  - `gc` too\n- **Fingerprints:** no\n- **Registry:** no\n- **Warehouse cost:** no",
+            True,
+        ),
+        ("### Breaking change\nno\n### Fingerprints\nno\n### Registry\nno\n### Warehouse cost\nno", True),
+        ("- **Breaking change:** no\n- **Fingerprints:**\n- **Registry:** no\n- **Warehouse cost:** no", False),
         ("- Breaking change: no\n- Fingerprints: no\n- Registry: no\n- Warehouse cost: 0 bytes", True),
     ],
 )
@@ -148,7 +185,7 @@ def run_script(**env: str) -> subprocess.CompletedProcess[str]:
 
 
 def test_the_script_judges_the_title_and_the_body() -> None:
-    body = BODY.replace("dbt-virtual-0001", "None: a test")
+    body = BODY.replace("dbt-virtual-0001", "dbt-virtual-0060")
     assert run_script(PR_TITLE=TITLE, PR_BODY=body, PR_AUTHOR="someone").returncode == 0
     assert run_script(PR_TITLE="Refuse it", PR_BODY=body, PR_AUTHOR="someone").returncode == 1
     assert run_script(PR_TITLE=TITLE, PR_BODY="", PR_AUTHOR="someone").returncode == 1
@@ -190,21 +227,29 @@ def hook():
     return module
 
 
-def test_hook_stops_a_bad_title_and_a_bad_body(hook, tmp_path: Path) -> None:
-    (tmp_path / "good.md").write_text(BODY, encoding="utf-8")
-    (tmp_path / "bad.md").write_text(TEMPLATE, encoding="utf-8")
+@pytest.fixture
+def checkout(tmp_path: Path) -> Path:
+    """A folder the hook takes for a checkout of this repository."""
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "check_pr_description.py").write_text("", encoding="utf-8")
+    return tmp_path
+
+
+def test_hook_stops_a_bad_title_and_a_bad_body(hook, checkout: Path) -> None:
+    (checkout / "good.md").write_text(BODY, encoding="utf-8")
+    (checkout / "bad.md").write_text(TEMPLATE, encoding="utf-8")
     good = f'gh pr create --draft --title "{TITLE}" --body-file good.md'
-    assert hook.decide(good, str(tmp_path)) is None
-    assert hook.decide(f"git push && {good} | tail -1", str(tmp_path)) is None
-    assert hook.decide(f"git push\ngh pr create \\\n  -t '{TITLE}' -F good.md\necho x", str(tmp_path)) is None
-    assert "title must be" in hook.decide(good.replace(TITLE, "Refuse it"), str(tmp_path))
-    assert "## Summary" in hook.decide(good.replace("good.md", "bad.md"), str(tmp_path))
-    assert "## Summary" in hook.decide(f'gh pr new --title="{TITLE}" --body "short"', str(tmp_path))
+    assert hook.decide(good, str(checkout)) is None
+    assert hook.decide(f"git push && {good} | tail -1", str(checkout)) is None
+    assert hook.decide(f"git push\ngh pr create \\\n  -t '{TITLE}' -F good.md\necho x", str(checkout)) is None
+    assert "title must be" in hook.decide(good.replace(TITLE, "Refuse it"), str(checkout))
+    assert "## Summary" in hook.decide(good.replace("good.md", "bad.md"), str(checkout))
+    assert "## Summary" in hook.decide(f'gh pr new --title="{TITLE}" --body "short"', str(checkout))
 
 
-def test_hook_reads_a_body_of_several_lines(hook, tmp_path: Path) -> None:
+def test_hook_reads_a_body_of_several_lines(hook, checkout: Path) -> None:
     body = BODY.replace("`", "")
-    assert hook.decide(f"gh pr create --title '{TITLE}' --body '{body}'", str(tmp_path)) is None
+    assert hook.decide(f"gh pr create --title '{TITLE}' --body '{body}'", str(checkout)) is None
 
 
 @pytest.mark.parametrize(
@@ -218,11 +263,19 @@ def test_hook_reads_a_body_of_several_lines(hook, tmp_path: Path) -> None:
         "gh pr create --title x --body-file - <<'EOF'\nhello\nEOF",
         f"gh pr create --title '{TITLE}' --body-file not_there.md",
         "gh pr create --repo Flip-to/other --title x",
+        "GH_REPO=Flip-to/other gh pr create --title x",
+        "cd ../other && gh pr create --title x",
+        "cp new.md body.md && gh pr create --title x --body-file body.md",
         "ALLOW_PR_CREATE=1 gh pr create --title x",
+        "$env:ALLOW_PR_CREATE=1; gh pr create --title x",
     ],
 )
-def test_hook_lets_through_what_it_cannot_or_should_not_judge(hook, command: str, tmp_path: Path) -> None:
-    assert hook.decide(command, str(tmp_path)) is None
+def test_hook_lets_through_what_it_cannot_or_should_not_judge(hook, command: str, checkout: Path) -> None:
+    assert hook.decide(command, str(checkout)) is None
+
+
+def test_hook_ignores_a_session_in_another_repository(hook, tmp_path: Path) -> None:
+    assert hook.decide("gh pr create --title x", str(tmp_path)) is None
 
 
 @pytest.mark.parametrize("stdin", ["", "[]", '{"tool_input": {"command": "gh pr create --title \'open"}}'])
@@ -231,8 +284,8 @@ def test_hook_never_fails_the_session(stdin: str) -> None:
     assert (done.returncode, done.stdout) == (0, "")
 
 
-def test_hook_answers_in_the_format_claude_code_reads(tmp_path: Path) -> None:
-    call = {"tool_name": "Bash", "cwd": str(tmp_path), "tool_input": {"command": "gh pr create --title x"}}
+def test_hook_answers_in_the_format_claude_code_reads(checkout: Path) -> None:
+    call = {"tool_name": "Bash", "cwd": str(checkout), "tool_input": {"command": "gh pr create --title x"}}
     done = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(call), capture_output=True, text=True, check=False)
     answer = json.loads(done.stdout)["hookSpecificOutput"]
     assert (answer["hookEventName"], answer["permissionDecision"]) == ("PreToolUse", "deny")

@@ -15,7 +15,7 @@ Convention: `docs/conventions/pull_requests.md`. The check becomes a gate only w
 | Step | Who | Why | Evidence | When |
 |---|---|---|---|---|
 | Asked | Developer: Yuri Olive | PR titles and descriptions follow no format | chat request, relayed by the parent session | 2026-12-29 |
-| Built | Agent: Claude (session 063ef052-160e-4993-bb03-b089ee12c219), approved by Yuri Olive | the downstream project's check, without its warehouse sections, plus a title rule; the owner's review of the details is pending | the PR of branch claude/pr-title-and-description | 2026-12-29 |
+| Built | Agent: Claude (session 063ef052-160e-4993-bb03-b089ee12c219), approved by Yuri Olive | the downstream project's check, without its warehouse sections, plus a title rule; the owner's review of the details is pending | Flip-to/dbt-virtual#57 | 2026-12-29 |
 | Proven | pending | | pending: CI on the PR | |
 | Reviewed | pending | | pending | |
 | Shipped | pending | | pending | |
