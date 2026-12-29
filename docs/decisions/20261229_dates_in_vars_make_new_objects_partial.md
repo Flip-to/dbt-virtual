@@ -4,7 +4,7 @@ kind: developer
 who: "Agent: Claude (session 01JdL4wNRVUN2WxXaioqombc), approved by Yuri Olive (the spec; the PR's own additions are pending its review)"
 ticket: None
 spec: docs/specs/20261229_interval_tracking.md
-prs: []
+prs: [55]
 ---
 
 # A build with a date in `--vars` registers what it creates as partial
@@ -24,7 +24,12 @@ view or routine unless an environment already holds its fingerprint as complete.
 `build_quality`.
 
 An incremental model that is not full-refreshed also stays `partial` when its table's latest registration is
-`partial`, with or without dates: an append does not load what an earlier window left out.
+`partial`, with or without dates: an append does not load what an earlier window left out. So a run without a window
+stops at such a table before it changes anything, and asks for `--full-refresh`. A registered table that is gone gets
+the quality of the run that creates it again. A run over dates marks its registry rows `partial` before it creates the
+table, also when it clones the base table first, so a failed model, a partly successful microbatch model and a
+`dbt retry` all find `partial`. A run without a window that fails to complete a `partial` table drops it again (with
+`build_lease_minutes: 0` it stays, `partial`).
 
 One point adds to the spec's text: only `_environments` pointers prove that a table already existed. A release row
 does not: `gc` can drop its table, and a later windowed build would create it again.
@@ -49,20 +54,24 @@ costs a rebuild or one line of config.
   loses reuse there: set `partial_build_vars` and unlist them.
 - A var that holds a date and is not a window has to be listed in `complete_build_vars`.
 - A run without a window that would add to a `partial` incremental table stops and drops nothing;
-  `--full-refresh` rebuilds it. The owner chose this on 2026-12-29 ("Ask before dropping"), over the spec's first
+  `--full-refresh` rebuilds it. The implementing session recorded that the owner chose this on 2026-12-29 ("Ask before dropping"), over the spec's first
   text (replace the table by itself), because the drop left the views over it failing until the rebuild ended.
   Such a run deploys `partial` views and routines again. `full_refresh: false`, companion state and a bare
   `dbt run` without the `on_run_start` hook keep appending: the table stays `partial`.
 - A model that reads no date var keeps its fingerprint, so a windowed build can share its table with production;
   production's next run without a window then stops until `--full-refresh`. Who may write into a shared table is
   PR 6 of the spec.
-- A run that passes dates or builds an incremental model reads the registry once or twice more per location (per
-  model with `registry_write_mode: per_model`, and per view or routine with dates).
+- Extra registry reads, per location (per model with `registry_write_mode: per_model`): one when the run builds an
+  incremental model, one when it passes dates, and one when an incremental table was `partial` or, with dates,
+  registered at all. A run that `partial_build_vars` or `--empty` marks reads nothing. Completing a release reads once.
+  The quality is written in the rows' own statements, with no `UPDATE` after them.
 - Still not seen: windows given as numbers, environment variables or `dbt_project.yml` vars.
 - A table recorded as complete, overwritten over a window by a build that stops before it registers, stays recorded
   as complete (`docs/tech_debt/partial_run_can_overwrite_a_full_table.md`).
 
 ## Who
 
-The spec proposes it (session 063ef052-160e-4993-bb03-b089ee12c219); implemented and the two differences chosen by
-the agent (session 01JdL4wNRVUN2WxXaioqombc). The owner's approval is the PR's review.
+The spec proposes it (session 063ef052-160e-4993-bb03-b089ee12c219); implemented by session
+01JdL4wNRVUN2WxXaioqombc, which chose that only pointers prove a table existed and recorded the owner's choice to stop
+instead of rebuilding. The review of the PR (session 063ef052-160e-4993-bb03-b089ee12c219) added the rule for tables
+that are gone. The owner asked for the PRs to be reviewed and merged on 2026-12-29; no second person read this one.

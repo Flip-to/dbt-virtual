@@ -4,7 +4,7 @@ kind: developer
 who: "Agent: Claude (session 01JdL4wNRVUN2WxXaioqombc), approved by Yuri Olive (the spec; the PR's own choices are pending its review)"
 ticket: None
 spec: docs/specs/20261229_interval_tracking.md
-prs: []
+prs: [58]
 ---
 
 # An `interval` table has one writer: a lease per run, and the model checks it before writing
@@ -21,7 +21,12 @@ create, and two runs of one environment share it (`20261228_build_leases_per_phy
 - The model runs `check_run_lease()` as a pre-hook: it stops when the lease row is no longer this run's, and renews
   it once half of `build_lease_minutes` has passed. A run that selects an `interval` model without the hook is
   refused.
-- `promote` holds the lease as `promote:<environment>:<lock owner>` until `virtual_release_lock` removes it.
+- A run first looks for foreign leases on all its tables, and only then takes over the earlier runs of its
+  environment, so a run that cannot start stops nobody. After a failed start the CLI deletes the leases of that
+  run only (`DBT_VIRTUAL_RUN_ID` names it).
+- `promote` holds the lease as `promote:<environment>:<lock owner>`. It takes it before it reads the release for good, audits
+  and compares data, checks it again before the first view moves, and `virtual_release_lock` removes it. It lasts
+  15 minutes, like the lock on the environment, not `build_lease_minutes`.
 
 ## Why
 
@@ -38,6 +43,15 @@ create, and two runs of one environment share it (`20261228_build_leases_per_phy
 ## Impact
 
 - `interval` projects add one pre-hook. Nothing changes for models that declare nothing.
+- dbt runs the root project's on-run-start hooks before a package's (dbt-core 1.12.6), so the project's own
+  `on_run_start()` / `seed_incremental_clones()` hook takes the leases too, before it seeds or drops anything.
+- In on-run-end a run reads its leases once more. A table that a newer run took over is neither registered nor dropped,
+  and if this run had written it, the run fails and its release is not completed.
+- Cost, per physical schema of a run with `interval` models: three SELECTs, one DELETE and one MERGE on `_locks` at the
+  start (two more SELECTs when the project has its own hook), one SELECT at the end, then one SELECT per model, plus a MERGE and a SELECT when the lease is past its half. A promotion adds one MERGE
+  and three SELECTs. The bytes billed were not measured. Projects without `interval` models send no extra statement.
+- A promotion from another project only reads the source's leases, because it does not write that registry
+  (`20261105_cross_project_promote_by_clone.md`): a run that starts there during the cloning is not stopped.
 - Not covered: a statement already running when the lease is taken over, `promote --no-lock`,
   `build_lease_minutes: 0`, and writers outside dbt.
 

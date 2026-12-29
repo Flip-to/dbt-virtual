@@ -88,6 +88,7 @@ nav:
       - BigQuery SQL in Lifecycle Ops (Paid): tech_debt/bigquery_sql_in_lifecycle_ops.md
       - Jinja Fingerprint Merkle Parents (Paid): tech_debt/jinja_fingerprint_no_merkle_parents.md
       - Documentation Conventions: conventions/docs_and_specs.md
+      - Pull Request Conventions: conventions/pull_requests.md
 
 exclude_docs: |
   templates/

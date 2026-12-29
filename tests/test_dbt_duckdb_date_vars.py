@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 
+import duckdb
+import pytest
 from test_dbt_duckdb_regressions import PROJECT_YML, make_project  # noqa: F401 - fixture
 
 DAYS = "select range as day from range(date '2026-01-01', date '2026-01-11', interval 1 day)"
@@ -57,8 +59,27 @@ def _quality(proj, env: str) -> dict[str, str]:
     )
 
 
-def test_new_objects_of_a_build_over_dates_are_partial_and_refused_by_promote(make_project) -> None:  # noqa: F811
-    proj = make_project({"days": SOURCE, "events": EVENTS, "totals": TOTALS, "recent": RECENT})
+def _write(proj, *statements: str) -> None:
+    con = duckdb.connect(proj.db_path)
+    for sql in statements:
+        con.execute(sql)
+    con.close()
+
+
+@pytest.fixture(params=["batch", "per_model"])
+def make_project_in_mode(request, make_project):  # noqa: F811
+    def _make(models: dict[str, str]):
+        proj = make_project(models)
+        (proj.dir / "dbt_project.yml").write_text(
+            PROJECT_YML.replace("    use_ctas", f"    registry_write_mode: {request.param}\n    use_ctas"), encoding="utf-8"
+        )
+        return proj
+
+    return _make
+
+
+def test_new_objects_of_a_build_over_dates_are_partial_and_refused_by_promote(make_project_in_mode) -> None:
+    proj = make_project_in_mode({"days": SOURCE, "events": EVENTS, "totals": TOTALS, "recent": RECENT})
     _build(proj, "staging", "r1", WINDOW)
 
     assert _quality(proj, "staging") == {"events": "partial", "totals": "partial", "recent": "partial"}
@@ -70,9 +91,9 @@ def test_new_objects_of_a_build_over_dates_are_partial_and_refused_by_promote(ma
     assert proj.relations("analytics") == []
 
 
-def test_a_run_over_dates_leaves_a_complete_incremental_full(make_project) -> None:  # noqa: F811
+def test_a_run_over_dates_leaves_a_complete_incremental_full(make_project_in_mode) -> None:
     """The scheduled refresh: it adds days to a table that PR environments clone from."""
-    proj = make_project({"days": SOURCE, "events": EVENTS, "totals": TOTALS, "recent": RECENT})
+    proj = make_project_in_mode({"days": SOURCE, "events": EVENTS, "totals": TOTALS, "recent": RECENT})
     _build(proj, "prod", "", {})
     assert _quality(proj, "prod") == {"events": "full", "totals": "full", "recent": "full"}
 
@@ -87,11 +108,21 @@ def test_a_run_over_dates_leaves_a_complete_incremental_full(make_project) -> No
 def test_full_refresh_over_dates_and_listed_vars(make_project) -> None:  # noqa: F811
     proj = make_project({"days": SOURCE, "events": EVENTS, "totals": TOTALS, "recent": RECENT})
     _build(proj, "prod", "", {})
+    _build(proj, "staging", "", {})  # the same tables
     proj.dbt(
         "build", "--target", "prod", "--full-refresh", "--select", "events",
         "--vars", json.dumps({"_dbt_virtual_fps": _fingerprints(proj, "prod", WINDOW), "_dbt_virtual_env": "prod", **WINDOW}),
     )  # fmt: skip
     assert _quality(proj, "prod")["events"] == "partial"
+
+    # Staging's pointer still says `full`, but a release completed from it must not.
+    assert _quality(proj, "staging")["events"] == "full"
+    proj.operation("virtual_snapshot_release", {
+        "env": "staging", "release_id": "r1",
+        "models_json": json.dumps({"events": {"materialized": "incremental"}, "totals": {"materialized": "table"}}),
+    })  # fmt: skip
+    in_release = proj.query("SELECT model_name, build_quality FROM analytics_physical._releases WHERE release_id = 'r1'")
+    assert dict(in_release) == {"events": "partial", "totals": "full"}
 
     (proj.dir / "dbt_project.yml").write_text(
         PROJECT_YML.replace("    use_ctas_for_clone: true\n", "    use_ctas_for_clone: true\n    complete_build_vars: [from_day]\n"),
@@ -121,11 +152,91 @@ def test_a_run_without_a_window_stops_at_a_partial_table_until_full_refresh(make
     assert proj.query(f"select count(*) from {table}") > before
 
 
-def test_the_cli_deploys_a_partial_view_again_without_a_window(make_project) -> None:  # noqa: F811
-    over_totals = "{{ config(materialized='view') }}\nselect n, '{{ var('from_day', '') }}' as w from {{ ref('totals') }}\n"
-    proj = make_project({"days": SOURCE, "totals": TOTALS, "recent": over_totals})
-    window = ("--vars", json.dumps(WINDOW))
+GATE = " where (select case when max(stop) = 1 then error('stop now') else true end from analytics.gate)"
+
+
+def test_a_partial_table_that_is_gone_is_built_again_in_full(make_project) -> None:  # noqa: F811
+    """Also after a try that failed, and for a model that never full-refreshes."""
+    kept = EVENTS.replace("unique_key='day'", "unique_key='day', full_refresh=false")
+    proj = make_project({"days": SOURCE, "events": EVENTS.rstrip() + GATE, "kept": kept})
+    _write(proj, "CREATE TABLE analytics.gate AS SELECT 0 AS stop")
+    _build(proj, "staging", "", WINDOW)
+    assert _quality(proj, "staging") == {"events": "partial", "kept": "partial"}
+    fps = _fingerprints(proj, "staging", {})
+    tables = [f"analytics_physical.{name}__{fps[name]}" for name in ("events", "kept")]
+    _write(proj, *(f"DROP TABLE {table}" for table in tables), "UPDATE analytics.gate SET stop = 1")
+
+    _run_build(proj, "staging", "", {}, expect_ok=False)
+    assert _quality(proj, "staging") == {"events": "partial", "kept": "full"}
+    assert proj.query("SELECT * FROM analytics_physical._locks") == []
+
+    _write(proj, "UPDATE analytics.gate SET stop = 0")
+    _build(proj, "staging", "", {})
+    assert _quality(proj, "staging") == {"events": "full", "kept": "full"}
+    assert [proj.query(f"select count(*) from {table}") for table in tables] == [[(10,)], [(10,)]]
+
+
+def test_a_complete_table_that_is_gone_is_partial_when_dates_create_it_again(make_project) -> None:  # noqa: F811
+    proj = make_project({"days": SOURCE, "events": EVENTS})
+    _build(proj, "prod", "", {})
+    _write(proj, f"DROP TABLE analytics_physical.events__{_fingerprints(proj, 'prod', {})['events']}")
+    _build(proj, "prod", "", WINDOW)
+    assert _quality(proj, "prod") == {"events": "partial"}
+
+
+def test_a_table_cloned_again_over_dates_is_partial(make_project) -> None:  # noqa: F811
+    """The base table is an older version: the days between it and the window are missing."""
+    proj = make_project({"days": SOURCE, "events": EVENTS})
+    _build(proj, "prod", "", {})
+    proj.write_models({"days": SOURCE, "events": EVENTS.replace("select *", "select day, 1 as v")})
+    _build(proj, "staging", "", {})
+    assert _quality(proj, "staging") == {"events": "full"}
+    _write(proj, f"DROP TABLE analytics_physical.events__{_fingerprints(proj, 'staging', {})['events']}")
+    _build(proj, "staging", "", WINDOW)
+    assert _quality(proj, "staging") == {"events": "partial"}
+
+
+MICROBATCH = (
+    "{{ config(materialized='incremental', incremental_strategy='microbatch', event_time='day', begin='2026-01-01',"
+    " batch_size='day') }}\n"
+    "select * from {{ ref('days') }}"
+)
+EVENT_TIMES = ("--event-time-start", "2026-01-03", "--event-time-end", "2026-01-06")
+
+
+@pytest.mark.parametrize("existed", [False, True], ids=["new-table", "gone-table"])
+def test_a_microbatch_window_is_partial_also_after_a_retry(make_project, existed: bool) -> None:  # noqa: F811
+    days = "{{ config(materialized='view', virtual_env=false, event_time='day') }}\n" + DAYS + "\n"
+    # One batch fails while `stop` is 1.
+    gate = " where (select case when max(stop) = 1 and max(day) = date '2026-01-04' then error('stop now') else true end from analytics.gate, {{ ref('days') }})"
+    proj = make_project({"days": days, "events": MICROBATCH + gate + "\n"})
+    _write(proj, "CREATE TABLE analytics.gate AS SELECT 0 AS stop")
+    if existed:
+        _build(proj, "staging", "", {})
+        assert _quality(proj, "staging") == {"events": "full"}
+        _write(proj, f"DROP TABLE analytics_physical.events__{_fingerprints(proj, 'staging', {})['events']}")
+    _write(proj, "UPDATE analytics.gate SET stop = 1")
+    _run_build(proj, "staging", "", {}, *EVENT_TIMES, expect_ok=False)
+    assert _quality(proj, "staging") == ({"events": "partial"} if existed else {})
+    _write(proj, "UPDATE analytics.gate SET stop = 0")
+    proj.dbt("retry", "--target", "staging")
+    table = f"analytics_physical.events__{_fingerprints(proj, 'staging', {})['events']}"
+    assert proj.query(f"select count(*) from {table}") == [(3,)]
+    assert _quality(proj, "staging") == {"events": "partial"}
+
+
+def test_the_cli_deploys_a_partial_view_and_function_again_without_a_window(make_project) -> None:  # noqa: F811
+    """Neither reads the date, so without the quality the plan would reuse both."""
+    proj = make_project({
+        "days": SOURCE,
+        "totals": TOTALS,
+        "recent": "{{ config(materialized='view') }}\nselect n from {{ ref('totals') }}\n",
+        "plus_one": "{{ config(materialized='virtual_function', parameters='x') }}\n(x + 1)\n",
+    })  # fmt: skip
+    state = proj.dir / "state.json"
     proj.dbt("build", "--target", "staging", "--select", "days")  # not virtual: the CLI does not build it
-    assert proj.cli("build", "--env", "staging", *window) == 0
-    assert proj.cli("build", "--env", "staging") == 0
-    assert _quality(proj, "staging") == {"totals": "full", "recent": "full"}
+    assert proj.cli("build", "--env", "staging", "--vars", json.dumps(WINDOW)) == 0
+    assert _quality(proj, "staging") == {"totals": "partial", "recent": "partial", "plus_one": "partial"}
+    assert proj.cli("status", "--env", "staging", "--output", str(state)) == 0
+    assert proj.cli("build", "--env", "staging", "--state-file", str(state)) == 0
+    assert _quality(proj, "staging") == {"totals": "full", "recent": "full", "plus_one": "full"}
