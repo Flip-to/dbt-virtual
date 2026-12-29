@@ -111,6 +111,64 @@
 {%- endmacro %}
 
 
+{% macro virtual_materializations() -%}
+  {#- `vars.dbt_virtual.virtual_materializations` in lower case (none: no limit). A string would be read
+      letter by letter and turn every node plain, so anything but a list of literal names fails. -#}
+  {%- set pkg_vars = var('dbt_virtual', {}) -%}
+  {%- set value = pkg_vars.get('virtual_materializations') if pkg_vars is mapping else none -%}
+  {%- if value is none -%}
+    {{ return(none) }}
+  {%- endif -%}
+  {%- set error = "dbt-virtual: virtual_materializations must be a list of literal names, got " ~ value -%}
+  {%- if value is string or value is mapping or value is not iterable -%}
+    {{ exceptions.raise_compiler_error(error) }}
+  {%- endif -%}
+  {%- set names = [] -%}
+  {%- for name in value -%}
+    {%- if name is not string or '{' in name -%}
+      {{ exceptions.raise_compiler_error(error) }}
+    {%- endif -%}
+    {%- do names.append(name | lower) -%}
+  {%- endfor -%}
+  {{ return(names) }}
+{%- endmacro %}
+
+
+{% macro excluded_by_materialization() -%}
+  {#- Names of project nodes flagged `virtual_env` that the list leaves to plain dbt. Their registry rows
+      from earlier releases are stale: never deploy or drop the object, which dbt now owns. -#}
+  {%- set allowed = dbt_virtual.virtual_materializations() -%}
+  {%- set names = [] -%}
+  {%- if allowed is not none and graph is defined and graph.nodes is defined -%}
+    {%- for node in graph.nodes.values() -%}
+      {%- set node_cfg = dbt_virtual.node_attr(node, 'config', {}) -%}
+      {%- set flagged = dbt_virtual.node_attr(node_cfg, 'virtual_env', false) == true
+            or dbt_virtual.node_attr(dbt_virtual.node_attr(node_cfg, 'meta', {}), 'virtual_env', false) == true -%}
+      {%- if flagged and (dbt_virtual.node_attr(node_cfg, 'materialized', '') | lower) not in allowed -%}
+        {%- do names.append(dbt_virtual.node_attr(node, 'name', '')) -%}
+      {%- endif -%}
+    {%- endfor -%}
+  {%- endif -%}
+  {{ return(names) }}
+{%- endmacro %}
+
+
+{% macro forget_excluded_pointer(phys_schema, env, model_name, resource_type, schema_key) -%}
+  {#- An excluded table whose env object is still the view keeps its pointer: that is what stops `gc`
+      from dropping the physical table the view reads. -#}
+  {%- set rel = none -%}
+  {%- if resource_type == 'model' -%}
+    {%- set rel = adapter.get_relation(database=dbt_virtual.active_database(), schema=dbt_virtual.env_schema_for(env, schema_key), identifier=model_name) -%}
+  {%- endif -%}
+  {%- if rel is none or rel.type != 'view' -%}
+    {%- do dbt_virtual.exec_ddl_dml(
+      "DELETE FROM " ~ dbt_virtual.registry_relation(phys_schema, '_environments')
+      ~ " WHERE environment = '" ~ env ~ "' AND model_name = '" ~ model_name ~ "'"
+    ) -%}
+  {%- endif -%}
+{%- endmacro %}
+
+
 {% macro is_virtual_node(node) -%}
   {#- Check the node's own flag first: `get_config()` renders the whole vars mapping, and calling it
       for every node made parsing a 1,000-node project ~2.5x slower (measured on the team's project). -#}
@@ -127,7 +185,12 @@
   {%- if not flagged -%}
     {{ return(false) }}
   {%- endif -%}
-  {%- set enabled = var('dbt_virtual', {}).get('enabled', true) if var('dbt_virtual', {}) is mapping else true -%}
+  {%- set pkg_vars = var('dbt_virtual', {}) -%}
+  {%- set allowed = dbt_virtual.virtual_materializations() -%}
+  {%- if allowed is not none and (dbt_virtual.node_attr(node_cfg, 'materialized', '') | lower) not in allowed -%}
+    {{ return(false) }}
+  {%- endif -%}
+  {%- set enabled = pkg_vars.get('enabled', true) if pkg_vars is mapping else true -%}
   {{ return(enabled != false and (enabled | string | lower) != 'false') }}
 {%- endmacro %}
 

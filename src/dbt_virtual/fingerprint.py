@@ -122,6 +122,17 @@ class NodeFingerprint:
         }
 
 
+_VIRTUAL_MATERIALIZATIONS: frozenset[str] | None = None
+
+
+def set_virtual_materializations(materializations: list[str] | None) -> None:
+    """Apply `vars.dbt_virtual.virtual_materializations` to `is_virtual_node` (None: no limit)."""
+    global _VIRTUAL_MATERIALIZATIONS
+    _VIRTUAL_MATERIALIZATIONS = (
+        None if materializations is None else frozenset(m.lower() for m in materializations)
+    )
+
+
 def is_virtual_node(node: dict[str, Any]) -> bool:
     """Return True if a manifest node opts into dbt-virtual (`virtual_env: true`)."""
     # `operation` nodes are on-run-start/on-run-end hooks; they inherit `+virtual_env` from the
@@ -129,6 +140,11 @@ def is_virtual_node(node: dict[str, Any]) -> bool:
     if node.get("resource_type") not in {"model", "function"}:
         return False
     config = node.get("config") or {}
+    if (
+        _VIRTUAL_MATERIALIZATIONS is not None
+        and str(config.get("materialized") or "").lower() not in _VIRTUAL_MATERIALIZATIONS
+    ):
+        return False
     if config.get("virtual_env") is True:
         return True
     extra = config.get("extra") or {}
