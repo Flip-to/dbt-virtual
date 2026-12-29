@@ -558,3 +558,36 @@ def test_dates_in_vars_keep_a_windowed_build_out_of_prod(tmp_path: Path, capfd: 
         assert ("events", "full") in p.query(qualities + "'prod'")
     finally:
         p.drop_everything()
+
+
+def test_an_interval_table_has_one_writer(tmp_path: Path, capfd: pytest.CaptureFixture) -> None:
+    events = (
+        "{{ config(materialized='incremental', incremental_strategy='insert_overwrite',\n"
+        "    partition_by={'field': 'day', 'data_type': 'date'}, pre_hook=['{{ dbt_virtual.check_run_lease() }}'],\n"
+        "    meta={'dbt_virtual': {'interval': {'column': 'day', 'start': '2026-01-01'}}}) }}\n"
+        "select date '2026-01-09' as day, 1 as id\n"
+    )
+    p = BqProject(tmp_path, {"events": events})
+    locks = f"`{PROJECT}.{p.physical}._locks`"
+    leases = f"select owner from {locks} where environment like 'table:%'"
+    promote = ("promote", "--from", "staging", "--to", "prod", "--release", "r1", "--skip-fingerprint-check")
+    try:
+        assert p.cli("build", "--env", "staging", "--release", "r1") == 0
+        assert p.query(leases) == []
+        table = p.query(
+            f"select physical_identifier from `{PROJECT}.{p.physical}._environments` where environment = 'staging'"
+        )[0][0].split(".")[-1].strip("`")
+        p.query(
+            f"insert into {locks} (environment, owner, acquired_at, expires_at) values ('table:{table}', "
+            "'run:prod:other', current_timestamp(), timestamp_add(current_timestamp(), interval 1 hour))"
+        )
+        for args in (("build", "--env", "staging", "--full-refresh"), promote):
+            capfd.readouterr()
+            assert p.cli(*args) != 0
+            assert "holds the same physical table" in capfd.readouterr().out
+            assert p.query(leases) == [("run:prod:other",)]
+        p.query(f"delete from {locks} where true")
+        assert p.cli(*promote) == 0
+        assert p.query(leases) == []
+    finally:
+        p.drop_everything()

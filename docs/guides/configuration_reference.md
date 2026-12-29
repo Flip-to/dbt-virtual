@@ -247,7 +247,7 @@ The same layout, run on DuckDB, is covered by `tests/test_dbt_duckdb_multi_schem
 - **Type**: `{column, start, lookback}`
 - **Default**: unset
 - **What it does**:
-  Declares that an incremental model replaces whole days of `column` and can be completed day by day ([interval tracking spec](../specs/20261229_interval_tracking.md)). Today it changes nothing but the fill kind `plan` shows: `interval` (declared), `rebuild` (`table` models) or `preview_only` (every other incremental model). By declaring it you state that the model replaces whole days, that the start and end it is given alone decide which days it writes, and that it does not read its own table. `plan` refuses the declaration when it can see that it does not hold: a strategy other than `insert_overwrite` (partitioned by day on `column`) or `delete+insert` (with `column` as the only `unique_key`), `this` in the model or its hooks, `partition_expiration_days`, or companion state. It does not look inside the macros the model calls. Set it in a `.yml` file: in `config()` it is part of the raw SQL, so adding it renames the table.
+  Declares that an incremental model replaces whole days of `column` and can be completed day by day ([interval tracking spec](../specs/20261229_interval_tracking.md)). Each such table has one writer at a time (below), and `plan` shows its fill kind: `interval` (declared), `rebuild` (`table` models) or `preview_only` (every other incremental model). By declaring it you state that the model replaces whole days, that the start and end it is given alone decide which days it writes, and that it does not read its own table. `plan` refuses the declaration when it can see that it does not hold: a strategy other than `insert_overwrite` (partitioned by day on `column`) or `delete+insert` (with `column` as the only `unique_key`), `this` in the model or its hooks, `partition_expiration_days`, or companion state. It does not look inside the macros the model calls. Set it in a `.yml` file: in `config()` it is part of the raw SQL, so adding it renames the table.
 
 ```yaml
 models:
@@ -257,6 +257,17 @@ models:
         dbt_virtual:
           interval: {column: event_date, start: "2024-01-01", lookback: 3}
 ```
+
+Every `interval` model also needs the lease check as a pre-hook; a run that selects one without it stops before building anything:
+
+```yaml
+models:
+  my_project:
+    daily_events:
+      +pre-hook: "{{ dbt_virtual.check_run_lease() }}"
+```
+
+A run leases the table of every selected `interval` model in `on-run-start` (a row of `_locks`), and `promote` holds it from its checks until the views have moved. A second environment, or a run during a promotion, stops before it writes. A new run of the same environment takes over an earlier one, which then stops at its next model. A statement already running in the warehouse is not stopped. `build_lease_minutes: 0` and `promote --no-lock` turn this off.
 
 ---
 

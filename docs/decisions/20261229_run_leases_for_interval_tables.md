@@ -1,0 +1,46 @@
+---
+status: accepted
+kind: developer
+who: "Agent: Claude (session 01JdL4wNRVUN2WxXaioqombc), approved by Yuri Olive (the spec; the PR's own choices are pending its review)"
+ticket: None
+spec: docs/specs/20261229_interval_tracking.md
+prs: []
+---
+
+# An `interval` table has one writer: a lease per run, and the model checks it before writing
+
+## Context
+
+Recorded days are only true if two writers never overlap. The build lease covers only tables a run is about to
+create, and two runs of one environment share it (`20261228_build_leases_per_physical_table.md`, Impact).
+
+## Decision
+
+- Every run leases `table:<physical table>` of each selected `interval` model in `on-run-start`, as
+  `run:<environment>:<invocation id>`. A new run of an environment takes over that environment's runs.
+- The model runs `check_run_lease()` as a pre-hook: it stops when the lease row is no longer this run's, and renews
+  it once half of `build_lease_minutes` has passed. A run that selects an `interval` model without the hook is
+  refused.
+- `promote` holds the lease as `promote:<environment>:<lock owner>` until `virtual_release_lock` removes it.
+
+## Why
+
+- The package has no hook of its own that runs before a model writes: a package cannot add model hooks to the
+  project that installs it, and `ref()` is not called by every model. Refusing the missing hook keeps it from
+  being silently absent.
+- Renewing only past half of the lease keeps BigQuery DML on `_locks` out of the common case.
+
+## Alternatives
+
+- Check only in `on-run-start`: a run that was taken over would keep writing.
+- Renew before every model: one DML statement per model on one table.
+
+## Impact
+
+- `interval` projects add one pre-hook. Nothing changes for models that declare nothing.
+- Not covered: a statement already running when the lease is taken over, `promote --no-lock`,
+  `build_lease_minutes: 0`, and writers outside dbt.
+
+## Who
+
+Developer decision by the agent (session 01JdL4wNRVUN2WxXaioqombc) while implementing PR 3 of the spec.

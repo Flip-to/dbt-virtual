@@ -243,6 +243,8 @@
   {%- if model_names is none and flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry'] -%}
     {{ return('') }}
   {%- endif -%}
+  {#- `interval` tables are leased per run, before anything here reads the registry. -#}
+  {%- do dbt_virtual.acquire_run_leases() -%}
   {#- `_dbt_virtual_seeded`: models an earlier pass of this build leased and seeded (or left for dbt to build
       in full). The hook runs twice in a CLI build of a project that lists it. A second look would take a fresh clone for the leftover of a failed run. -#}
   {%- set handled = var('_dbt_virtual_seeded', none) -%}
@@ -294,7 +296,7 @@
       {%- do to_lease.update({phys_schema: []}) -%}
     {%- endif -%}
     {%- set identifier = dbt_virtual.node_attr(node, 'alias', dbt_virtual.node_attr(node, 'name', '')) -%}
-    {%- if identifier not in seed_info[phys_schema]['registered'] -%}
+    {%- if identifier not in seed_info[phys_schema]['registered'] and not (dbt_virtual.declares_interval(node) and dbt_virtual.build_lease_minutes() > 0) -%}
       {%- do to_lease[phys_schema].append(identifier) -%}
     {%- endif -%}
   {%- endfor -%}

@@ -355,6 +355,7 @@
   {%- if not execute or (flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry']) -%}
     {{ return('') }}
   {%- endif -%}
+  {%- do dbt_virtual.acquire_run_leases() -%}
   {#- Seeding first, for every selected incremental and not only the planned ones: it stops the run when another build holds a table, before any view is re-pointed. -#}
   {%- if var('_dbt_virtual_seeded', none) is not none -%}
     {%- do dbt_virtual.seed_incremental_clones() -%}

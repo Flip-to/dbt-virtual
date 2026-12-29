@@ -167,6 +167,7 @@
   {%- set phys_schema = dbt_virtual.physical_schema_for(location) -%}
   {%- set locks_rel = dbt_virtual.registry_relation(phys_schema, '_locks') -%}
   {%- do dbt_virtual.exec_ddl_dml("DELETE FROM " ~ locks_rel ~ " WHERE environment = '" ~ env ~ "' AND owner = '" ~ owner ~ "'") -%}
+  {%- do dbt_virtual.delete_leases_of(phys_schema, dbt_virtual.promote_lease_owner(env, owner)) -%}
   {{ log("dbt-virtual lock [" ~ env ~ "]: Released lock for owner='" ~ owner ~ "'", info=True) }}
 {%- endmacro %}
 
@@ -659,6 +660,21 @@
       {%- do release_rows.append(row) -%}
     {%- endif -%}
   {%- endfor -%}
+  {#- DECISION(run_leases_for_interval_tables): no run writes an `interval` table between the checks below and
+      the moved views. `virtual_release_lock` gives these leases back, on success and on every refusal. -#}
+  {%- if lock and dbt_virtual.build_lease_minutes() > 0 -%}
+    {%- set interval_names = [] -%}
+    {%- for node in graph.nodes.values() if dbt_virtual.declares_interval(node) -%}
+      {%- do interval_names.append(node.name) -%}
+    {%- endfor -%}
+    {%- set interval_tables = [] -%}
+    {%- for row in release_rows if row[1] == 'model' and row[0] in interval_names -%}
+      {%- do interval_tables.append(row[3].split('.')[-1]) -%}
+    {%- endfor -%}
+    {%- if (interval_tables | length) > 0 -%}
+      {%- do dbt_virtual.acquire_build_leases(phys_schema, interval_tables, [], dbt_virtual.promote_lease_owner(to_env, owner)) -%}
+    {%- endif -%}
+  {%- endif -%}
   {#- Nothing left to deploy is not an unsealed or stale release. -#}
   {%- set guard_problems = dbt_virtual.promotion_guard_problems(
     release_rows, to_env, release_id, expected_fps_json, allow_unsealed, require_sealed, 7, 8 if release_id != '' else none
