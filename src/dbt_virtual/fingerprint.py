@@ -723,13 +723,18 @@ def explain_fingerprint(
     return "\n".join(lines)
 
 
-def table_of_window(fp: NodeFingerprint, window: dict[str, str]) -> NodeFingerprint:
-    """The same model, in a physical table that only builds over exactly `window` write.
+def renamed(fp: NodeFingerprint, *keys: str) -> NodeFingerprint:
+    """The same code in a table that only holds what `keys` say: a date window, and an environment.
 
-    DECISION(reuse_partial_tables_of_the_same_window).
+    DECISION(reuse_partial_tables_of_the_same_window). `window_table_names` in virtual_routing.sql computes the
+    same names, hence MD5: dbt's Jinja has no SHA-256.
     """
-    text = json.dumps([fp.fingerprint, window], sort_keys=True)
-    fingerprint = hashlib.sha256(text.encode("utf-8")).hexdigest()[:DEFAULT_FINGERPRINT_LENGTH]
+    if not keys:
+        return fp
+    fingerprint = fp.fingerprint
+    for key in keys:
+        digest = hashlib.md5(f"{fingerprint}:{key}".encode(), usedforsecurity=False).hexdigest()
+        fingerprint = digest[:DEFAULT_FINGERPRINT_LENGTH]
     return replace(fp, fingerprint=fingerprint, physical_identifier=f"{fp.name}__{fingerprint}")
 
 

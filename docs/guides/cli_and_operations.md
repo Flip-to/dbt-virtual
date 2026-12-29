@@ -77,7 +77,7 @@ The clone source is `vars.dbt_virtual.base_environment`; `build` has no `--base-
 
 ### `dbt-virtual dbt <dbt args...>` (passthrough)
 
-Runs any dbt command with the Merkle fingerprints computed in Python, so a plain `build` / `run` / `test` / `ls` / `seed` / `snapshot` / `compile` / `run-operation` names physical tables exactly like `dbt-virtual build` does. dbt generates aliases while parsing (`execute` is False), where Jinja cannot see parents, so only fingerprints passed in from outside can put them in a name ([tech debt](../tech_debt/bare_dbt_run_parse_time_fingerprint.md)).
+Runs any dbt command with the Merkle fingerprints computed in Python, so a plain `build` / `run` / `test` / `ls` / `seed` / `snapshot` / `compile` / `run-operation` names physical tables exactly like `dbt-virtual build` does, except in a PR environment over a date window (`partial_build_vars`): there `build` puts the window into the name, and this command and `--print-fps` do not, so their tables are not shared. dbt generates aliases while parsing (`execute` is False), where Jinja cannot see parents, so only fingerprints passed in from outside can put them in a name ([tech debt](../tech_debt/bare_dbt_run_parse_time_fingerprint.md)).
 
 ```bash
 dbt-virtual dbt build --target staging --select state:modified+ --vars '{start_date: 2026-01-01}'

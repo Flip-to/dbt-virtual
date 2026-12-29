@@ -156,7 +156,6 @@ def classify_plan_actions(
     full_refresh: bool = False,
     registered_physical_tables: set[str] | None = None,
     partial_physical_tables: set[str] | None = None,
-    window_tables: set[str] | None = None,
     base_physical_tables: set[str] | None = None,
 ) -> dict[str, NodePlanAction]:
     """Classify each virtualized node into REUSE, SEED_INCREMENTAL, FULL_BUILD, or ROUTINE_DEPLOY.
@@ -183,10 +182,9 @@ def classify_plan_actions(
         never reused in place.
     partial_physical_tables:
         Physical tables whose latest registration is a windowed or `--empty` build
-        (`build_quality = 'partial'`). They are never cloned as an incremental seed, and reused only
-        when also in `window_tables`: another environment would inherit the missing data.
-    window_tables:
-        The tables whose names contain the date window of this build (`table_of_window`).
+        (`build_quality = 'partial'`). They are neither reused nor cloned as an incremental
+        seed: another environment would inherit the missing data. The caller leaves out the ones that
+        hold exactly the date window of this build.
     """
     env_map = env_state or {}
     base_map = base_env_state or {}
@@ -199,7 +197,6 @@ def classify_plan_actions(
     if existing_physical_tables is None:
         for model_name, fp in (*env_map.items(), *base_map.items()):
             phys_tables.add(f"{model_name}__{fp}")
-    same_window = phys_tables & set(window_tables or set())
     if partial_physical_tables:
         phys_tables -= set(partial_physical_tables)
 
@@ -231,7 +228,7 @@ def classify_plan_actions(
                     if base_fp
                     else "New virtualized routine"
                 )
-        elif not full_refresh and fp_obj.physical_identifier in phys_tables | same_window:
+        elif not full_refresh and fp_obj.physical_identifier in phys_tables:
             action = "REUSE"
             reason = f"Physical table {fp_obj.physical_identifier} already exists in warehouse (0 compute)"
         elif (

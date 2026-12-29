@@ -20,17 +20,22 @@ same PR (`docs/tech_debt/window_vars_change_fingerprints.md`).
 This amends item 2 of `docs/decisions/20261104_promotion_guards.md`, which never reused a partial table.
 
 - In a PR environment, `plan`, `build` and `run` hash the window into the fingerprint of every table and incremental
-  model, so the window is part of the physical table's name (`table_of_window`, `src/dbt_virtual/fingerprint.py`).
-  The window is the values of the `partial_build_vars` given in `--vars`, plus `--start` / `--end`.
+  model, so the window is part of the physical table's name (`renamed`, `src/dbt_virtual/fingerprint.py`).
+  The window is the values of the `partial_build_vars` given in `--vars`, plus `--start` / `--end` of `build` and
+  `run` when there is such a value. `plan` has no `--start`: give it `_dbt_virtual_start` in `--vars`.
 - `plan` and `build` reuse a partial table only when its name holds the window of this build.
 - The base environment and the environments listed in `env_schemas` keep the plain names. So do `--empty`,
   `_dbt_virtual_partial: true`, and a window var set in `dbt_project.yml` but not in `--vars`. A partial table with
   a plain name is never reused.
+- With `--select` / `--exclude`, a table whose parent is left out and not up to date also gets the environment in its
+  name: it is built from what the environment shows for that parent, so nobody else may reuse it.
+- A view or routine over such tables changes its fingerprint too, so it is deployed again when they are renamed.
 - A model whose table is already built in full keeps the plain name and is reused, as before.
 - Nothing else about a partial table changes: it is not promoted, not cloned as an incremental seed, and not read by
   a deferred `ref()`.
 - The pointer of a reused table takes the `build_quality` the table was built with, in the statement that writes the
-  pointer. A rollback writes back the quality of the release row.
+  pointer, and `partial` when the table is no longer registered. A rollback writes `partial` when the release row or
+  the table's latest registration says so.
 
 ## Why
 
@@ -54,7 +59,8 @@ nothing to withdraw when another build, an interrupted one or an older version o
 - Reuse needs a window that stays the same: set it from the PR's creation date, not from today.
 - `dbt-virtual run` with a window refuses an environment whose tables were built without it, unless `--allow-changes`.
 - `promote` refuses such a release for two reasons: its fingerprints match no code, and its rows are `partial`.
-- `plan --print-fps` prints plain fingerprints: a bare dbt run that uses them builds tables that are not reused.
+- `plan --print-fps` and `dbt-virtual dbt` use plain fingerprints: tables built with them over a window are not
+  reused. `dbt-virtual dbt --env <env> ... --defer` still finds the tables that `build` made for the same window.
 - A table built from a windowed parent stays in use after a full build of that parent appears.
 - An `--empty` or otherwise partial run without a window still writes to plain names, as before
   (`docs/tech_debt/partial_run_can_overwrite_a_full_table.md`).

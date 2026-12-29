@@ -20,7 +20,7 @@ from dbt_virtual.fingerprint import (
     compute_manifest_fingerprints,
     explain_fingerprint,
     is_virtual_node,
-    table_of_window,
+    renamed,
     write_fingerprints_file,
 )
 from dbt_virtual.planner import (
@@ -76,6 +76,9 @@ def _load_state_file(
     return env_state, base_env_state, existing_tables, registered
 
 
+_TABLE_TYPES = ("table", "incremental")
+
+
 def _build_window(ns: argparse.Namespace, project_dir: Path) -> dict[str, str] | None:
     """The date window of a build in a PR environment; None without one.
 
@@ -100,31 +103,65 @@ def _build_window(ns: argparse.Namespace, project_dir: Path) -> dict[str, str] |
     return None if base_env is None or ns.env == base_env else window
 
 
-def _name_tables_after_the_window(
-    fps: dict[str, NodeFingerprint], window: dict[str, str] | None, keep: set[str]
-) -> tuple[dict[str, NodeFingerprint], set[str]]:
-    """`fps` with the tables of this window (but the nodes in `keep`), and the names of those tables."""
-    if not window:
-        return fps, set()
-    named = {
-        uid: table_of_window(fp, window)
+def _window_key(window: dict[str, str]) -> str:
+    return hashlib.sha256(json.dumps(window, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _ancestors(manifest: dict, uid: str) -> set[str]:
+    nodes = manifest.get("nodes") or {}
+    found: set[str] = set()
+    todo = [uid]
+    while todo:
+        for parent in ((nodes.get(todo.pop()) or {}).get("depends_on") or {}).get("nodes") or []:
+            if parent not in found:
+                found.add(parent)
+                todo.append(parent)
+    return found
+
+
+def _rename_nodes(
+    manifest: dict, fps: dict[str, NodeFingerprint], keys: dict[str, tuple[str, ...]]
+) -> dict[str, NodeFingerprint]:
+    """`fps` with the tables in `keys` renamed. A view or routine over them changes too: with
+    `ref_resolution: physical` its DDL names those tables, so it must be deployed again."""
+    out = {uid: renamed(fp, *keys.get(uid, ())) for uid, fp in fps.items()}
+    for uid, fp in fps.items():
+        if fp.materialized not in _TABLE_TYPES:
+            parents = sorted(out[p].physical_identifier for p in _ancestors(manifest, uid) & keys.keys())
+            out[uid] = renamed(fp, *parents)
+    return out
+
+
+def _tables_with_other_parents(
+    manifest: dict, fps: dict[str, NodeFingerprint], selected: set[str], stale: set[str]
+) -> set[str]:
+    """Selected tables with an ancestor that the selection leaves out and that is not up to date: they are built
+    from what the environment shows for it, so no other build may take them for the whole window."""
+    left_out = {uid for uid in stale if fps[uid].name not in selected}
+    return {
+        uid
         for uid, fp in fps.items()
-        if uid not in keep and fp.materialized in {"table", "incremental"}
+        if fp.materialized in _TABLE_TYPES and fp.name in selected and _ancestors(manifest, uid) & left_out
     }
-    return {**fps, **named}, {fp.physical_identifier for fp in named.values()}
 
 
 def _plan(
-    ns: argparse.Namespace, project_dir: Path, fps: dict[str, NodeFingerprint]
+    ns: argparse.Namespace,
+    project_dir: Path,
+    manifest: dict,
+    fps: dict[str, NodeFingerprint],
+    window: dict[str, str] | None,
+    selected: set[str] | None = None,
 ) -> tuple[dict[str, NodeFingerprint], dict[str, NodePlanAction]]:
-    """The action per node, with the fingerprints it is planned for.
+    """The action per node, with the fingerprints it is planned for. `selected`: model names, None for all.
 
     TECH_DEBT(window_vars_change_fingerprints): the models a window does not affect get a table per window too,
     unless a complete table of the same code exists.
     """
     env_state, base_env_state, existing_tables, registered = _load_state_file(ns.state_file)
+    partial = _load_partial_tables(ns.state_file) or set()
 
-    def classify(fps: dict[str, NodeFingerprint], window_tables: set[str]) -> dict[str, NodePlanAction]:
+    def classify(fps: dict[str, NodeFingerprint], same_window: set[str]) -> dict[str, NodePlanAction]:
         return classify_plan_actions(
             fps,
             env_state=env_state,
@@ -132,18 +169,29 @@ def _plan(
             existing_physical_tables=existing_tables,
             full_refresh=getattr(ns, "full_refresh", False),
             registered_physical_tables=registered,
-            partial_physical_tables=_load_partial_tables(ns.state_file),
+            partial_physical_tables=partial - same_window,
             base_physical_tables=_load_base_tables(ns.state_file),
-            window_tables=window_tables,
         )
 
     actions = classify(fps, set())
-    window = _build_window(ns, project_dir)
     if window is None:
         return fps, actions
-    complete = {uid for uid, act in actions.items() if act.action == "REUSE"}
-    fps, window_tables = _name_tables_after_the_window(fps, window, complete)
-    return fps, classify(fps, window_tables)
+    window_key = _window_key(window)
+    keys: dict[str, tuple[str, ...]] = {
+        uid: (window_key,)
+        for uid, fp in fps.items()
+        if fp.materialized in _TABLE_TYPES and actions[uid].action != "REUSE"
+    }
+    named = _rename_nodes(manifest, fps, keys)
+    same_window = {named[uid].physical_identifier for uid in keys}
+    actions = classify(named, same_window)
+    if selected is not None:
+        stale = {uid for uid, act in actions.items() if act.action != "REUSE"}
+        for uid in _tables_with_other_parents(manifest, named, selected, stale) & stale:
+            keys[uid] = (window_key, ns.env)
+        named = _rename_nodes(manifest, fps, keys)
+        actions = classify(named, same_window)
+    return named, actions
 
 
 def _load_partial_tables(state_path: str | None) -> set[str]:
@@ -180,26 +228,26 @@ def _source_location_args(value: str | None) -> dict[str, object]:
 _DEFAULT_ENV_SCHEMAS = {"staging": "staging", "prod": "prod"}
 
 
-def _package_vars(project_dir: Path) -> dict[str, object]:
-    """`vars.dbt_virtual` of dbt_project.yml, unrendered; empty when it cannot be read."""
+def _project_vars(project_dir: Path) -> dict[str, object]:
+    """`vars` of dbt_project.yml, unrendered; empty when it cannot be read."""
     try:
         import yaml
 
         project = yaml.safe_load((project_dir / "dbt_project.yml").read_text(encoding="utf-8")) or {}
-        return dict((project.get("vars") or {}).get("dbt_virtual") or {})
+        return dict(project.get("vars") or {})
     except Exception:  # noqa: BLE001 - no project file / unparsable: use the defaults
         return {}
 
 
+def _package_vars(project_dir: Path) -> dict[str, object]:
+    """`vars.dbt_virtual` of dbt_project.yml, unrendered."""
+    values = _project_vars(project_dir).get("dbt_virtual")
+    return dict(values) if isinstance(values, dict) else {}
+
+
 def _project_var_names(project_dir: Path) -> set[str]:
     """Names set under `vars:` of dbt_project.yml, for every package or for one."""
-    import yaml
-
-    try:
-        project = yaml.safe_load((project_dir / "dbt_project.yml").read_text(encoding="utf-8")) or {}
-    except (OSError, yaml.YAMLError):
-        return set()
-    values = project.get("vars") or {}
+    values = _project_vars(project_dir)
     return {str(k) for scope in (values, *values.values()) if isinstance(scope, dict) for k in scope}
 
 
@@ -583,6 +631,9 @@ def cmd_dbt_passthrough(project_dir_arg: str, argv: list[str]) -> int:
     merged: dict[str, object] = {**user_vars, "_dbt_virtual_fps": by_name}
     if env:
         merged["_dbt_virtual_env"] = env
+        window = _build_window(argparse.Namespace(env=env, vars=json.dumps(user_vars)), project_dir)
+        if window:
+            merged["_dbt_virtual_window"] = _window_key(window)
     return _run_dbt([*_strip_option(argv, "--vars"), "--vars", json.dumps(merged)], project_dir)
 
 
@@ -631,7 +682,7 @@ def cmd_plan(ns: argparse.Namespace) -> int:
         print(json.dumps(_fps_by_name(fps), separators=(",", ":"), sort_keys=True))
         return 0
 
-    fps, actions = _plan(ns, project_dir, fps)
+    fps, actions = _plan(ns, project_dir, manifest, fps, _build_window(ns, project_dir))
     write_fingerprints_file(fps, out_file)
 
     counts: dict[str, int] = {}
@@ -678,7 +729,20 @@ def cmd_build(ns: argparse.Namespace) -> int:
     manifest = _load_manifest(project_dir)
     fps = _fingerprints(manifest, ns)
     out_file = project_dir / ".dbt_virtual" / "fingerprints.json"
-    fps, actions = _plan(ns, project_dir, fps)
+    selected: set[str] | None = None
+    if ns.select or ns.exclude:
+        selected = _selected_model_names(
+            project_dir,
+            _dbt_target(ns),
+            ns.select,
+            exclude=ns.exclude,
+            user_vars=_user_vars(ns),
+            state_args=_state_args(ns),
+        )
+        if selected is None:
+            return 1
+    window = _build_window(ns, project_dir)
+    fps, actions = _plan(ns, project_dir, manifest, fps, window, selected)
     write_fingerprints_file(fps, out_file)
     models_to_build, reused_models = compute_dbt_select_for_build(actions)
 
@@ -689,6 +753,8 @@ def cmd_build(ns: argparse.Namespace) -> int:
         "_dbt_virtual_env": ns.env,
         "_dbt_virtual_release": ns.release or "",
     }
+    if window:
+        dbt_vars["_dbt_virtual_window"] = _window_key(window)
     if ns.start:
         dbt_vars["_dbt_virtual_start"] = ns.start
     if ns.end:
@@ -715,18 +781,8 @@ def cmd_build(ns: argparse.Namespace) -> int:
     # to an unscoped `dbt build` (which would build the whole project). `dbt build` of an empty
     # selection runs no hooks, so REUSE sync and the snapshot take one `run-operation` instead.
     # A user `--select` narrows the plan, it never widens it: REUSE nodes only get a view pointer,
-    # whatever the selector matches. Resolve the selector with `dbt ls` and intersect.
-    if ns.select or ns.exclude:
-        selected = _selected_model_names(
-            project_dir,
-            _dbt_target(ns),
-            ns.select,
-            exclude=ns.exclude,
-            user_vars=_user_vars(ns),
-            state_args=_state_args(ns),
-        )
-        if selected is None:
-            return 1
+    # whatever the selector matches. The selector was resolved with `dbt ls` above: intersect.
+    if selected is not None:
         models_to_build = sorted(n for n in models_to_build if n in selected)
     if not models_to_build:
         if reused_models:
@@ -860,8 +916,12 @@ def cmd_run(ns: argparse.Namespace) -> int:
 
     manifest = _load_manifest(project_dir)
     # A windowed run may only refresh tables of its own window, never a complete one the environment reuses.
-    fps, _ = _name_tables_after_the_window(_fingerprints(manifest, ns), _build_window(ns, project_dir), set())
-    write_fingerprints_file(fps, project_dir / ".dbt_virtual" / "fingerprints.json")
+    plain = fps = _fingerprints(manifest, ns)
+    window = _build_window(ns, project_dir)
+    keys: dict[str, tuple[str, ...]] = {}
+    if window:
+        keys = {uid: (_window_key(window),) for uid, fp in plain.items() if fp.materialized in _TABLE_TYPES}
+        fps = _rename_nodes(manifest, plain, keys)
 
     if ns.state_file:
         env_state, _base, _existing, _registered = _load_state_file(ns.state_file)
@@ -875,17 +935,23 @@ def cmd_run(ns: argparse.Namespace) -> int:
             return rc or 1
         env_state = dict(state.get("env_state") or {})
 
-    candidates = sorted(
-        (fp for fp in fps.values() if fp.materialized in {"table", "incremental"}),
-        key=lambda fp: fp.name,
-    )
+    selected: set[str] | None = None
     if ns.select:
         selected = _selected_model_names(
             project_dir, _dbt_target(ns), ns.select, user_vars=_user_vars(ns)
         )
         if selected is None:
             return 1
-        candidates = [fp for fp in candidates if fp.name in selected]
+        if window:
+            stale = {uid for uid, fp in fps.items() if env_state.get(fp.name) != fp.fingerprint}
+            for uid in _tables_with_other_parents(manifest, fps, selected, stale):
+                keys[uid] = (_window_key(window), ns.env)
+            fps = _rename_nodes(manifest, plain, keys)
+    write_fingerprints_file(fps, project_dir / ".dbt_virtual" / "fingerprints.json")
+    candidates = sorted(
+        (fp for fp in fps.values() if fp.materialized in _TABLE_TYPES and (selected is None or fp.name in selected)),
+        key=lambda fp: fp.name,
+    )
     if not candidates:
         print("dbt-virtual run: no virtual table or incremental models to run.")
         return 0

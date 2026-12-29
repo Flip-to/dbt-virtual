@@ -498,8 +498,8 @@
       'physical_identifier': row[3],
       'routine_ddl': row[4],
       'schema_key': dbt_virtual.row_value(row, schema_key_index),
-      'build_quality': dbt_virtual.row_value(row, 7),
-      'sealed_at': dbt_virtual.row_value(row, 8),
+      'build_quality': dbt_virtual.row_value(row, schema_key_index + 1),
+      'sealed_at': dbt_virtual.row_value(row, schema_key_index + 2),
       'group': 0 if row[1] == 'model' else 1,
       'depth': depths.get(row[0], 0),
       'rank': {'view': 0, 'function': 1, 'virtual_function': 1, 'table_function': 2}.get(row[1], 3)
@@ -937,7 +937,7 @@
     `<physical_schema>`. Avoids invoking `dbt build` on unchanged models while keeping `<env_schema>.<model>`
     views and `_environments` / `_releases` up to date.
     Each pointer takes the `build_quality` its table was built with, in the statement that writes it: a reused
-    `partial` table must stay refused by `virtual_promote`.
+    `partial` table must stay refused by `virtual_promote`. A table that is no longer registered counts as partial.
   -#}
   {%- set cfg = dbt_virtual.get_config() -%}
   {%- set models_map = fromjson(models_json) if models_json is string else models_json -%}
@@ -945,7 +945,7 @@
   {%- set ensured_registries = [] -%}
   {%- set authorized_schemas = [] -%}
   {%- set pointers = {} -%}  {#- {physical schema: rows}: one statement per location, not one per model -#}
-  {%- set moved = [] -%}
+  {%- set qualities = {} -%}
 
   {%- for model_name, fp in models_map.items() -%}
     {#- A model's table and registry are in the location of its node. -#}
@@ -970,27 +970,28 @@
     {%- set view_node = dbt_virtual.virtual_node_by_name(model_name) -%}
     {%- do dbt_virtual.create_env_view(view_rel, phys_rel, view_node, phys_schema, authorized_schemas) -%}
 
-    {%- if dbt_virtual.companion_depart(node, env, fp) -%}
-      {%- do moved.append(model_name) -%}
+    {%- if phys_schema not in qualities -%}
+      {%- do qualities.update({phys_schema: dbt_virtual.physical_table_quality(phys_schema)}) -%}
     {%- endif -%}
-    {%- do pointers.setdefault(phys_schema, []).append({
+    {%- set row = {
       'name': model_name, 'resource_type': 'model', 'fingerprint': fp,
-      'physical_identifier': phys_schema ~ '.' ~ phys_table, 'release_id': release_id, 'schema_key': schema_key
-    }) -%}
+      'physical_identifier': phys_schema ~ '.' ~ phys_table, 'release_id': release_id, 'schema_key': schema_key,
+      'build_quality': qualities[phys_schema].get(phys_table, 'partial') or 'full'
+    } -%}
+    {%- if dbt_virtual.companion_depart(node, env, fp) -%}
+      {#- A reused table keeps its data, so the environment's state must become the table's: right after its pointer,
+          because a retry only restores the models whose pointer still has to move. -#}
+      {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.upsert_environment_pointers_sql(phys_schema, env, [row])) -%}
+      {%- do dbt_virtual.restore_companion_state(model_name, fp, env, prefer_env=cfg.get('base_environment', 'prod')) -%}
+    {%- else -%}
+      {%- do pointers.setdefault(phys_schema, []).append(row) -%}
+    {%- endif -%}
   {%- endfor -%}
 
   {%- for phys_schema, rows in pointers.items() -%}
-    {%- set quality = dbt_virtual.physical_table_quality(phys_schema) -%}
-    {%- for row in rows -%}
-      {%- do row.update({'build_quality': quality.get(row['physical_identifier'].split('.')[-1]) or 'full'}) -%}
-    {%- endfor -%}
     {%- for some_rows in rows | batch(200) -%}
       {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.upsert_environment_pointers_sql(phys_schema, env, some_rows)) -%}
     {%- endfor -%}
-  {%- endfor -%}
-  {%- for model_name in moved -%}
-    {#- A reused table keeps its data, so the environment's state must become the table's. -#}
-    {%- do dbt_virtual.restore_companion_state(model_name, models_map[model_name], env, prefer_env=cfg.get('base_environment', 'prod')) -%}
   {%- endfor -%}
 {%- endmacro %}
 
@@ -1224,10 +1225,8 @@
     {{ dbt_virtual.fail_releasing_lock(lock, env, owner, location, "dbt-virtual rollback: No models found for release " ~ target_release) }}
   {%- endif -%}
   {%- set ordered = dbt_virtual.ordered_registry_rows(rows.rows, 5) -%}
-  {%- set qualities = {} -%}
-  {%- for row in rows.rows -%}
-    {%- do qualities.update({row[0]: dbt_virtual.row_value(row, 6)}) -%}
-  {%- endfor -%}
+  {#- A partial run may have overwritten a table since the release was built in full. -#}
+  {%- set quality = dbt_virtual.physical_table_quality(phys_schema) -%}
   {#- Pre-flight: every physical table of the target release must still exist (GC may have
       dropped it), otherwise the rollback would stop halfway with views re-pointed. -#}
   {%- for item in ordered -%}
@@ -1282,7 +1281,7 @@
     {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.upsert_environment_pointers_sql(phys_schema, env, [{
       'name': model_name, 'resource_type': resource_type, 'fingerprint': fp,
       'physical_identifier': phys_ident, 'release_id': target_release, 'schema_key': schema_key,
-      'build_quality': qualities.get(model_name) or 'full'
+      'build_quality': 'partial' if 'partial' in [item['build_quality'], quality.get(item['physical_identifier'].split('.')[-1])] else 'full'
     }])) -%}
     {%- if resource_type == 'model' -%}
       {#- Back to the table's own state, so the next run does not skip what it never consumed. -#}

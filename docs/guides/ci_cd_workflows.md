@@ -119,7 +119,7 @@ listed (`drop-env` and `init-env` refuse it, `dbt-virtual promote` audits it).
 
 The base must be built in full. A staging built over a date window (`partial_build_vars`) or with `--empty` cannot be
 one: its tables are marked `partial`, `init-env` refuses to start from it, and the PR builds
-every table model, also the unchanged ones, unless it passes exactly the same window.
+every table model, also the unchanged ones, unless another PR environment built them over exactly the same window.
 
 ---
 

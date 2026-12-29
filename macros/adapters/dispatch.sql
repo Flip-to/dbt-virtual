@@ -659,8 +659,9 @@
 {% macro upsert_environment_pointers_sql(physical_schema, env_name, rows, database=none) -%}
   {#-
     DECISION(atomic_registry_upserts): multi-row form of `upsert_environment_pointer_sql`
-    (also used for one row) for `flush_registry`: ONE statement for N pointers of one environment, so
-    the replace of a pointer is atomic on every adapter. `rows` are dicts with `name`,
+    (also used for one row) for `flush_registry`, `virtual_sync_reused_views` and `virtual_rollback` (the
+    last two pass `build_quality`; `flush_registry` stamps it afterwards): ONE statement for N pointers of one
+    environment, so the replace of a pointer is atomic on every adapter. `rows` are dicts with `name`,
     `resource_type`, `fingerprint`, `physical_identifier`, `release_id`, `schema_key` and, in all
     rows or in none, `build_quality`; names must be unique within `rows` (MERGE rejects a source
     that matches one target row twice).

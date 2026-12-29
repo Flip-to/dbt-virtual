@@ -12,8 +12,10 @@ from pathlib import Path
 import duckdb
 import pytest
 
-from dbt_virtual.cli import _build_window
+from dbt_virtual.cli import _build_window, _rename_nodes, _window_key
+from dbt_virtual.fingerprint import NodeFingerprint, renamed
 from tests.test_dbt_duckdb_promote_guards import _project
+from tests.test_macros_execution import MacroTestHarness
 
 WINDOW = ("--vars", "{backfill_start: 2026-11-02}")
 QUALITY = "SELECT DISTINCT build_quality FROM analytics_physical._environments WHERE environment = "
@@ -25,9 +27,9 @@ def _build(proj, env: str, *args: str) -> None:
     assert proj.cli("build", "--env", env, "--target", "staging", "--state-file", state, *args) == 0
 
 
-def _table_of(proj, env: str) -> str:
+def _table_of(proj, env: str, model: str = "daily") -> str:
     return proj.query(
-        f"SELECT physical_identifier FROM analytics_physical._environments WHERE environment = '{env}' AND model_name = 'daily'"
+        f"SELECT physical_identifier FROM analytics_physical._environments WHERE environment = '{env}' AND model_name = '{model}'"
     )[0][0]
 
 
@@ -82,15 +84,77 @@ def test_a_window_never_overwrites_a_full_table(tmp_path: Path) -> None:
     assert _marked(proj, table)
 
 
+def test_a_table_built_from_another_windows_parent_is_not_shared(tmp_path: Path) -> None:
+    proj = _project(tmp_path)
+    other = ("--vars", "{backfill_start: 2026-11-03}")
+    _build(proj, "pr_1", *WINDOW)
+    _build(proj, "pr_1", *other, "--select", "daily")  # reads `events` of the first window: 2 rows, not 1
+    mixed = _table_of(proj, "pr_1")
+    assert proj.query(f"SELECT n FROM {mixed}") == [(2,)]
+    # `dbt-virtual dbt --defer` still finds the environment's tables of its window.
+    state = tmp_path / "state"
+    proj.dbt("parse", "--target", "prod", "--target-path", str(state))
+    show = ("show", "--quiet", "--output", "json", "--target", "staging", "--defer", "--state", str(state))
+    assert proj.cli("dbt", "--env", "pr_1", *show, "--inline", "select n from {{ ref('daily') }}", *other) == 0
+
+    _build(proj, "pr_2", *other)
+    assert proj.query(f"SELECT n FROM {_table_of(proj, 'pr_2')}") == [(1,)]
+    _build(proj, "pr_1", *other)
+    assert _table_of(proj, "pr_1") == _table_of(proj, "pr_2") != mixed
+
+
 def test_pointers_keep_the_quality_of_their_table(tmp_path: Path) -> None:
     proj = _project(tmp_path)
-    fps = proj.build("staging", "")
+    fps = proj.build("staging", "r_full")
     _build(proj, "pr_2", *WINDOW, "--release", "r1")
     assert proj.query(QUALITY + "'pr_2'") == [("partial",)]
-    proj.operation("virtual_sync_reused_views", {"env": "pr_2", "models_json": fps})
+    sync = {"env": "pr_2", "models_json": fps}
+    proj.operation("virtual_sync_reused_views", sync)
     assert proj.query(QUALITY + "'pr_2'") == [("full",)]
     proj.operation("virtual_rollback", {"env": "pr_2", "to_release": "r1"})
     assert proj.query(QUALITY + "'pr_2'") == [("partial",)]
+
+    # The release says `full`, but a partial run overwrote its tables since.
+    con = duckdb.connect(proj.db_path)
+    con.execute("UPDATE analytics_physical._environments SET build_quality = 'partial', updated_at = now() WHERE environment = 'staging'")
+    con.close()
+    proj.operation("virtual_rollback", {"env": "staging", "to_release": "r_full"})
+    assert proj.query(QUALITY + "'staging'") == [("partial",)]
+
+    # Nothing vouches for a table that is not registered any more.
+    con = duckdb.connect(proj.db_path)
+    con.execute("DELETE FROM analytics_physical._environments")
+    con.execute("DELETE FROM analytics_physical._releases")
+    con.close()
+    proj.operation("virtual_sync_reused_views", sync)
+    assert proj.query(QUALITY + "'pr_2'") == [("partial",)]
+
+
+def _fp(name: str, materialized: str) -> NodeFingerprint:
+    return NodeFingerprint(f"model.p.{name}", name, "model", materialized, "0123456789ab", f"{name}__0123456789ab")
+
+
+def test_a_view_is_deployed_again_when_a_table_below_it_is_renamed() -> None:
+    parents = {"v": ["t"], "w": ["v"], "alone": []}
+    manifest = {"nodes": {f"model.p.{n}": {"depends_on": {"nodes": [f"model.p.{p}" for p in ps]}} for n, ps in parents.items()}}
+    fps = {f"model.p.{n}": _fp(n, "table" if n == "t" else "view") for n in ("t", "v", "w", "alone")}
+    first = _rename_nodes(manifest, fps, {"model.p.t": ("a",)})
+    second = _rename_nodes(manifest, fps, {"model.p.t": ("b",)})
+    moved = {fp.name for uid, fp in first.items() if fp.fingerprint != second[uid].fingerprint}
+    assert moved == {"t", "v", "w"}
+    assert _rename_nodes(manifest, fps, {}) == fps
+
+
+def test_the_macro_names_window_tables_like_the_cli() -> None:
+    key, plain = _window_key({"since": "2026-11-02"}), _fp("t", "table")
+    harness = MacroTestHarness(
+        vars_dict={"_dbt_virtual_window": key, "_dbt_virtual_env": "pr_1", "_dbt_virtual_fps": {"t": plain.fingerprint}}
+    )
+    names = harness.call_macro("window_table_names", "t")
+    assert names[:2] == [renamed(plain, *keys).physical_identifier for keys in ((key,), (key, "pr_1"))]
+    assert names[2] == renamed(plain, "pr_1").physical_identifier
+    del harness.vars_dict["_dbt_virtual_window"]
+    assert harness.call_macro("window_table_names", "t") == []
 
 
 def test_the_window_of_a_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
