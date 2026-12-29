@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -721,6 +721,16 @@ def explain_fingerprint(
                 _render(parent)
                 stack.extend(details[parent]["upstream_fingerprints"])
     return "\n".join(lines)
+
+
+def table_of_window(fp: NodeFingerprint, window: dict[str, str]) -> NodeFingerprint:
+    """The same model, in a physical table that only builds over exactly `window` write.
+
+    DECISION(reuse_partial_tables_of_the_same_window).
+    """
+    text = json.dumps([fp.fingerprint, window], sort_keys=True)
+    fingerprint = hashlib.sha256(text.encode("utf-8")).hexdigest()[:DEFAULT_FINGERPRINT_LENGTH]
+    return replace(fp, fingerprint=fingerprint, physical_identifier=f"{fp.name}__{fingerprint}")
 
 
 def write_fingerprints_file(

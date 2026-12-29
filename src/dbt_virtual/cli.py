@@ -16,12 +16,15 @@ from typing import ClassVar
 from dbt_virtual import __version__
 from dbt_virtual.fingerprint import (
     MissingCompiledCodeError,
+    NodeFingerprint,
     compute_manifest_fingerprints,
     explain_fingerprint,
     is_virtual_node,
+    table_of_window,
     write_fingerprints_file,
 )
 from dbt_virtual.planner import (
+    NodePlanAction,
     classify_plan_actions,
     compute_dbt_select_for_build,
     diff_manifests,
@@ -74,10 +77,11 @@ def _load_state_file(
 
 
 def _build_window(ns: argparse.Namespace, project_dir: Path) -> dict[str, str] | None:
-    """The date window of this build, as `build_window()` in guards.sql records it; None without one.
+    """The date window of a build in a PR environment; None without one.
 
-    None as well when dbt_project.yml sets a window var that `--vars` does not: the macro reads both. A build that
-    still disagrees with the macro is stopped by `assert_same_window` before a view moves.
+    The values of the `partial_build_vars` given in `--vars`, and `--start` / `--end`. None as well in the base
+    environment and the ones of `env_schemas`, with `--empty` or `_dbt_virtual_partial`, and when dbt_project.yml
+    sets a window var that `--vars` does not: the window is then not known here.
     """
     user_vars = _user_vars(ns)
     names = _package_vars(project_dir).get("partial_build_vars")
@@ -90,25 +94,56 @@ def _build_window(ns: argparse.Namespace, project_dir: Path) -> dict[str, str] |
         key = f"_dbt_virtual_{name}"
         if value := getattr(ns, name, None) or user_vars.get(key):
             window[key] = str(value)
-    return window
-
-
-def _same_window_tables(ns: argparse.Namespace, project_dir: Path) -> set[str]:
-    """Partial tables of the state snapshot that this build may reuse.
-
-    DECISION(reuse_partial_tables_of_the_same_window): built with exactly this window, and only for an ephemeral
-    environment, never for the base environment or one listed in `env_schemas`.
-    TECH_DEBT(window_vars_change_fingerprints): also asked of models the window does not affect.
-    """
-    window = _build_window(ns, project_dir) if ns.state_file else None
-    if window is None:
-        return set()
-    recorded = json.loads(Path(ns.state_file).read_text(encoding="utf-8")).get("partial_windows") or {}
-    tables = {table for table, text in recorded.items() if json.loads(text) == window}
-    if not tables or ns.env in _listed_environments(project_dir):
-        return set()
+    if ns.env in _listed_environments(project_dir):
+        return None
     base_env = _base_environment(project_dir)
-    return set() if base_env is None or ns.env == base_env else tables
+    return None if base_env is None or ns.env == base_env else window
+
+
+def _name_tables_after_the_window(
+    fps: dict[str, NodeFingerprint], window: dict[str, str] | None, keep: set[str]
+) -> tuple[dict[str, NodeFingerprint], set[str]]:
+    """`fps` with the tables of this window (but the nodes in `keep`), and the names of those tables."""
+    if not window:
+        return fps, set()
+    named = {
+        uid: table_of_window(fp, window)
+        for uid, fp in fps.items()
+        if uid not in keep and fp.materialized in {"table", "incremental"}
+    }
+    return {**fps, **named}, {fp.physical_identifier for fp in named.values()}
+
+
+def _plan(
+    ns: argparse.Namespace, project_dir: Path, fps: dict[str, NodeFingerprint]
+) -> tuple[dict[str, NodeFingerprint], dict[str, NodePlanAction]]:
+    """The action per node, with the fingerprints it is planned for.
+
+    TECH_DEBT(window_vars_change_fingerprints): the models a window does not affect get a table per window too,
+    unless a complete table of the same code exists.
+    """
+    env_state, base_env_state, existing_tables, registered = _load_state_file(ns.state_file)
+
+    def classify(fps: dict[str, NodeFingerprint], window_tables: set[str]) -> dict[str, NodePlanAction]:
+        return classify_plan_actions(
+            fps,
+            env_state=env_state,
+            base_env_state=base_env_state,
+            existing_physical_tables=existing_tables,
+            full_refresh=getattr(ns, "full_refresh", False),
+            registered_physical_tables=registered,
+            partial_physical_tables=_load_partial_tables(ns.state_file),
+            base_physical_tables=_load_base_tables(ns.state_file),
+            window_tables=window_tables,
+        )
+
+    actions = classify(fps, set())
+    window = _build_window(ns, project_dir)
+    if window is None:
+        return fps, actions
+    complete = {uid for uid, act in actions.items() if act.action == "REUSE"}
+    fps, window_tables = _name_tables_after_the_window(fps, window, complete)
+    return fps, classify(fps, window_tables)
 
 
 def _load_partial_tables(state_path: str | None) -> set[str]:
@@ -596,17 +631,8 @@ def cmd_plan(ns: argparse.Namespace) -> int:
         print(json.dumps(_fps_by_name(fps), separators=(",", ":"), sort_keys=True))
         return 0
 
-    env_state, base_env_state, existing_tables, registered = _load_state_file(ns.state_file)
-    actions = classify_plan_actions(
-        fps,
-        env_state=env_state,
-        base_env_state=base_env_state,
-        existing_physical_tables=existing_tables,
-        registered_physical_tables=registered,
-        partial_physical_tables=_load_partial_tables(ns.state_file),
-        base_physical_tables=_load_base_tables(ns.state_file),
-        same_window_tables=_same_window_tables(ns, project_dir),
-    )
+    fps, actions = _plan(ns, project_dir, fps)
+    write_fingerprints_file(fps, out_file)
 
     counts: dict[str, int] = {}
     for act in actions.values():
@@ -652,20 +678,8 @@ def cmd_build(ns: argparse.Namespace) -> int:
     manifest = _load_manifest(project_dir)
     fps = _fingerprints(manifest, ns)
     out_file = project_dir / ".dbt_virtual" / "fingerprints.json"
+    fps, actions = _plan(ns, project_dir, fps)
     write_fingerprints_file(fps, out_file)
-
-    env_state, base_env_state, existing_tables, registered = _load_state_file(ns.state_file)
-    actions = classify_plan_actions(
-        fps,
-        env_state=env_state,
-        base_env_state=base_env_state,
-        existing_physical_tables=existing_tables,
-        full_refresh=ns.full_refresh,
-        registered_physical_tables=registered,
-        partial_physical_tables=_load_partial_tables(ns.state_file),
-        base_physical_tables=_load_base_tables(ns.state_file),
-        same_window_tables=_same_window_tables(ns, project_dir),
-    )
     models_to_build, reused_models = compute_dbt_select_for_build(actions)
 
     by_name = {fp.name: fp.fingerprint for fp in fps.values()}
@@ -845,7 +859,8 @@ def cmd_run(ns: argparse.Namespace) -> int:
             return rc
 
     manifest = _load_manifest(project_dir)
-    fps = _fingerprints(manifest, ns)
+    # A windowed run may only refresh tables of its own window, never a complete one the environment reuses.
+    fps, _ = _name_tables_after_the_window(_fingerprints(manifest, ns), _build_window(ns, project_dir), set())
     write_fingerprints_file(fps, project_dir / ".dbt_virtual" / "fingerprints.json")
 
     if ns.state_file:

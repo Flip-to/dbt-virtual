@@ -17,7 +17,7 @@ were also recorded as `build_quality = 'partial'`, so promote refuses them.
 
 ## Resolution (2026-12-28)
 
-`virtual_sync_reused_views` gives the pointer the `build_quality` and `build_window` of the table's latest
+`virtual_sync_reused_views` gives the pointer the `build_quality` of the table's latest
 registration, and resets a pointer that was `partial` when it moves to a full table
 (`tests/test_dbt_duckdb_same_window.py`). The rest of this file describes the code before that.
 

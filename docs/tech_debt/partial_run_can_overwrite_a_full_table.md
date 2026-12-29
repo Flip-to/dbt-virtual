@@ -1,0 +1,36 @@
+---
+status: open
+area: lifecycle
+impact: low
+effort: m
+bean: dbt-virtual-0041
+---
+
+# An interrupted `--empty` run can leave an emptied table registered as full
+
+## What
+
+`TECH_DEBT(partial_run_can_overwrite_a_full_table)` in `macros/lifecycle/guards.sql`. `build_quality` is written after
+dbt has built the table. When a partial run writes to a physical table that is registered as `full` and dies before it
+registers it, the row still says `full`.
+
+## Why it exists
+
+A physical table is shared by every environment with the same code, and an `--empty` run renders the same SQL as a full
+one. Date windows given in `--vars` no longer do this in PR environments: the window is part of the table's name
+(`docs/decisions/20261228_reuse_partial_tables_of_the_same_window.md`).
+
+## Consequence
+
+Another environment can reuse or promote the emptied table. Traced from the code in the review of
+Flip-to/dbt-virtual#51 (2026-12-28), not reproduced. It needs a run that rebuilds an unchanged model with `--empty`,
+which `build` with a state file does not plan.
+
+## Fix
+
+Give `--empty` builds of PR environments their own table names too, or refuse a partial run over a table registered as
+`full`.
+
+## Workaround meanwhile
+
+Pass a state file to `--empty` builds, so tables that are already built are reused instead of rebuilt.

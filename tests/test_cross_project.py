@@ -209,7 +209,7 @@ def test_seeding_reads_base_pointers_from_the_base_location_and_clones_into_ci(c
         FakeResult([]),
     ])
     if columns is not None:
-        current = ["schema_key", "build_quality", "sealed_at", "build_window"]  # the CI registry needs no migration
+        current = ["schema_key", "build_quality", "sealed_at"]  # the CI registry needs no migration
         h.adapter_extras["get_columns_in_relation"] = lambda rel: [
             SimpleNamespace(name=c) for c in (columns if rel.database == "prod_proj" else current)
         ]

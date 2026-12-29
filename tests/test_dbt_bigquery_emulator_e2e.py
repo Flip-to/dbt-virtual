@@ -379,23 +379,14 @@ def test_pull_requests_with_the_same_window_share_tables_that_stay_partial(
         build("pr_b", "2025-06-01")
         assert sorted(p.query(f"select n from {_fq(p, p.schemas['pr_b'], 'one')}")) == [(1,), (99,)]
         for registry in ("_environments", "_releases"):
-            rows = p.query(f"select distinct build_quality, build_window from {_fq(p, p.physical, registry)}")
-            assert rows == [("partial", '{"start_date": "2025-06-01"}')], registry
+            rows = p.query(f"select distinct build_quality from {_fq(p, p.physical, registry)}")
+            assert rows == [("partial",)], registry
         promote = ("promote", "--from", "pr_b", "--to", "prod", "--release", "r_pr_b", "--skip-fingerprint-check")
         capfd.readouterr()
         assert p.cli(*promote) != 0
         out = capfd.readouterr()
         assert "built partially" in out.out + out.err
         assert p.tables(p.schemas["prod"]) == []
-
-        # A run that starts to overwrite the table withdraws the window first, also when it never registers it.
-        fps = json.loads((p.dir / ".dbt_virtual" / "fingerprints.json").read_text("utf-8"))["by_name"]
-        withdraw = {"start_date": "2025-06-01", "_dbt_virtual_fps": fps, "_dbt_virtual_env": "pr_b"}
-        (p.dir / "models" / "one.sql").write_text(model.replace("select n from", "select n / 0 as n from"), encoding="utf-8")
-        p.dbt("run", "--target", "pr_b", "--vars", json.dumps(withdraw), expect_ok=False)
-        (p.dir / "models" / "one.sql").write_text(model, encoding="utf-8")
-        for registry in ("_environments", "_releases"):
-            assert p.query(f"select distinct build_window from {_fq(p, p.physical, registry)}") == [(None,)], registry
 
         build("pr_c", "2025-07-01")
         assert p.query(f"select n from {_fq(p, p.schemas['pr_c'], 'one')}") == [(1,)]

@@ -15,7 +15,7 @@ such as `backfill_end` rendered into the SQL is part of the fingerprint, and chi
 `partial_build_vars` does not remove it from the hash; it marks every table of the run `partial`, and the planner
 never reuses a partial table (`src/dbt_virtual/planner.py:199-200`).
 
-The code marker is at `_same_window_tables` in `src/dbt_virtual/cli.py`.
+The code marker is at `_plan` in `src/dbt_virtual/cli.py`.
 
 ## Why it exists
 

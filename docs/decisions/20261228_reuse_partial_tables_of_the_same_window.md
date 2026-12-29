@@ -19,41 +19,45 @@ same PR (`docs/tech_debt/window_vars_change_fingerprints.md`).
 
 This amends item 2 of `docs/decisions/20261104_promotion_guards.md`, which never reused a partial table.
 
-- The registry records the window in `build_window`, next to `build_quality`: the values of the `partial_build_vars`
-  that are set, plus `--start` / `--end`. It is empty for `--empty`, for `_dbt_virtual_partial: true` and in rows
-  written before the column existed; a partial table with no recorded window is never reused.
-- `plan` and `build` reuse a partial table when its window equals the one in their `--vars`. The base environment and
-  the environments listed in `env_schemas` never do.
+- In a PR environment, `plan`, `build` and `run` hash the window into the fingerprint of every table and incremental
+  model, so the window is part of the physical table's name (`table_of_window`, `src/dbt_virtual/fingerprint.py`).
+  The window is the values of the `partial_build_vars` given in `--vars`, plus `--start` / `--end`.
+- `plan` and `build` reuse a partial table only when its name holds the window of this build.
+- The base environment and the environments listed in `env_schemas` keep the plain names. So do `--empty`,
+  `_dbt_virtual_partial: true`, and a window var set in `dbt_project.yml` but not in `--vars`. A partial table with
+  a plain name is never reused.
+- A model whose table is already built in full keeps the plain name and is reused, as before.
 - Nothing else about a partial table changes: it is not promoted, not cloned as an incremental seed, and not read by
   a deferred `ref()`.
-- The pointer of a reused table takes the quality and window the table was built with, in the same statement that
-  writes the pointer: a run that dies in between must not leave a partial table registered as a full one.
-
-- A run withdraws the recorded window of the tables it is about to overwrite before it starts, and a reuse checks the
-  window again before it moves a view: a run that dies half way must not leave a table others would reuse.
-- `build_window_at` repeats the pointer's `updated_at`. A release older than these columns moves only `updated_at`,
-  so a window it leaves behind is not trusted.
+- The pointer of a reused table takes the `build_quality` the table was built with, in the statement that writes the
+  pointer. A rollback writes back the quality of the release row.
 
 ## Why
 
 With the same code and the same window, the build would produce the table that already exists, so the reuse saves
-the scan. The only difference is source data that arrived after the first build, as for any reused table. The fingerprint alone is not enough: `--empty` renders the same SQL as a full build.
+the scan. The difference is source data that arrived after the first build, as for any reused table.
+
+The plain fingerprint is not enough: `--empty` renders the same SQL as a full build, and a var can change the data
+without appearing in the SQL. With the window in the name, only builds over that window write the table, so there is
+nothing to withdraw when another build, an interrupted one or an older version of the package writes the same model.
 
 ## Alternatives
 
-- Put the window into the `build_quality` value (`partial:<window>`): an older version of the package compares the
-  value with `partial`, so it would have promoted such a table.
+- Record the window in the registry and compare it. This was built first in the same PR and dropped in review: a
+  recorded window stays behind when another build overwrites the table and stops before it registers it, when two
+  builds overlap, under `dbt retry`, and with an older version of the package.
 - Require the same window only for the models it affects. More reuse, also between PRs with different dates, but a
   var can change the data without appearing in the compiled SQL. Left open in the tech debt above.
 
 ## Impact
 
 - Reuse needs a window that stays the same: set it from the PR's creation date, not from today.
-- The table keeps the source data of the day it was built, like any reused table.
-- A window var set in `dbt_project.yml` and not in `--vars` is recorded but not matched: no reuse.
-- Environments that share a table still share its overwrites: an `--empty` build of the same code, running at the same
-  time as a windowed build, can empty a parent while the other build reads it.
-- An existing registry gets the column on its next use (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`).
+- `dbt-virtual run` with a window refuses an environment whose tables were built without it, unless `--allow-changes`.
+- `promote` refuses such a release for two reasons: its fingerprints match no code, and its rows are `partial`.
+- `plan --print-fps` prints plain fingerprints: a bare dbt run that uses them builds tables that are not reused.
+- A table built from a windowed parent stays in use after a full build of that parent appears.
+- An `--empty` or otherwise partial run without a window still writes to plain names, as before
+  (`docs/tech_debt/partial_run_can_overwrite_a_full_table.md`).
 
 ## Who
 

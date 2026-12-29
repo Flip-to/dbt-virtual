@@ -173,7 +173,7 @@ With `physical_schemas_by_location`, every location is locked first, then steps 
 **Promotion guards** (an incomplete table never reaches `--to`):
 
 - **Fingerprint**: every release row must have the fingerprint of the code compiled for `--to` (a windowed build renders other SQL, so it and its descendants differ). Macro argument `expected_fps_json`, always set by the CLI.
-- **Partial**: `sync_env_view` marks rows `build_quality = 'partial'` when dbt runs with `--empty`, when a var listed in `vars.dbt_virtual.partial_build_vars` is set, or when `_dbt_virtual_partial: true`. Partial rows are refused, and `plan` / `build` never clone a partial table. They reuse one only in a PR environment and for exactly the same window (`build_window` in the registry; `status --output` exports `partial_physical_tables` and `partial_windows`).
+- **Partial**: `sync_env_view` marks rows `build_quality = 'partial'` when dbt runs with `--empty`, when a var listed in `vars.dbt_virtual.partial_build_vars` is set, or when `_dbt_virtual_partial: true`. Partial rows are refused, and `plan` / `build` never clone a partial table. They reuse one only in a PR environment and for exactly the same window, which is part of the table's name there (`status --output` exports `partial_physical_tables`).
 - **Sealed**: `dbt-virtual build --release` seals the release (`_releases.sealed_at`) only after `dbt build` succeeded. An unsealed release is refused unless `--allow-unsealed`. A release created before sealing existed has no seal; it is refused while `--require-sealed` is on (default). After checking its tables, seal it with `dbt run-operation virtual_seal_release --args '{release_id: v1}'` or pass `--no-require-sealed`.
 - **Coverage** (BigQuery, part of `--audit`): the candidate must have every partition the current target table has, except `__NULL__`, `__UNPARTITIONED__` and partitions older than `--coverage-ignore-before` (or `vars.dbt_virtual.coverage_ignore_before`). Missing ranges are reported. Other adapters skip it; `--no-coverage-check` disables it.
 
@@ -319,8 +319,7 @@ Switch `packages.yml` to the new version, run `dbt deps`, and use the CLI as bef
 `tests/test_dbt_duckdb_upgrade_v010.py` (real dbt on DuckDB) and `scripts/run_emulator_concurrency_upgrade_e2e.py`
 (BigQuery emulator), which build and promote with the `v0.1.0` tag and then continue with the current code.
 
-- **The registry migrates itself.** A 0.1.0 registry has no `schema_key`, `build_quality`, `sealed_at` or `build_window`,
-  and one from 0.2.x may lack only the last.
+- **The registry migrates itself.** A 0.1.0 registry has no `schema_key`, `build_quality` or `sealed_at`.
   `status`, `build`, `promote`, `rollback` and `drop-env` add them with `ADD COLUMN IF NOT EXISTS` the
   first time they touch the registry (`migrate_registry_if_old`). Releases written by 0.1.0 stay readable
   and `rollback --to-release <old release>` works. They carry no seal, so `--require-sealed` refuses them

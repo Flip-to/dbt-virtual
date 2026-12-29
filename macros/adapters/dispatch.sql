@@ -337,9 +337,7 @@
     release_id STRING,
     updated_at TIMESTAMP NOT NULL,
     schema_key STRING,
-    build_quality STRING,
-    build_window STRING,
-    build_window_at TIMESTAMP
+    build_quality STRING
   )
   CLUSTER BY environment, model_name;
 
@@ -359,8 +357,7 @@
     rolled_back_at TIMESTAMP,
     schema_key STRING,
     build_quality STRING,
-    sealed_at TIMESTAMP,
-    build_window STRING
+    sealed_at TIMESTAMP
   )
   PARTITION BY DATE(created_at)
   CLUSTER BY release_id, status;
@@ -395,9 +392,7 @@
     release_id VARCHAR,
     updated_at TIMESTAMP NOT NULL,
     schema_key VARCHAR,
-    build_quality VARCHAR,
-    build_window VARCHAR,
-    build_window_at TIMESTAMP
+    build_quality VARCHAR
   );
 
   CREATE TABLE IF NOT EXISTS {{ dbt_virtual.qualify_schema(database, physical_schema) }}._releases (
@@ -416,8 +411,7 @@
     rolled_back_at TIMESTAMP,
     schema_key VARCHAR,
     build_quality VARCHAR,
-    sealed_at TIMESTAMP,
-    build_window VARCHAR
+    sealed_at TIMESTAMP
   );
 
   CREATE TABLE IF NOT EXISTS {{ dbt_virtual.qualify_schema(database, physical_schema) }}._locks (
@@ -449,9 +443,7 @@
     release_id VARCHAR,
     updated_at TIMESTAMP,
     schema_key VARCHAR,
-    build_quality VARCHAR,
-    build_window VARCHAR,
-    build_window_at TIMESTAMP
+    build_quality VARCHAR
   );
 
   CREATE TABLE IF NOT EXISTS {{ dbt_virtual.qualify_schema(database, physical_schema) }}._releases (
@@ -470,8 +462,7 @@
     rolled_back_at TIMESTAMP,
     schema_key VARCHAR,
     build_quality VARCHAR,
-    sealed_at TIMESTAMP,
-    build_window VARCHAR
+    sealed_at TIMESTAMP
   );
 
   CREATE TABLE IF NOT EXISTS {{ dbt_virtual.qualify_schema(database, physical_schema) }}._locks (
@@ -506,10 +497,7 @@
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS schema_key STRING;
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_environments', database) }} ADD COLUMN IF NOT EXISTS build_quality STRING;
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS build_quality STRING;
-  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS sealed_at TIMESTAMP;
-  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_environments', database) }} ADD COLUMN IF NOT EXISTS build_window STRING;
-  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_environments', database) }} ADD COLUMN IF NOT EXISTS build_window_at TIMESTAMP;
-  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS build_window STRING
+  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS sealed_at TIMESTAMP
 {%- endmacro %}
 
 {% macro default__registry_migrations_sql(physical_schema, database=none) -%}
@@ -517,10 +505,7 @@
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS schema_key VARCHAR;
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_environments', database) }} ADD COLUMN IF NOT EXISTS build_quality VARCHAR;
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS build_quality VARCHAR;
-  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS sealed_at TIMESTAMP;
-  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_environments', database) }} ADD COLUMN IF NOT EXISTS build_window VARCHAR;
-  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_environments', database) }} ADD COLUMN IF NOT EXISTS build_window_at TIMESTAMP;
-  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS build_window VARCHAR
+  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS sealed_at TIMESTAMP
 {%- endmacro %}
 
 
@@ -676,21 +661,14 @@
     DECISION(atomic_registry_upserts): multi-row form of `upsert_environment_pointer_sql`
     (also used for one row) for `flush_registry`: ONE statement for N pointers of one environment, so
     the replace of a pointer is atomic on every adapter. `rows` are dicts with `name`,
-    `resource_type`, `fingerprint`, `physical_identifier`, `release_id`, `schema_key` and, in all rows or in
-    none, `build_quality` and `build_window`; names must be unique within `rows` (MERGE rejects a source that matches one target row twice).
+    `resource_type`, `fingerprint`, `physical_identifier`, `release_id`, `schema_key` and, in all
+    rows or in none, `build_quality`; names must be unique within `rows` (MERGE rejects a source
+    that matches one target row twice).
     BigQuery, Snowflake, Databricks, DuckDB: MERGE on (environment, model_name); PostgreSQL: one
     statement with a data-modifying CTE (DELETE + INSERT, atomic, any server version); default:
     DELETE + INSERT that callers run in one transaction (`exec_ddl_dml`).
   -#}
   {{ return(adapter.dispatch('upsert_environment_pointers_sql', 'dbt_virtual')(physical_schema, env_name, rows, database)) }}
-{%- endmacro %}
-
-{% macro pointer_build_columns(rows) -%}
-  {#- `build_quality` and `build_window` when the caller gives them for its rows. Written with the pointer: in a
-      statement of their own, a run that died in between left a partial table registered as a full one.
-      `build_window_at` repeats `updated_at`: a release older than these columns moves only `updated_at`, and the
-      window it leaves behind is then not trusted (`physical_table_builds`). -#}
-  {{ return(['build_quality', 'build_window'] if rows and 'build_quality' in rows[0] else []) }}
 {%- endmacro %}
 
 {% macro pointer_source_select_sql(env_name, rows, now_sql, null_type) -%}
@@ -704,16 +682,13 @@
     {{ dbt_virtual.sql_string_literal(r['physical_identifier']) }} AS physical_identifier,
     {{ dbt_virtual.sql_string_literal(r['release_id']) }} AS release_id,
     {{ now_sql }} AS updated_at,
-    CAST({{ dbt_virtual.sql_nullable_literal(r['schema_key']) }} AS {{ null_type }}) AS schema_key
-    {%- for column in dbt_virtual.pointer_build_columns(rows) %},
-    CAST({{ dbt_virtual.sql_nullable_literal(r[column]) }} AS {{ null_type }}) AS {{ column }}
-    {%- endfor %}
+    CAST({{ dbt_virtual.sql_nullable_literal(r['schema_key']) }} AS {{ null_type }}) AS schema_key{%- if 'build_quality' in rows[0] %},
+    {{ dbt_virtual.sql_string_literal(r['build_quality']) }} AS build_quality{% endif %}
   {%- endfor %}
 {%- endmacro %}
 
 {% macro merge_environment_pointers_sql(physical_schema, env_name, rows, database, now_sql, null_type, merge_keyword='MERGE INTO') -%}
   {#- `MERGE INTO _environments` keyed on (environment, model_name) for adapters with ANSI MERGE. -#}
-  {%- set build_columns = dbt_virtual.pointer_build_columns(rows) %}
   {{ merge_keyword }} {{ dbt_virtual.registry_relation(physical_schema, '_environments', database) }} AS T
   USING (
     {{ dbt_virtual.pointer_source_select_sql(env_name, rows, now_sql, null_type) }}
@@ -725,12 +700,10 @@
     physical_identifier = S.physical_identifier,
     release_id = S.release_id,
     updated_at = S.updated_at,
-    schema_key = S.schema_key
-    {%- for column in build_columns %},
-    {{ column }} = S.{{ column }}{{ ',\n    build_window_at = S.updated_at' if loop.last else '' }}
-    {%- endfor %}
-  WHEN NOT MATCHED THEN INSERT (environment, model_name, resource_type, fingerprint, physical_identifier, release_id, updated_at, schema_key{{ build_columns | map('replace', 'build_', ', build_') | join }}{{ ', build_window_at' if build_columns else '' }})
-    VALUES (S.environment, S.model_name, S.resource_type, S.fingerprint, S.physical_identifier, S.release_id, S.updated_at, S.schema_key{{ build_columns | map('replace', 'build_', ', S.build_') | join }}{{ ', S.updated_at' if build_columns else '' }})
+    schema_key = S.schema_key{%- if 'build_quality' in rows[0] %},
+    build_quality = S.build_quality{% endif %}
+  WHEN NOT MATCHED THEN INSERT (environment, model_name, resource_type, fingerprint, physical_identifier, release_id, updated_at, schema_key{{ ', build_quality' if 'build_quality' in rows[0] else '' }})
+    VALUES (S.environment, S.model_name, S.resource_type, S.fingerprint, S.physical_identifier, S.release_id, S.updated_at, S.schema_key{{ ', S.build_quality' if 'build_quality' in rows[0] else '' }})
 {%- endmacro %}
 
 {% macro bigquery__upsert_environment_pointers_sql(physical_schema, env_name, rows, database=none) -%}
@@ -759,11 +732,10 @@
     RETURNING 1
   )
   INSERT INTO {{ dbt_virtual.registry_relation(physical_schema, '_environments', database) }} (
-    environment, model_name, resource_type, fingerprint, physical_identifier, release_id, updated_at, schema_key
-    {%- for column in dbt_virtual.pointer_build_columns(rows) %}, {{ column }}{{ ', build_window_at' if loop.last else '' }}{% endfor %}
+    environment, model_name, resource_type, fingerprint, physical_identifier, release_id, updated_at, schema_key{{ ', build_quality' if 'build_quality' in rows[0] else '' }}
   ) VALUES
   {%- for r in rows %}
-  ({{ dbt_virtual.sql_string_literal(env_name) }}, {{ dbt_virtual.sql_string_literal(r['name']) }}, {{ dbt_virtual.sql_string_literal(r['resource_type']) }}, {{ dbt_virtual.sql_string_literal(r['fingerprint']) }}, {{ dbt_virtual.sql_string_literal(r['physical_identifier']) }}, {{ dbt_virtual.sql_string_literal(r['release_id']) }}, CURRENT_TIMESTAMP, {{ dbt_virtual.sql_nullable_literal(r['schema_key']) }}{% for column in dbt_virtual.pointer_build_columns(rows) %}, {{ dbt_virtual.sql_nullable_literal(r[column]) }}{{ ', CURRENT_TIMESTAMP' if loop.last else '' }}{% endfor %}){{ ',' if not loop.last else '' }}
+  ({{ dbt_virtual.sql_string_literal(env_name) }}, {{ dbt_virtual.sql_string_literal(r['name']) }}, {{ dbt_virtual.sql_string_literal(r['resource_type']) }}, {{ dbt_virtual.sql_string_literal(r['fingerprint']) }}, {{ dbt_virtual.sql_string_literal(r['physical_identifier']) }}, {{ dbt_virtual.sql_string_literal(r['release_id']) }}, CURRENT_TIMESTAMP, {{ dbt_virtual.sql_nullable_literal(r['schema_key']) }}{{ ', ' ~ dbt_virtual.sql_string_literal(r['build_quality']) if 'build_quality' in rows[0] else '' }}){{ ',' if not loop.last else '' }}
   {%- endfor %}
 {%- endmacro %}
 
@@ -773,11 +745,10 @@
   WHERE environment = {{ dbt_virtual.sql_string_literal(env_name) }}
     AND model_name IN ({% for r in rows %}{{ dbt_virtual.sql_string_literal(r['name']) }}{{ ', ' if not loop.last else '' }}{% endfor %});
   INSERT INTO {{ dbt_virtual.registry_relation(physical_schema, '_environments', database) }} (
-    environment, model_name, resource_type, fingerprint, physical_identifier, release_id, updated_at, schema_key
-    {%- for column in dbt_virtual.pointer_build_columns(rows) %}, {{ column }}{{ ', build_window_at' if loop.last else '' }}{% endfor %}
+    environment, model_name, resource_type, fingerprint, physical_identifier, release_id, updated_at, schema_key{{ ', build_quality' if 'build_quality' in rows[0] else '' }}
   ) VALUES
   {%- for r in rows %}
-  ({{ dbt_virtual.sql_string_literal(env_name) }}, {{ dbt_virtual.sql_string_literal(r['name']) }}, {{ dbt_virtual.sql_string_literal(r['resource_type']) }}, {{ dbt_virtual.sql_string_literal(r['fingerprint']) }}, {{ dbt_virtual.sql_string_literal(r['physical_identifier']) }}, {{ dbt_virtual.sql_string_literal(r['release_id']) }}, CURRENT_TIMESTAMP, {{ dbt_virtual.sql_nullable_literal(r['schema_key']) }}{% for column in dbt_virtual.pointer_build_columns(rows) %}, {{ dbt_virtual.sql_nullable_literal(r[column]) }}{{ ', CURRENT_TIMESTAMP' if loop.last else '' }}{% endfor %}){{ ',' if not loop.last else '' }}
+  ({{ dbt_virtual.sql_string_literal(env_name) }}, {{ dbt_virtual.sql_string_literal(r['name']) }}, {{ dbt_virtual.sql_string_literal(r['resource_type']) }}, {{ dbt_virtual.sql_string_literal(r['fingerprint']) }}, {{ dbt_virtual.sql_string_literal(r['physical_identifier']) }}, {{ dbt_virtual.sql_string_literal(r['release_id']) }}, CURRENT_TIMESTAMP, {{ dbt_virtual.sql_nullable_literal(r['schema_key']) }}{{ ', ' ~ dbt_virtual.sql_string_literal(r['build_quality']) if 'build_quality' in rows[0] else '' }}){{ ',' if not loop.last else '' }}
   {%- endfor %}
 {%- endmacro %}
 

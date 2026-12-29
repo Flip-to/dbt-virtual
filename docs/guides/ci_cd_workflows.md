@@ -108,6 +108,9 @@ dbt-virtual build --env "${PR_ENV}" --state-file state.json --vars "{start_date:
 A model without an end date in its SQL still reads the source data of the day it was built. These tables are marked
 `partial`, so `promote` refuses them.
 
+A table that is already built in full is used as it is, also in a build over a window. `dbt-virtual run` with a window
+refuses an environment that uses such a table, because it would replace the full data for everyone.
+
 ### Staging as the base environment
 
 PR environments can start from staging instead of prod: set `base_environment: staging` and list both in

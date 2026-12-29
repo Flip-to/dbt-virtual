@@ -21,14 +21,14 @@
 
 {% macro migrate_registry_if_old(location=none, phys_schema=none) -%}
   {#- Adds the columns a registry written by an older dbt-virtual lacks (`schema_key`, `build_quality`,
-      `sealed_at`, `build_window`). Never creates a missing registry, so read-only commands (`status`) can call it.
+      `sealed_at`). Never creates a missing registry, so read-only commands (`status`) can call it.
       Idempotent: the ALTERs are `ADD COLUMN IF NOT EXISTS`, and nothing runs for a current registry. -#}
   {%- if execute -%}
     {%- set phys_schema = phys_schema or dbt_virtual.physical_schema_for(location) -%}
     {%- set releases_rel = adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_releases') -%}
     {%- if releases_rel is not none and adapter.get_columns_in_relation is defined -%}
       {%- set column_names = adapter.get_columns_in_relation(releases_rel) | map(attribute='name') | map('lower') | list -%}
-      {%- if 'schema_key' not in column_names or 'build_quality' not in column_names or 'sealed_at' not in column_names or 'build_window' not in column_names -%}
+      {%- if 'schema_key' not in column_names or 'build_quality' not in column_names or 'sealed_at' not in column_names -%}
         {%- if model is defined and model and dbt_virtual.node_attr(model, 'resource_type', '') in ['model', 'snapshot', 'seed'] -%}
           {#- Inside a model's hooks dbt commits the transaction itself. (In an operation or an `on-run-end`
               hook `model` is the operation node, so it must be checked by resource type.) -#}
@@ -242,9 +242,6 @@
   {#- `dbt compile` (and `dbt-virtual plan`) also run on-run-start hooks; only clone for runs that build. -#}
   {%- if model_names is none and flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry'] -%}
     {{ return('') }}
-  {%- endif -%}
-  {%- if model_names is none -%}
-    {%- do dbt_virtual.forget_build_windows() -%}
   {%- endif -%}
   {#- `_dbt_virtual_seeded`: models an earlier pass of this build leased and seeded (or left for dbt to build
       in full). The hook runs twice in a CLI build of a project that lists it. A second look would take a fresh clone for the leftover of a failed run. -#}
@@ -584,7 +581,7 @@
     {%- endif %}
 
     {#- Mark windowed / `--empty` builds so promote refuses them (guards.sql). -#}
-    {{ dbt_virtual.set_build_quality_sql(phys_schema, env_name, model.name, release_id, dbt_virtual.build_quality(), dbt_virtual.build_window()) }}
+    {{ dbt_virtual.set_build_quality_sql(phys_schema, env_name, model.name, release_id, dbt_virtual.build_quality()) }}
 
     {%- set start_ts = var('_dbt_virtual_start', '') -%}
     {%- set end_ts = var('_dbt_virtual_end', '') -%}
@@ -819,7 +816,7 @@
       that finished. A `partial` base table (windowed or `--empty` build) is left out, as in the plan: a clone
       would hand its missing rows to another environment. A base registry in another project may predate
       `build_quality`, and is not migrated from here. -#}
-  {%- set has_quality = base_database is none or 'build_quality' in dbt_virtual.registry_columns(base_schema, base_database) -%}
+  {%- set has_quality = base_database is none or dbt_virtual.registry_has_build_quality(base_schema, base_database) -%}
   {%- set base_query -%}
     SELECT model_name, physical_identifier, fingerprint{{ ', build_quality' if has_quality }}
     FROM {{ dbt_virtual.registry_relation(base_schema or phys_schema, '_environments', base_database) }}
@@ -850,40 +847,27 @@
 {%- endmacro %}
 
 
-{% macro registry_columns(schema, database) -%}
-  {#- Columns of `_environments`; a registry written by an older release lacks `build_quality` or `build_window`. -#}
+{% macro registry_has_build_quality(schema, database) -%}
+  {#- False for a registry written by a release older than the column. -#}
   {%- set env_rel = adapter.get_relation(database=database, schema=schema, identifier='_environments') -%}
   {%- if env_rel is none or adapter.get_columns_in_relation is not defined -%}
-    {{ return(['build_quality', 'build_window']) }}
+    {{ return(true) }}
   {%- endif -%}
-  {{ return(adapter.get_columns_in_relation(env_rel) | map(attribute='name') | map('lower') | list) }}
+  {{ return('build_quality' in (adapter.get_columns_in_relation(env_rel) | map(attribute='name') | map('lower') | list)) }}
 {%- endmacro %}
 
 
 {% macro physical_table_quality(phys_schema) -%}
-  {#- {physical table: `build_quality` of its latest registration}, from `physical_table_builds`. -#}
-  {%- set quality = {} -%}
-  {%- for table, build in dbt_virtual.physical_table_builds(phys_schema).items() -%}
-    {%- do quality.update({table: build['quality']}) -%}
-  {%- endfor -%}
-  {{ return(quality) }}
-{%- endmacro %}
-
-
-{% macro physical_table_builds(phys_schema) -%}
-  {#- {physical table: {quality, window} of its latest registration}, for every table an environment or release
-      points at. A value is none in rows older than its column, and when the registry lacks the column. -#}
-  {%- set columns = dbt_virtual.registry_columns(phys_schema, dbt_virtual.active_database()) -%}
-  {%- set quality = 'build_quality' if 'build_quality' in columns else 'NULL AS build_quality' -%}
-  {%- set window = 'build_window' if 'build_window' in columns else 'NULL AS build_window' -%}
-  {%- set env_window = 'CASE WHEN build_window_at = updated_at THEN build_window END AS build_window' if 'build_window' in columns else window -%}
+  {#- {physical table: `build_quality` of its latest registration}, for every table an environment or release
+      points at. The value is none in rows older than the column, and when the registry lacks it. -#}
+  {%- set quality = 'build_quality' if dbt_virtual.registry_has_build_quality(phys_schema, dbt_virtual.active_database()) else 'NULL AS build_quality' -%}
   {#- One row per table comes back: `_releases` keeps every release ever built. -#}
   {%- set quality_query -%}
-    SELECT physical_identifier, build_quality, build_window FROM (
-      SELECT physical_identifier, build_quality, build_window, ROW_NUMBER() OVER (PARTITION BY physical_identifier ORDER BY ts DESC) AS rn FROM (
-      SELECT physical_identifier, {{ quality }}, {{ env_window }}, updated_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments') }} WHERE resource_type = 'model'
+    SELECT physical_identifier, build_quality FROM (
+      SELECT physical_identifier, build_quality, ROW_NUMBER() OVER (PARTITION BY physical_identifier ORDER BY ts DESC) AS rn FROM (
+      SELECT physical_identifier, {{ quality }}, updated_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments') }} WHERE resource_type = 'model'
       UNION ALL
-      SELECT physical_identifier, {{ quality }}, {{ window }}, created_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_releases') }} WHERE resource_type = 'model'
+      SELECT physical_identifier, {{ quality }}, created_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_releases') }} WHERE resource_type = 'model'
       ) AS q
     ) AS ranked
     WHERE rn = 1
@@ -892,7 +876,7 @@
   {%- set latest = {} -%}
   {%- if quality_rows -%}
     {%- for r in quality_rows.rows -%}
-      {%- do latest.update({r[0].split('.')[-1]: {'quality': r[1], 'window': dbt_virtual.row_value(r, 2)}}) -%}
+      {%- do latest.update({r[0].split('.')[-1]: r[1]}) -%}
     {%- endfor -%}
   {%- endif -%}
   {{ return(latest) }}

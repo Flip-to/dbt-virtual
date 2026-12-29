@@ -215,7 +215,7 @@ The same layout, run on DuckDB, is covered by `tests/test_dbt_duckdb_multi_schem
 - **Type**: list of var names
 - **Default**: `[]`
 - **What it does**:
-  Names of dbt vars whose presence means a windowed build (e.g. `["backfill_start", "ci_core_window_start"]`). When one is set, `sync_env_view` registers the table as `build_quality = 'partial'` and `virtual_promote` refuses it. dbt `--empty` and `_dbt_virtual_partial: true` mark a build partial without being listed. A PR environment reuses a partial table only when it was built with exactly the same values, given in `--vars` (and the same `--start` / `--end`); the base environment and the ones in `env_schemas` never reuse one. Do not give these vars a default in `dbt_project.yml` unless every run is a windowed one: a set var counts as partial.
+  Names of dbt vars whose presence means a windowed build (e.g. `["backfill_start", "ci_core_window_start"]`). When one is set, `sync_env_view` registers the table as `build_quality = 'partial'` and `virtual_promote` refuses it. dbt `--empty` and `_dbt_virtual_partial: true` mark a build partial without being listed. In a PR environment, `plan`, `build` and `run` make the values given in `--vars` (and `--start` / `--end`) part of the physical table's name, so only builds with exactly the same window share a table; the base environment and the ones in `env_schemas` never reuse one. Do not give these vars a default in `dbt_project.yml` unless every run is a windowed one: a set var counts as partial.
 
 ---
 
