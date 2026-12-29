@@ -91,7 +91,8 @@
 
 
 {% macro release_leases_in(phys_schemas) -%}
-  {%- if dbt_virtual.build_lease_minutes() > 0 -%}
+  {#- Without leases, a run without a window may still have written notes (`note_created_tables`). -#}
+  {%- if dbt_virtual.build_lease_minutes() > 0 or not dbt_virtual.build_has_window() -%}
     {%- for phys_schema in phys_schemas | unique -%}
       {%- do dbt_virtual.delete_build_leases(phys_schema, dbt_virtual.get_current_env()) -%}
     {%- endfor -%}

@@ -54,7 +54,7 @@ Always set the keys you rely on: `vars` are not deep-merged, so a `vars.dbt_virt
   2. **State registry tables** are stored:
      - `analytics_physical._environments` (active model/routine pointers per environment, with the object's custom schema in `schema_key`)
      - `analytics_physical._releases` (immutable release history and routine DDL templates for promotion & rollback)
-     - `analytics_physical._locks` (TTL-based concurrency leases: one row per environment being promoted, one `table:<physical table>` row per incremental table a build is creating, and one `created:<physical table>` row per table that had disappeared and that a run is creating again; the run deletes its own rows when it ends)
+     - `analytics_physical._locks` (TTL-based concurrency leases: one row per environment being promoted, one `table:<physical table>` row per incremental table a build is creating, and one `created:<physical table>` row per `partial` table that had disappeared and that a run without a window is building again; the run deletes its own rows when it ends)
      - `analytics_physical._intervals` (processed `[start_ts, end_ts]` backfill intervals per fingerprint)
   The registry is created the first time it is needed. A registry created before `schema_key` existed gets the column added (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS schema_key`) on the next run; rows without it mean "the environment's default schema".
 - **Best Practice**:

@@ -336,7 +336,7 @@
     {%- endif -%}
   {%- endif -%}
 
-  {%- set over_dates = (dbt_virtual.date_window_vars() | length) > 0 -%}
+  {%- set loads_part = (dbt_virtual.build_partial_reasons() | length) > 0 or (dbt_virtual.date_window_vars() | length) > 0 -%}
   {%- set created = {} -%}
   {%- for node in candidates -%}
     {%- set phys_schema = dbt_virtual.physical_schema_for_node(node) -%}
@@ -359,6 +359,14 @@
         {%- do adapter.cache_dropped(existing_target) -%}
       {%- endif -%}
       {%- set existing_target = none -%}
+    {%- endif -%}
+    {#- The registry describes a table that is gone. -#}
+    {%- if existing_target is none and target_rel.identifier in registered -%}
+      {%- if registered[target_rel.identifier] == 'partial' and not has_window -%}
+        {%- do created.setdefault(phys_schema, []).append(target_rel.identifier) -%}
+      {%- elif registered[target_rel.identifier] != 'partial' and loads_part -%}
+        {%- do dbt_virtual.mark_table_partial(phys_schema, target_rel.identifier) -%}
+      {%- endif -%}
     {%- endif -%}
     {%- set cloned = false -%}
     {%- set base_ident = base_map.get(node_name, '') -%}
@@ -401,13 +409,6 @@
         {%- do adapter.cache_added(target_rel) -%}
         {%- set cloned = true -%}
       {%- endif -%}
-    {%- endif -%}
-    {#- The registry describes a table that is gone. Its row is wrong for the new one when a run without a window
-        completes a `partial` table, and when a run over dates creates a `full` one without a complete base. -#}
-    {%- if existing_target is none and target_rel.identifier in registered
-          and ((registered[target_rel.identifier] == 'partial' and not has_window)
-               or (registered[target_rel.identifier] != 'partial' and over_dates and not cloned)) -%}
-      {%- do created.setdefault(phys_schema, []).append(target_rel.identifier) -%}
     {%- endif -%}
     {%- if tracked and target_rel.identifier.startswith(node_name ~ '__') -%}
       {%- set new_fp = target_rel.identifier[((node_name ~ '__') | length):] -%}
