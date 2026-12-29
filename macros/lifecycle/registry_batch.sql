@@ -249,10 +249,12 @@
 
 {% macro flush_registry(results=none) -%}
   {#- `on-run-end` hook: registers what this run built, then releases its table leases (in this order: a
-      build waiting for a lease must find the registry rows). -#}
+      build waiting for a lease must find the registry rows). A second call in one run (a project that also lists
+      it) finds everything done. -#}
   {%- if execute and results is not none
         and (flags.WHICH is not defined or flags.WHICH in ['run', 'build', 'retry'])
-        and dbt_virtual.get_config().get('enabled', true) -%}
+        and dbt_virtual.get_config().get('enabled', true)
+        and not dbt_virtual.this_run().get('flushed') -%}
     {%- set incrementals = dbt_virtual.selected_virtual_incrementals() -%}
     {%- do dbt_virtual.leave_vars_for_retry(incrementals, results) -%}
     {#- DECISION(run_leases_for_interval_tables): a table whose lease a newer run took belongs to that run. -#}
@@ -264,17 +266,19 @@
     {%- set own_results = [] -%}
     {%- set taken = [] -%}
     {%- for r in results -%}
-      {%- if (lost | length) > 0 and dbt_virtual.node_attr(r.node, 'alias', '') in lost
-            and (r.status | string | lower).split('.')[-1] == 'success' -%}
-        {%- do taken.append(dbt_virtual.node_attr(r.node, 'name', '')) -%}
+      {%- if (lost | length) > 0 and dbt_virtual.node_attr(r.node, 'alias', '') in lost -%}
+        {%- if (r.status | string | lower).split('.')[-1] == 'success' -%}
+          {%- do taken.append(dbt_virtual.node_attr(r.node, 'name', '')) -%}
+        {%- endif -%}
       {%- else -%}
         {%- do own_results.append(r) -%}
       {%- endif -%}
     {%- endfor -%}
-    {%- do dbt_virtual.flush_registry_rows(own_results, complete=(taken | length) == 0) -%}
+    {%- do dbt_virtual.flush_registry_rows(own_results, complete=(lost | length) == 0) -%}
     {%- do dbt_virtual.record_intervals(own_results) -%}
     {%- do dbt_virtual.drop_unfinished_tables(mine, results) -%}
     {%- do dbt_virtual.release_build_leases(incrementals) -%}
+    {%- do dbt_virtual.this_run().update({'flushed': true}) -%}
     {%- if (taken | length) > 0 -%}
       {#- dbt would report success, and the CLI would seal the release. -#}
       {{ exceptions.raise_compiler_error(

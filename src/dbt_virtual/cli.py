@@ -1080,8 +1080,10 @@ def cmd_run(ns: argparse.Namespace) -> int:
         dbt_vars["_dbt_virtual_end"] = ns.end
 
     # A changed incremental gets a new physical table: the build's own hook leases it and seeds it from the
-    # base environment, as in `build`.
-    if any(fp.materialized == "incremental" for fp in changed) and not ns.full_refresh:
+    # base environment, as in `build`. With `--vars` the hook also marks a table that is gone `partial` when
+    # they hold a date (DECISION(dates_in_vars_make_new_objects_partial)).
+    seeds = any(fp.materialized == "incremental" for fp in changed) and not ns.full_refresh
+    if seeds or (_user_vars(ns) and any(fp.materialized == "incremental" for fp in candidates)):
         dbt_vars["_dbt_virtual_seeded"] = []
 
     build_args = [
