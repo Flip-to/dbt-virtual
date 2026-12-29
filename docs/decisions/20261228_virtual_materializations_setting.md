@@ -3,7 +3,7 @@ status: accepted
 kind: developer
 who: "Agent: Claude (session 9b214553-4ecf-4e20-a040-658dd77a7ce0), approved by Yuri Olive"
 ticket: None
-prs: []
+prs: [Flip-to/dbt-virtual#45]
 ---
 
 # Virtualization can be limited to a list of materializations, by one var read on both sides
