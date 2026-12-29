@@ -119,9 +119,10 @@ def test_sync_env_view_marks_empty_and_explicit_partial_builds() -> None:
     assert _qualities(_sync_sql(_harness(), _dbt_virtual_partial=True)) == (0, 2)
 
 
-def test_event_time_flags_are_a_window() -> None:
+@pytest.mark.parametrize("args", [{"event_time_start": "2026-11-01"}, {"event_time_end": "2026-11-01"}, {"sample": "3 days"}])
+def test_event_time_flags_and_sample_are_a_window(args) -> None:
     harness = _harness()
-    harness.context_extras["invocation_args_dict"] = {"event_time_start": "2026-11-01"}
+    harness.context_extras["invocation_args_dict"] = args
     assert _qualities(_sync_sql(harness)) == (0, 2)
 
 
