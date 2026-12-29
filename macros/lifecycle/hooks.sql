@@ -261,6 +261,7 @@
   {%- set env_name = dbt_virtual.get_current_env() -%}
   {%- set tracked = dbt_virtual.companion_entries() | length > 0 -%}
   {%- set full_builds = [] -%}
+  {%- set partial_tables = [] -%}
   {%- if flags.FULL_REFRESH -%}
     {#- `--full-refresh` rebuilds every selected incremental from scratch (unless the model sets
         `full_refresh: false`): nothing is seeded, but companion state must still be checked. -#}
@@ -349,19 +350,16 @@
       {%- endif -%}
       {%- set existing_target = none -%}
     {%- endif -%}
-    {#- DECISION(dates_in_vars_make_new_objects_partial): a run without a window replaces a `partial` incremental
-        table instead of adding to it. `full_refresh: false` and companion state keep theirs. -#}
+    {#- DECISION(dates_in_vars_make_new_objects_partial): a run without a window neither adds to a `partial`
+        incremental table nor drops it: it stops, and `--full-refresh` rebuilds it. `full_refresh: false` and
+        companion state keep appending. A partial table that is gone is simply built again. -#}
     {%- if seed_info[phys_schema]['quality'].get(target_rel.identifier) == 'partial' and not tracked
-          and dbt_virtual.node_attr(node_cfg, 'full_refresh', none) != false -%}
-      {{ log("dbt-virtual: " ~ target_rel ~ " was built partially; this run has no window, so it replaces the table.", info=True) }}
+          and dbt_virtual.node_attr(node_cfg, 'full_refresh', none) != false and dbt_virtual.appends_to_table(node) -%}
       {%- if existing_target is not none -%}
-        {%- do dbt_virtual.exec_sql_statement(dbt_virtual.drop_object_if_exists_sql(existing_target, 'table')) -%}
-        {%- if adapter.cache_dropped is defined -%}
-          {%- do adapter.cache_dropped(existing_target) -%}
-        {%- endif -%}
-        {%- set existing_target = none -%}
+        {%- do partial_tables.append(node_name) -%}
+      {%- else -%}
+        {%- do dbt_virtual.mark_table_rebuilt(phys_schema, target_rel.identifier) -%}
       {%- endif -%}
-      {%- do dbt_virtual.mark_table_rebuilt(phys_schema, target_rel.identifier) -%}
     {%- endif -%}
     {%- set cloned = false -%}
     {%- set base_ident = base_map.get(node_name, '') -%}
@@ -423,6 +421,14 @@
       {%- endif -%}
     {%- endif -%}
   {%- endfor -%}
+  {%- if (partial_tables | length) > 0 -%}
+    {%- do dbt_virtual.release_leases_in(leased) -%}
+    {{ exceptions.raise_compiler_error(
+      "dbt-virtual: the table(s) of " ~ (partial_tables | sort | join(', ')) ~ " were built partially and this run has no "
+      ~ "window. Nothing was dropped or added. To rebuild them in full, run again with `--full-refresh --select "
+      ~ (partial_tables | sort | join(' ')) ~ "`."
+    ) }}
+  {%- endif -%}
   {%- if (full_builds | length) > 0 -%}
     {%- do dbt_virtual.release_leases_in(leased) -%}
     {%- do dbt_virtual.raise_companion_full_build(full_builds, env_name) -%}

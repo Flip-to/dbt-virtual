@@ -32,14 +32,18 @@ def _fingerprints(proj, env: str, extra: dict) -> dict[str, str]:
     return json.loads((proj.dir / ".dbt_virtual" / "fingerprints.json").read_text("utf-8"))["by_name"]
 
 
-def _build(proj, env: str, release: str, extra: dict) -> None:
+def _run_build(proj, env: str, release: str, extra: dict, *args: str, expect_ok: bool = True):
     dbt_vars = {
         "_dbt_virtual_fps": _fingerprints(proj, env, extra),
         "_dbt_virtual_env": env,
         "_dbt_virtual_release": release,
         **extra,
     }
-    proj.dbt("build", "--target", env, "--vars", json.dumps(dbt_vars))
+    return proj.dbt("build", "--target", env, "--vars", json.dumps(dbt_vars), *args, expect_ok=expect_ok)
+
+
+def _build(proj, env: str, release: str, extra: dict) -> None:
+    _run_build(proj, env, release, extra)
     if release:
         proj.operation("virtual_seal_release", {"release_id": release}, env=env)
 
@@ -93,12 +97,13 @@ def test_full_refresh_over_dates_and_listed_vars(make_project) -> None:  # noqa:
         PROJECT_YML.replace("    use_ctas_for_clone: true\n", "    use_ctas_for_clone: true\n    complete_build_vars: [from_day]\n"),
         encoding="utf-8",
     )
-    _build(proj, "staging", "r2", WINDOW)
-    # A listed var is no window, so this run replaces the table prod full-refreshed over the window above.
-    assert _quality(proj, "staging") == {"events": "full", "totals": "full", "recent": "full"}
+    # `events` is the table prod full-refreshed over the window above. A listed var is no window.
+    proj.dbt("compile", "--target", "staging")
+    refused = _run_build(proj, "staging", "r2", WINDOW, expect_ok=False)
+    assert "were built partially" in refused.stdout
 
 
-def test_only_a_run_without_a_window_replaces_a_partial_table(make_project) -> None:  # noqa: F811
+def test_a_run_without_a_window_stops_at_a_partial_table_until_full_refresh(make_project) -> None:  # noqa: F811
     proj = make_project({"days": SOURCE, "events": EVENTS, "totals": TOTALS, "recent": RECENT})
     _build(proj, "staging", "", WINDOW)
     table = f"analytics_physical.events__{_fingerprints(proj, 'staging', {})['events']}"
@@ -107,16 +112,20 @@ def test_only_a_run_without_a_window_replaces_a_partial_table(make_project) -> N
     assert _quality(proj, "staging")["events"] == "partial"
     before = proj.query(f"select count(*) from {table}")
 
-    _build(proj, "staging", "", {})
+    refused = _run_build(proj, "staging", "", {}, expect_ok=False)
+    assert "Nothing was dropped or added" in refused.stdout
+    assert proj.query(f"select count(*) from {table}") == before
+
+    _run_build(proj, "staging", "", {}, "--full-refresh")
     assert _quality(proj, "staging") == {"events": "full", "totals": "full", "recent": "full"}
     assert proj.query(f"select count(*) from {table}") > before
 
 
 def test_the_cli_deploys_a_partial_view_again_without_a_window(make_project) -> None:  # noqa: F811
-    proj = make_project({"days": SOURCE, "events": EVENTS, "totals": TOTALS, "recent": RECENT})
+    over_totals = "{{ config(materialized='view') }}\nselect n, '{{ var('from_day', '') }}' as w from {{ ref('totals') }}\n"
+    proj = make_project({"days": SOURCE, "totals": TOTALS, "recent": over_totals})
     window = ("--vars", json.dumps(WINDOW))
     proj.dbt("build", "--target", "staging", "--select", "days")  # not virtual: the CLI does not build it
     assert proj.cli("build", "--env", "staging", *window) == 0
-    # `complete_build_vars` is unset, so every object is partial; the next build has no window.
     assert proj.cli("build", "--env", "staging") == 0
-    assert _quality(proj, "staging") == {"events": "full", "totals": "full", "recent": "full"}
+    assert _quality(proj, "staging") == {"totals": "full", "recent": "full"}

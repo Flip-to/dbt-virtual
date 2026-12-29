@@ -93,8 +93,8 @@
 
 
 {% macro mark_table_rebuilt(phys_schema, table) -%}
-  {#- A run without a window replaces a `partial` incremental table (spec section 6). The registry still says
-      `partial` until this run registers it, so the run notes it in `_locks` for `registry_before_write`. -#}
+  {#- A `partial` table that is gone is built again in full. The registry still says `partial` until this run
+      registers it, so the run notes it in `_locks` for `registry_before_write`. -#}
   {%- set locks_rel = dbt_virtual.registry_relation(phys_schema, '_locks') -%}
   {%- set key = 'rebuild:' ~ table -%}
   {%- do dbt_virtual.ensure_locks_unique_key(phys_schema, locks_rel) -%}
