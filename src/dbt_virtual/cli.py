@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -77,6 +78,9 @@ def _load_state_file(
     return env_state, base_env_state, existing_tables, registered
 
 
+# `YYYY-MM-DD` with or without a time, or `YYYYMMDD`.
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:[ T].*)?|(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])")
+
 _TABLE_TYPES = ("table", "incremental")
 
 
@@ -102,6 +106,35 @@ def _build_window(ns: argparse.Namespace, project_dir: Path) -> dict[str, str] |
         return None
     base_env = _base_environment(project_dir)
     return None if base_env is None or ns.env == base_env else window
+
+
+def _looks_like_date(value: object) -> bool:
+    """As the `looks_like_date` macro; lists and mappings are searched."""
+    if isinstance(value, dict):
+        return any(_looks_like_date(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_looks_like_date(v) for v in value)
+    return value is not None and bool(_DATE_RE.fullmatch(str(value).strip()))
+
+
+def _has_window(ns: argparse.Namespace, project_dir: Path) -> bool:
+    """True when this run may load only part of the data (`build_has_window` in the package)."""
+    user_vars = _user_vars(ns)
+    package = _package_vars(project_dir)
+    if getattr(ns, "start", None) or getattr(ns, "end", None) or _dbt_flag_env("EMPTY"):
+        return True
+    if any(user_vars.get(f"_dbt_virtual_{name}") for name in ("partial", "start", "end")):
+        return True
+    partial_vars = package.get("partial_build_vars")
+    if isinstance(partial_vars, list) and any(user_vars.get(n) not in (None, "") for n in partial_vars):
+        return True
+    complete = package.get("complete_build_vars")
+    skip = {"dbt_virtual", *(complete if isinstance(complete, list) else [])}
+    return any(
+        _looks_like_date(value)
+        for name, value in user_vars.items()
+        if name not in skip and not str(name).startswith("_dbt_virtual_")
+    )
 
 
 def _window_key(window: dict[str, str]) -> str:
@@ -169,6 +202,7 @@ def _plan(
     env_state, base_env_state, existing_tables, registered = _load_state_file(ns.state_file)
     partial = _load_partial_tables(ns.state_file)
     base_tables = _load_base_tables(ns.state_file)
+    partial_objects = set() if _has_window(ns, project_dir) else _load_partial_objects(ns.state_file)
 
     def classify(fps: dict[str, NodeFingerprint], same_window: set[str]) -> dict[str, NodePlanAction]:
         return classify_plan_actions(
@@ -180,6 +214,7 @@ def _plan(
             registered_physical_tables=registered,
             partial_physical_tables=partial - same_window,
             base_physical_tables=base_tables,
+            partial_objects=partial_objects,
         )
 
     actions = classify(fps, set())
@@ -210,6 +245,14 @@ def _load_partial_tables(state_path: str | None) -> set[str]:
         return set()
     raw = json.loads(Path(state_path).read_text(encoding="utf-8"))
     return set(raw.get("partial_physical_tables") or [])
+
+
+def _load_partial_objects(state_path: str | None) -> set[str]:
+    """Views and routines the state snapshot marks as built over a window."""
+    if not state_path:
+        return set()
+    raw = json.loads(Path(state_path).read_text(encoding="utf-8"))
+    return set(raw.get("partial_objects") or [])
 
 
 def _load_base_tables(state_path: str | None) -> set[str]:

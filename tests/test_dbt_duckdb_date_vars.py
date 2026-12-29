@@ -94,19 +94,29 @@ def test_full_refresh_over_dates_and_listed_vars(make_project) -> None:  # noqa:
         encoding="utf-8",
     )
     _build(proj, "staging", "r2", WINDOW)
-    # `events` is the table prod full-refreshed over the window above: appending to it does not complete it.
-    assert _quality(proj, "staging") == {"events": "partial", "totals": "full", "recent": "full"}
+    # A listed var is no window, so this run replaces the table prod full-refreshed over the window above.
+    assert _quality(proj, "staging") == {"events": "full", "totals": "full", "recent": "full"}
 
 
-def test_an_append_leaves_a_partial_table_partial(make_project) -> None:  # noqa: F811
-    """The next run has no window, but it only adds to the table: the days it never loaded stay missing."""
+def test_only_a_run_without_a_window_replaces_a_partial_table(make_project) -> None:  # noqa: F811
     proj = make_project({"days": SOURCE, "events": EVENTS, "totals": TOTALS, "recent": RECENT})
     _build(proj, "staging", "", WINDOW)
-    _build(proj, "staging", "", {})
-    assert _quality(proj, "staging") == {"events": "partial", "totals": "full", "recent": "full"}
+    table = f"analytics_physical.events__{_fingerprints(proj, 'staging', {})['events']}"
+    # A second push over a window adds to the table: the days it never loaded stay missing.
+    _build(proj, "staging", "", WINDOW)
+    assert _quality(proj, "staging")["events"] == "partial"
+    before = proj.query(f"select count(*) from {table}")
 
-    proj.dbt(
-        "build", "--target", "staging", "--full-refresh", "--select", "events",
-        "--vars", json.dumps({"_dbt_virtual_fps": _fingerprints(proj, "staging", {}), "_dbt_virtual_env": "staging"}),
-    )  # fmt: skip
-    assert _quality(proj, "staging")["events"] == "full"
+    _build(proj, "staging", "", {})
+    assert _quality(proj, "staging") == {"events": "full", "totals": "full", "recent": "full"}
+    assert proj.query(f"select count(*) from {table}") > before
+
+
+def test_the_cli_deploys_a_partial_view_again_without_a_window(make_project) -> None:  # noqa: F811
+    proj = make_project({"days": SOURCE, "events": EVENTS, "totals": TOTALS, "recent": RECENT})
+    window = ("--vars", json.dumps(WINDOW))
+    proj.dbt("build", "--target", "staging", "--select", "days")  # not virtual: the CLI does not build it
+    assert proj.cli("build", "--env", "staging", *window) == 0
+    # `complete_build_vars` is unset, so every object is partial; the next build has no window.
+    assert proj.cli("build", "--env", "staging") == 0
+    assert _quality(proj, "staging") == {"events": "full", "totals": "full", "recent": "full"}

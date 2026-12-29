@@ -84,6 +84,43 @@
 {%- endmacro %}
 
 
+{% macro build_has_window() -%}
+  {#- True when this run may load only part of the data: a partial reason, a date in `--vars`, or the CLI's
+      `--start` / `--end`. -#}
+  {{ return((dbt_virtual.build_partial_reasons() | length) > 0 or (dbt_virtual.date_window_vars() | length) > 0
+      or var('_dbt_virtual_start', none) is not none or var('_dbt_virtual_end', none) is not none) }}
+{%- endmacro %}
+
+
+{% macro mark_table_rebuilt(phys_schema, table) -%}
+  {#- A run without a window replaces a `partial` incremental table (spec section 6). The registry still says
+      `partial` until this run registers it, so the run notes it in `_locks` for `registry_before_write`. -#}
+  {%- set locks_rel = dbt_virtual.registry_relation(phys_schema, '_locks') -%}
+  {%- set key = 'rebuild:' ~ table -%}
+  {%- do dbt_virtual.ensure_locks_unique_key(phys_schema, locks_rel) -%}
+  {%- if adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_locks') is none -%}
+    {%- do adapter.cache_added(api.Relation.create(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_locks', type='table')) -%}
+  {%- endif -%}
+  {%- do dbt_virtual.exec_sql_statement("DELETE FROM " ~ locks_rel ~ " WHERE environment = " ~ dbt_virtual.sql_string_literal(key)) -%}
+  {%- do dbt_virtual.exec_sql_statement(dbt_virtual.lock_upsert_sql(locks_rel, [key], invocation_id, 1440)) -%}
+{%- endmacro %}
+
+
+{% macro tables_rebuilt_by_this_run(phys_schema) -%}
+  {%- set found = [] -%}
+  {%- if adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_locks') is not none -%}
+    {%- set rows = run_query(
+      "SELECT environment FROM " ~ dbt_virtual.registry_relation(phys_schema, '_locks')
+      ~ " WHERE owner = " ~ dbt_virtual.sql_string_literal(invocation_id)
+    ) -%}
+    {%- for row in (rows.rows if rows else []) -%}
+      {%- do found.append(row[0].split(':', 1)[1]) -%}
+    {%- endfor -%}
+  {%- endif -%}
+  {{ return(found) }}
+{%- endmacro %}
+
+
 {% macro appends_to_table(node) -%}
   {#- An incremental model that is not full-refreshed keeps what its table already holds, and misses. -#}
   {%- set node_cfg = dbt_virtual.node_attr(node, 'config', {}) -%}
@@ -116,10 +153,13 @@
     ) -%}
     {%- set pointers = rows.rows if rows else [] -%}
   {%- endif -%}
-  {{ return({
-    'pointers': pointers,
-    'tables': dbt_virtual.physical_table_quality(phys_schema) if (dated or appends.any) else {}
-  }) }}
+  {%- set tables = dbt_virtual.physical_table_quality(phys_schema) if (dated or appends.any) else {} -%}
+  {%- if 'partial' in tables.values() | list -%}
+    {%- for table in dbt_virtual.tables_rebuilt_by_this_run(phys_schema) -%}
+      {%- do tables.pop(table, none) -%}
+    {%- endfor -%}
+  {%- endif -%}
+  {{ return({'pointers': pointers, 'tables': tables}) }}
 {%- endmacro %}
 
 

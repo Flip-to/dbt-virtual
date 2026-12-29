@@ -292,9 +292,10 @@
       {%- do seed_info.update({phys_schema: dbt_virtual.seed_registry_info(phys_schema, base_env, base_loc['schema'], base_loc['database'])}) -%}
       {%- do seed_info[phys_schema].update({'base_loc': base_loc}) -%}
       {%- do to_lease.update({phys_schema: []}) -%}
+      {%- do seed_info[phys_schema].update({'quality': {} if dbt_virtual.build_has_window() else dbt_virtual.physical_table_quality(phys_schema)}) -%}
     {%- endif -%}
     {%- set identifier = dbt_virtual.node_attr(node, 'alias', dbt_virtual.node_attr(node, 'name', '')) -%}
-    {%- if identifier not in seed_info[phys_schema]['registered'] -%}
+    {%- if identifier not in seed_info[phys_schema]['registered'] or seed_info[phys_schema]['quality'].get(identifier) == 'partial' -%}
       {%- do to_lease[phys_schema].append(identifier) -%}
     {%- endif -%}
   {%- endfor -%}
@@ -307,6 +308,10 @@
       {%- do dbt_virtual.acquire_build_leases(phys_schema, identifiers, leased) -%}
       {%- do leased.append(phys_schema) -%}
       {%- do seed_info[phys_schema].update({'registered': dbt_virtual.registered_physical_tables(phys_schema)}) -%}
+      {%- if 'partial' in seed_info[phys_schema]['quality'].values() | list -%}
+        {#- A build that just finished may have completed it. -#}
+        {%- do seed_info[phys_schema].update({'quality': dbt_virtual.physical_table_quality(phys_schema)}) -%}
+      {%- endif -%}
     {%- endif -%}
   {%- endfor -%}
 
@@ -343,6 +348,20 @@
         {%- do adapter.cache_dropped(existing_target) -%}
       {%- endif -%}
       {%- set existing_target = none -%}
+    {%- endif -%}
+    {#- DECISION(dates_in_vars_make_new_objects_partial): a run without a window replaces a `partial` incremental
+        table instead of adding to it. `full_refresh: false` and companion state keep theirs. -#}
+    {%- if seed_info[phys_schema]['quality'].get(target_rel.identifier) == 'partial' and not tracked
+          and dbt_virtual.node_attr(node_cfg, 'full_refresh', none) != false -%}
+      {{ log("dbt-virtual: " ~ target_rel ~ " was built partially; this run has no window, so it replaces the table.", info=True) }}
+      {%- if existing_target is not none -%}
+        {%- do dbt_virtual.exec_sql_statement(dbt_virtual.drop_object_if_exists_sql(existing_target, 'table')) -%}
+        {%- if adapter.cache_dropped is defined -%}
+          {%- do adapter.cache_dropped(existing_target) -%}
+        {%- endif -%}
+        {%- set existing_target = none -%}
+      {%- endif -%}
+      {%- do dbt_virtual.mark_table_rebuilt(phys_schema, target_rel.identifier) -%}
     {%- endif -%}
     {%- set cloned = false -%}
     {%- set base_ident = base_map.get(node_name, '') -%}
