@@ -558,5 +558,12 @@ def test_dates_in_vars_keep_a_windowed_build_out_of_prod(tmp_path: Path, capfd: 
         # A complete incremental table stays complete when a later run with a date only appends to it.
         assert p.cli("run", "--env", "prod", "--select", "events", *window) == 0
         assert ("events", "full") in p.query(qualities + "'prod'")
+
+        # The table is gone: a run with a date creates a `partial` one, and the next loss is repaired in full.
+        table = p.query(f"select physical_identifier from `{PROJECT}.{p.physical}._environments` where model_name = 'events'")[0][0]
+        for args, quality in ((window, "partial"), ((), "full")):
+            p.query(f"drop table `{PROJECT}.{table}`")
+            assert p.cli("build", "--env", "prod", *args) == 0
+            assert ("events", quality) in p.query(qualities + "'prod'")
     finally:
         p.drop_everything()
