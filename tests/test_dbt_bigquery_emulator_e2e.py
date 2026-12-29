@@ -548,8 +548,12 @@ def test_dates_in_vars_keep_a_windowed_build_out_of_prod(tmp_path: Path, capfd: 
         assert p.cli("promote", "--from", "staging", "--to", "prod", "--release", "r1", "--skip-fingerprint-check") != 0
         assert "built partially" in capfd.readouterr().out
 
-        # A complete incremental table stays complete when a later run with a date only appends to it.
+        # `events` reads no date var, so prod shares staging's table and appending to it does not complete it.
         assert p.cli("build", "--env", "prod") == 0
+        assert ("events", "partial") in p.query(qualities + "'prod'")
+
+        # A complete incremental table stays complete when a later run with a date only appends to it.
+        assert p.cli("build", "--env", "prod", "--full-refresh", "--select", "events") == 0
         assert p.cli("run", "--env", "prod", "--select", "events", *window) == 0
         assert ("events", "full") in p.query(qualities + "'prod'")
     finally:
