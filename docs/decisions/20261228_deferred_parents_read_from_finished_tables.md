@@ -25,7 +25,8 @@ A parent the run does not build is read from the first of these that applies:
 3. the relation the `--state` manifest names, with the same check when it is a versioned table of this registry;
 4. none: the model stops with an error (`dbt compile` falls back to the environment's view instead).
 
-The stored DDL of a view or routine never keeps that table: `promote` points it at the target environment's own view.
+The stored DDL of a view or routine does not keep that table: `promote` points it at the target environment's own view.
+With `ref_resolution: physical`, which pins readers to physical tables, it keeps the relation it was built on.
 
 ## Why
 
@@ -41,6 +42,8 @@ parent would reach other environments as a complete table.
 ## Impact
 
 - Two registry queries per dbt call that uses `--defer`, kept in `graph` for the run.
+- A release does not contain a deferred parent, so `promote` needs the target to have it already
+  (`docs/tech_debt/promote_does_not_check_deferred_parents.md`).
 - `dbt retry` does not defer this way: dbt gives its hooks and models an empty selection.
 - Revisit if dbt lets a package decide whether a relation counts as existing.
 

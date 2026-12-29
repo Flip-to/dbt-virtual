@@ -540,7 +540,8 @@
     {#- One job per location: each registry holds the objects of its own location. Every location passes
         the gates and guards (`check_only`) before the first one changes, so a refusal in one location
         does not leave another promoted. All locations are locked first and released last: `lock='held'` tells the
-        per-location calls that the lease is ours, so that a refusal releases every one. -#}
+        per-location calls that the lease is ours, so that a guard or pre-flight refusal releases every one. After a
+        failed audit, data diff or lock conflict the CLI releases them; a bare run-operation waits for the TTL. -#}
     {%- set owner = lock_owner if lock_owner != '' else ('dbt-virtual:' ~ (invocation_id if invocation_id is defined else 'run')) -%}
     {%- if lock -%}
       {%- do dbt_virtual.virtual_acquire_lock(env=to_env, owner=owner) -%}
@@ -549,6 +550,10 @@
     {%- for loc in dbt_virtual.physical_locations() -%}
       {%- do dbt_virtual.virtual_promote(from_env=from_env, to_env=to_env, release_id=release_id, audit=audit, max_row_drop_pct=max_row_drop_pct, location=loc, skip_empty=true, expected_fps_json=expected_fps_json, allow_unsealed=allow_unsealed, require_sealed=require_sealed, check_coverage=check_coverage, coverage_ignore_before=coverage_ignore_before, data_diff=data_diff, data_diff_max_mismatch_pct=data_diff_max_mismatch_pct, source_database=source_database, source_schema=source_schema, check_only=true, lock=held, lock_owner=owner) -%}
     {%- endfor -%}
+    {%- if lock -%}
+      {#- The checks may have outlasted the lease: refresh it, or stop here if another runner took over. -#}
+      {%- do dbt_virtual.virtual_acquire_lock(env=to_env, owner=owner) -%}
+    {%- endif -%}
     {%- set outcomes = [] -%}
     {%- for loc in dbt_virtual.physical_locations() -%}
       {%- do outcomes.append(dbt_virtual.virtual_promote(from_env=from_env, to_env=to_env, release_id=release_id, lock=held, lock_owner=owner, location=loc, skip_empty=true, expected_fps_json=expected_fps_json, allow_unsealed=allow_unsealed, require_sealed=require_sealed, source_database=source_database, source_schema=source_schema) | trim) -%}

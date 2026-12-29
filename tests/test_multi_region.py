@@ -162,6 +162,27 @@ def test_a_refusal_in_one_location_changes_no_location(kwargs: dict, message: st
     assert "status = 'promoted'" not in joined
 
 
+@pytest.mark.parametrize("released", [True, False])
+def test_the_locks_of_every_location_are_released_at_the_end(released: bool) -> None:
+    harness = _harness()
+    harness.existing_relations |= {("test_proj", s, "_releases") for s in ("rt_virtual_physical", "rt_virtual_physical_us")}
+    harness.existing_relations.add(("test_proj", "rt_virtual_physical_us", "us_model__fpus"))
+    locks: list[tuple] = []
+    for name in ("virtual_acquire_lock", "virtual_release_lock"):
+        harness.macro_overrides[name] = lambda _name=name, **kw: locks.append((_name, kw.get("location"))) or ""
+    if released:
+        us_row = ("us_model", "model", "fpus", "rt_virtual_physical_us.us_model__fpus", None, 2, "us")
+        for _ in range(2):
+            harness.query_responses += [FakeResult([]), FakeResult([us_row])]
+        harness.query_responses.append(FakeResult([]))
+        harness.call_macro("virtual_promote", from_env="staging", to_env="prod", release_id="r1", lock=True)
+    else:
+        with pytest.raises(RuntimeError, match="nothing found in any location"):
+            harness.call_macro("virtual_promote", from_env="staging", to_env="prod", release_id="r1", lock=True)
+    # Taken before the checks, refreshed before the first change, released once.
+    assert locks == [("virtual_acquire_lock", None)] * 2 + [("virtual_release_lock", None)]
+
+
 def test_gates_run_in_every_location_with_their_arguments() -> None:
     harness = _harness()
     seen: dict[str, list[dict]] = {"virtual_audit": [], "virtual_data_diff": []}
