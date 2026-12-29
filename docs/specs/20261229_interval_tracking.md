@@ -98,11 +98,11 @@ For the other `interval` models, `_intervals` becomes the record of days per phy
 `[start, end)` in UTC days, with when it was built (`built_at`), `origin` (`built` or `inherited`) and
 `table_created_at`. The range is what the window vars hold at run time, wherever they are set, defaults included, up to
 the last day that had ended when the run started. With no value set, a run that creates or replaces the table records
-every day from `start`, and any other run records none. A run with `--empty` or `_dbt_virtual_partial` removes the days it
+every day from `start`; on an existing tracked table such a run is refused, because nothing says which days it writes. A run with `--empty` or `_dbt_virtual_partial` removes the days it
 writes and records none.
 
 A clone of production takes over its recorded days, as `inherited`. If the source was never tracked but is `full`, the
-days from `start` to the last day the source was written (its last modified time, or its last successful run where the
+days from `start` to the last day that had ended when the source was last written (its last modified time, or its last successful run where the
 warehouse has none) are `inherited`: that trusts `full` exactly as promotion does today, and
 `promote` lists them (choice A).
 
@@ -147,10 +147,10 @@ A promotion that clones the table into another project copies its rows of `_inte
 An unchanged model has the same table in a PR and in production, so filling it from the PR would change production with
 no promotion. For tracked `interval` tables, the rule is:
 
-- a table used by a persistent environment has one writer, recorded in the registry: at first the one that built it, or
-  the first one it is promoted to from a PR. A promotion passes the role on only when it comes **from** the writer: after
-  staging is promoted to production, production writes and staging reuses. Promoting to a third environment, or creating
-  one with `init-env`, does not take it from production;
+- a table used by a persistent environment has one writer, whatever the order of promotions: the first environment of
+  `interval_writers` that points at it. The default is the base environment, then the others of `env_schemas` in their
+  order. A project whose base is staging sets `interval_writers: [prod, staging]`. So after staging is promoted to
+  production, production writes and staging reuses;
 - the same holds for a table of a release that can still be rolled back to;
 - PR environments may fill any other table together;
 - a windowed `--full-refresh` of a table that a persistent environment points at is refused, also for its writer.
@@ -397,7 +397,7 @@ tested on the emulator.
 | 5 | Kill a windowed `--full-refresh` of a complete table, then promote it | refused: it holds no day |
 | 5 | The first new version of an untracked table | promoted, its history listed as `inherited`; days that production lacks are listed as missing |
 | 5 | A release with an unchanged table that misses yesterday; a full build in staging below a non-virtual model | both promoted, the first with a warning |
-| 6 | A PR builds an unchanged `interval` model over a window; staging is promoted to production, then to a third environment, then production's `run` adds a day | production's table is not written by the PR; the day is added |
+| 6 | A PR builds an unchanged `interval` model over a window; one release is promoted to staging, then to production, then to a third environment, then production's `run` adds a day | production's table is not written by the PR; the day is added |
 | 7 | Plan the same code with two windows; the same with a view or a table above that renders the window | one fingerprint; two fingerprints |
 | 7 | Two PR environments with overlapping windows | one table that holds the days of both |
 | 8 | A changed parent and child, 3 of 10 days, `--fill` | the child is built from the new parent, also its first 3 days if that parent was incomplete; the result equals a build of all 10; production never shows a partial table |
