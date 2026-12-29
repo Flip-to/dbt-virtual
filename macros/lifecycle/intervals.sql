@@ -182,7 +182,7 @@
     {{ return(found) }}
   {%- endif -%}
   {%- set rows = run_query(
-    "SELECT physical_identifier, origin, start_ts, end_ts, CAST(recorded_at AS " ~ dbt.type_string() ~ "), model_name, fingerprint, run_id FROM "
+    "SELECT physical_identifier, origin, start_ts, end_ts, CAST(recorded_at AS " ~ ('STRING' if target.type in ['bigquery', 'databricks'] else 'VARCHAR') ~ "), model_name, fingerprint, run_id FROM "
     ~ dbt_virtual.registry_relation(phys_schema, '_intervals', database)
     ~ " WHERE origin IS NOT NULL AND physical_identifier IN (" ~ (literals | join(', ')) ~ ")"
     ~ " ORDER BY physical_identifier, start_ts") -%}

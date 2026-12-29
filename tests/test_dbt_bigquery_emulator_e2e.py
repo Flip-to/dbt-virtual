@@ -596,9 +596,11 @@ def test_an_interval_table_has_one_writer(tmp_path: Path, capfd: pytest.CaptureF
 
 
 def test_interval_days_are_recorded_and_inherited(tmp_path: Path) -> None:
+    # Static partitions: the emulator does not run the script dbt writes for dynamic ones (`DECLARE`).
     events = (
         "{{ config(materialized='incremental', incremental_strategy='insert_overwrite',\n"
-        "    partition_by={'field': 'day', 'data_type': 'date'}, pre_hook=['{{ dbt_virtual.check_run_lease() }}'],\n"
+        "    partition_by={'field': 'day', 'data_type': 'date'}, partitions=[\"date '2026-01-09'\"],\n"
+        "    pre_hook=['{{ dbt_virtual.check_run_lease() }}'],\n"
         "    meta={'dbt_virtual': {'interval': {'column': 'day', 'start': '2026-01-01'}}}) }}\n"
         "select date '2026-01-09' as day, 1 as id\n"
     )

@@ -506,6 +506,10 @@
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS schema_key STRING;
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_environments', database) }} ADD COLUMN IF NOT EXISTS build_quality STRING;
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS build_quality STRING;
+  {#- A registry from before `_intervals` existed gets the table first. -#}
+  CREATE TABLE IF NOT EXISTS {{ dbt_virtual.registry_relation(physical_schema, '_intervals', database) }} (
+    model_name STRING, fingerprint STRING, physical_identifier STRING, start_ts STRING, end_ts STRING, recorded_at TIMESTAMP
+  );
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_intervals', database) }} ADD COLUMN IF NOT EXISTS origin STRING;
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_intervals', database) }} ADD COLUMN IF NOT EXISTS table_created_at STRING;
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_intervals', database) }} ADD COLUMN IF NOT EXISTS run_id STRING;
@@ -517,6 +521,10 @@
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS schema_key VARCHAR;
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_environments', database) }} ADD COLUMN IF NOT EXISTS build_quality VARCHAR;
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS build_quality VARCHAR;
+  {#- A registry from before `_intervals` existed gets the table first. -#}
+  CREATE TABLE IF NOT EXISTS {{ dbt_virtual.registry_relation(physical_schema, '_intervals', database) }} (
+    model_name VARCHAR, fingerprint VARCHAR, physical_identifier VARCHAR, start_ts VARCHAR, end_ts VARCHAR, recorded_at TIMESTAMP
+  );
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_intervals', database) }} ADD COLUMN IF NOT EXISTS origin VARCHAR;
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_intervals', database) }} ADD COLUMN IF NOT EXISTS table_created_at VARCHAR;
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_intervals', database) }} ADD COLUMN IF NOT EXISTS run_id VARCHAR;

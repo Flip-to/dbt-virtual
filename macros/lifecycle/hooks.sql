@@ -29,7 +29,7 @@
     {%- if releases_rel is not none and adapter.get_columns_in_relation is defined -%}
       {%- set column_names = adapter.get_columns_in_relation(releases_rel) | map(attribute='name') | map('lower') | list -%}
       {%- set intervals_rel = adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_intervals') -%}
-      {%- set interval_columns = adapter.get_columns_in_relation(intervals_rel) | map(attribute='name') | map('lower') | list if intervals_rel is not none else ['origin'] -%}
+      {%- set interval_columns = adapter.get_columns_in_relation(intervals_rel) | map(attribute='name') | map('lower') | list if intervals_rel is not none else [] -%}
       {%- if 'schema_key' not in column_names or 'build_quality' not in column_names or 'sealed_at' not in column_names or 'origin' not in interval_columns -%}
         {%- if model is defined and model and dbt_virtual.node_attr(model, 'resource_type', '') in ['model', 'snapshot', 'seed'] -%}
           {#- Inside a model's hooks dbt commits the transaction itself. (In an operation or an `on-run-end`
