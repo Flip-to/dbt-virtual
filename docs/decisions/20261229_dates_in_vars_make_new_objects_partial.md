@@ -26,7 +26,10 @@ view or routine unless an environment already holds its fingerprint as complete.
 An incremental model that is not full-refreshed also stays `partial` when its table's latest registration is
 `partial`, with or without dates: an append does not load what an earlier window left out. So a run without a window
 stops at such a table before it changes anything, and asks for `--full-refresh`. A registered table that is gone gets
-the quality of the run that creates it again, and is dropped again if that run fails.
+the quality of the run that creates it again. A run over dates marks its registry rows `partial` before it creates the
+table, also when it clones the base table first, so a failed model, a partly successful microbatch model and a
+`dbt retry` all find `partial`. A run without a window that fails to complete a `partial` table drops it again (with
+`build_lease_minutes: 0` it stays, `partial`).
 
 One point adds to the spec's text: only `_environments` pointers prove that a table already existed. A release row
 does not: `gc` can drop its table, and a later windowed build would create it again.

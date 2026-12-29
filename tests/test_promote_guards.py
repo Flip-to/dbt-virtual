@@ -121,7 +121,7 @@ def test_sync_env_view_marks_empty_and_explicit_partial_builds() -> None:
 
 def test_event_time_flags_are_a_window() -> None:
     harness = _harness()
-    harness.flags = type("Flags", (), {"FULL_REFRESH": False, "EVENT_TIME_START": "2026-11-01"})()
+    harness.context_extras["invocation_args_dict"] = {"event_time_start": "2026-11-01"}
     assert _qualities(_sync_sql(harness)) == (0, 2)
 
 
