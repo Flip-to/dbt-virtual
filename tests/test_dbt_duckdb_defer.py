@@ -182,3 +182,19 @@ def test_exclude_leaves_out_tests_too(deferred) -> None:
     assert _build(proj, "staging", "--select", "other") != 0
     proj.write_models({"other": OTHER.replace("7", "8")})
     assert _build(proj, "staging", "--select", "other", "--exclude", "always_fails") == 0
+
+
+def test_a_promoted_view_reads_the_target_environments_parent(deferred) -> None:
+    """Staging's view reads the table another environment built; production's must read production's `up`."""
+    proj, state = deferred
+    assert _build(proj, "prod", "--select", "up", "--release", "r1") == 0
+    _run_sql(proj, "update analytics_physical." + _physical(proj, "up") + " set a = 7")
+    view = "{{ config(materialized='view') }}select a from {{ ref('up') }}"
+    proj.write_models({"up": UP.replace("1 as a", "2 as a"), "v": view})
+    assert _build_elsewhere(proj, "--select", "up") == 0
+    defer = ["--select", "v", "--defer", "--state", state, "--release", "r2"]
+    assert _build(proj, "staging", *defer) == 0
+    assert proj.query("select a from analytics_staging.v") == [(2,)]
+    promote = ["promote", "--from", "staging", "--to", "prod", "--release", "r2", "--skip-fingerprint-check"]
+    assert dbt_virtual_main(["--project-dir", str(proj.dir), *promote]) == 0
+    assert proj.query("select a from analytics.v") == [(7,)]

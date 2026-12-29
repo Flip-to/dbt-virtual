@@ -1235,16 +1235,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--fail-fast", action="store_true", help="Pass --fail-fast to dbt build.")
     for p in (p_plan, p_build):
         p.add_argument(
-            "--defer", action="store_true", help="Pass --defer to dbt compile, ls and build."
+            "--defer", action="store_true", help="Pass --defer to the dbt compile, ls and build this command runs."
         )
         p.add_argument(
             "--state",
             default=None,
-            help="Pass --state <dir> to dbt compile, ls and build, for --defer and state: selectors. "
+            help="Pass --state <dir> to the same dbt calls as --defer, for --defer and state: selectors. "
             "A relative path starts at the project directory.",
         )
         p.add_argument(
-            "--defer-state", default=None, help="Pass --defer-state <dir> to dbt compile, ls and build."
+            "--defer-state", default=None, help="Pass --defer-state <dir> to the same dbt calls as --defer."
         )
     p_build.set_defaults(func=cmd_build)
 

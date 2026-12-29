@@ -27,8 +27,8 @@ Under `--defer`, a parent that is not selected is read (`deferred_parent_relatio
 The table dbt resolves is the version this project compiles to when some environment built it, and otherwise the one
 the state names, which can be older. Both orders are tested with real dbt on DuckDB
 (`tests/test_dbt_duckdb_defer.py`) and on the BigQuery emulator
-(`test_defer_with_state_selectors_and_a_parent_another_environment_built`). Limit: a *view* built this way points at
-a table no pointer of this environment protects, so `gc` can drop it once no other environment uses it. The rest of this file describes the code at `b17e1b2`.
+(`test_defer_with_state_selectors_and_a_parent_another_environment_built`). One limit stays open:
+`deferred_view_parent_unprotected_from_gc.md`. The rest of this file describes the code at `b17e1b2`.
 
 ## Why it exists
 
