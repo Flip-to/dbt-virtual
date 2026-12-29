@@ -15,10 +15,11 @@ from dbt_virtual.fingerprint import is_virtual_node
 
 INTERVAL, REBUILD, PREVIEW_ONLY = "interval", "rebuild", "preview_only"
 
-_JINJA_COMMENT_RE = re.compile(r"\{#.*?#\}", re.DOTALL)
-_JINJA_TOKEN_RE = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|\{\{|\{%|\}\}|%\}|[{}]|(?<![\w.])this(?!\w)", re.DOTALL)
+# Comments, and `{% raw %}` blocks: Jinja does not run what is inside.
+_NOT_JINJA_RE = re.compile(r"\{#.*?#\}|\{%-?\s*raw\s*-?%\}.*?\{%-?\s*endraw\s*-?%\}", re.DOTALL)
+_JINJA_TOKEN_RE = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|\{\{|\{%|\}\}|%\}|[{}]|(?<![\w.])this(?!\w|\s*=(?!=))", re.DOTALL)
 _JINJA_OPEN_RE = re.compile(r"\{\{|\{%")
-_PACKAGE_HOOK_RE = re.compile(r"\s*\{\{-?\s*dbt_virtual\.\w+\([^;]*\)\s*-?\}\}\s*;?\s*")
+_PACKAGE_HOOK_RE = re.compile(r"\s*\{\{-?\s*dbt_virtual\.\w+\((?:[^(){};]|\([^(){};]*\))*\)\s*-?\}\}\s*;?\s*")
 _PYTHON_THIS_RE = re.compile(r"\bdbt\s*\.\s*this\b")
 # Where `insert_overwrite` replaces only the partitions the query returns. On Snowflake it replaces the whole table.
 _OVERWRITES_PARTITIONS = {"bigquery", "databricks", "spark"}
@@ -52,7 +53,7 @@ def _declaration(node: dict[str, Any]) -> Any:
 
 def _reads_itself(sql: str) -> bool:
     """True when `this` is used in Jinja. A column or a string that is spelled `this` does not count."""
-    code = _JINJA_COMMENT_RE.sub(" ", sql)
+    code = _NOT_JINJA_RE.sub(" ", sql)
     position = 0
     while opening := _JINJA_OPEN_RE.search(code, position):
         closing, depth, position = "}}" if opening.group() == "{{" else "%}", 0, opening.end()
@@ -82,6 +83,14 @@ def _hook_sql(config: dict[str, Any]) -> list[str]:
     return found
 
 
+def _declared_type(node: dict[str, Any], column: str) -> str:
+    """The `data_type` that the model's `columns` give `column`; a date when they give none."""
+    for name, details in (node.get("columns") or {}).items():
+        if str(name).lower() == column.lower():
+            return str((details or {}).get("data_type") or "date").lower()
+    return "date"
+
+
 def _day_column_problem(node: dict[str, Any], column: str, strategy: Any, adapter_type: str) -> str | None:
     """Why this strategy does not replace whole days of `column`, or None."""
     config = node.get("config") or {}
@@ -102,6 +111,10 @@ def _day_column_problem(node: dict[str, Any], column: str, strategy: Any, adapte
             or str(partition.get("granularity") or "day").lower() != "day"
         ):
             return "its partitions are not days"
+        if config.get("partitions"):
+            return "with a fixed list of `partitions`, a day outside the list is added again and not replaced"
+        if adapter_type != "bigquery" and _declared_type(node, column) != "date":
+            return f"`{column}` is not a date, and each of its values is a partition"
         return None
     if strategy == "delete+insert":
         key = config.get("unique_key")
@@ -110,10 +123,8 @@ def _day_column_problem(node: dict[str, Any], column: str, strategy: Any, adapte
             return f"`delete+insert` must use `{column}` as its only `unique_key`, so it replaces whole days"
         if config.get("incremental_predicates") or config.get("predicates"):
             return "`incremental_predicates` can leave old rows of a day that is written again"
-        for name, details in (node.get("columns") or {}).items():
-            data_type = str((details or {}).get("data_type") or "date").lower()
-            if str(name).lower() == column.lower() and data_type != "date":
-                return f"`delete+insert` replaces equal values, and `{column}` is a {data_type}, not a date"
+        if (data_type := _declared_type(node, column)) != "date":
+            return f"`delete+insert` replaces equal values, and `{column}` is a {data_type}, not a date"
         return None
     return (
         f"the strategy {strategy or 'of the adapter (not set)'} does not replace whole days; "
@@ -128,6 +139,8 @@ def _tracked_by_companion_state(node: dict[str, Any], companion_state: Any) -> b
         if not entry:
             continue
         options = entry if isinstance(entry, dict) else {}
+        if "{{" in f"{options.get('models')}{options.get('tag')}" or isinstance(entry, str) and "{{" in entry:
+            raise ValueError("`companion_state` picks its models with Jinja, so whether it tracks this one cannot be checked")
         if options.get("models"):
             if node.get("name") in options["models"]:
                 return True
@@ -194,9 +207,11 @@ def interval_config(
     reads_itself = _PYTHON_THIS_RE.search(raw) if node.get("language") == "python" else _reads_itself(raw)
     if reads_itself or any(_reads_itself(sql) for sql in _hook_sql(config)):
         raise refuse("it reads its own table (`this`), so the order in which days are built would matter")
-    if "{{" in str(companion_state) or "{%" in str(companion_state):
-        raise refuse("`companion_state` holds Jinja, so whether it tracks this model cannot be checked")
-    if _tracked_by_companion_state(node, companion_state):
+    try:
+        tracked = _tracked_by_companion_state(node, companion_state)
+    except ValueError as exc:
+        raise refuse(str(exc)) from exc
+    if tracked:
         raise refuse("companion state decides its window")
     return IntervalConfig(column=column, start=start, lookback=lookback)
 

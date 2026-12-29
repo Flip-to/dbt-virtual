@@ -71,6 +71,9 @@ def test_the_three_fill_kinds() -> None:
         (_node(partition_by={"field": "event_date", "data_type": "int64"}), "not days"),
         (_node(**BY_DAY, incremental_predicates=["id > 1"]), "`incremental_predicates`"),
         (_node(**BY_DAY, node={"columns": {"EVENT_DATE": {"data_type": "TIMESTAMP"}}}), "not a date"),
+        (_node(partitions=["current_date()"]), "fixed list of `partitions`"),
+        (_node(**{"post-hook": "{{ dbt_virtual.x() }} delete from {{ f(this) }}"}), "`this`"),
+        (_node(**{"post-hook": "{{ dbt_virtual.x() ~ f(this) }}"}), "`this`"),
         (_node(declared={**DECLARED, "look_back": 3}), "unknown setting.*look_back"),
         (_node(declared={}), "`column` and `start`"),
         (_node(declared={**DECLARED, "start": "20240101"}), "not a date"),
@@ -102,6 +105,17 @@ def test_insert_overwrite_counts_only_where_it_replaces_partitions() -> None:
     assert interval_config(_node(partition_by=["event_date"]), adapter_type="databricks")
 
 
+def test_databricks_partitions_are_the_values_of_the_column() -> None:
+    node = _node(partition_by="event_date", node={"columns": {"event_date": {"data_type": "timestamp"}}})
+    with pytest.raises(IntervalConfigError, match="is not a date"):
+        interval_config(node, adapter_type="databricks")
+
+
+@pytest.mark.parametrize("raw", ["{% raw %}{{ this }}{% endraw %} select 1", "{{ f(this=1) }} select 1"])
+def test_text_and_argument_names_are_not_self_reads(raw: str) -> None:
+    assert interval_config(_node(raw=raw))
+
+
 def test_interval_vars_names_two_vars() -> None:
     assert interval_vars({}) is None
     assert interval_vars({"interval_vars": {"start": "from_day", "end": "to_day"}}) == ("from_day", "to_day")
@@ -122,5 +136,6 @@ def test_companion_state_decides_the_window_of_the_models_it_tracks() -> None:
         with pytest.raises(IntervalConfigError, match="companion state"):
             interval_config(node, companion_state=entries)
     assert interval_config(node, companion_state=[{"table": "m", "models": ["other"]}])
-    with pytest.raises(IntervalConfigError, match="holds Jinja"):
+    with pytest.raises(IntervalConfigError, match="with Jinja"):
         interval_config(node, companion_state=[{"table": "m", "models": ["{{ target.name }}"]}])
+    assert interval_config(node, companion_state=[{"table": "{{ target.schema }}.m", "models": ["other"]}])
