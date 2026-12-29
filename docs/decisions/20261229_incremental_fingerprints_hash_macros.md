@@ -41,7 +41,8 @@ definitions too (`sqlmesh/core/model/definition.py`, commit `628e3b2`).
   A release made by an older version is refused by `promote`'s fingerprint check: build it again.
 - Editing a comment in such a macro, or upgrading a package that holds one, rebuilds those models.
 - Still not seen: a change inside an `is_incremental()` branch that depends only on a `var()` value; and, for a
-  virtual `table`, a macro that its hooks call or that runs without printing SQL (`{% do run_query(...) %}`).
+  virtual `table`, a macro that its hooks call or that runs without printing SQL (`{% do run_query(...) %}`); and a
+  project's override of a macro that only dbt's own strategies call, such as `default__get_merge_sql`.
 - `dbt-virtual dbt` keys its cached fingerprints by the package version too, so an upgrade recomputes them.
 
 ## Who

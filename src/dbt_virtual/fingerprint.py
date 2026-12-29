@@ -395,7 +395,7 @@ def macro_closure_hash(node: dict[str, Any], macros: Any, also_runs: str = "") -
 
 
 _CALLED_NAME_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
-_DISPATCHED_NAME_RE = re.compile(r"dispatch\(\s*(?:macro_name\s*=\s*)?['\"]([A-Za-z_]\w*)['\"]")
+_DISPATCHED_NAME_RE = re.compile(r"(?:\bdispatch\(\s*|\bmacro_name\s*=\s*)['\"]([A-Za-z_]\w*)['\"]")
 
 
 class MacroIndex:

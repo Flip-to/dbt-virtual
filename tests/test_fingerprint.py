@@ -601,10 +601,11 @@ def test_incremental_fingerprint_follows_its_macros_and_a_table_does_not_need_th
     [
         ("select 1 {{ adapter.dispatch('keep', 't')() }}", {}, "bigquery__keep"),
         ("select 1 {{ adapter.dispatch(macro_name='keep', macro_namespace='t')() }}", {}, "bigquery__keep"),
+        ("select 1 {{ adapter.dispatch(macro_namespace='t', macro_name='keep')() }}", {}, "bigquery__keep"),
         ("select 1", {"post-hook": [{"sql": "{{ keep() }}"}]}, "keep"),
         ("select 1", {"incremental_strategy": "keep_new"}, "get_incremental_keep_new_sql"),
     ],
-    ids=["dispatch", "dispatch by keyword", "hook", "custom strategy"],
+    ids=["dispatch", "dispatch by keyword", "dispatch, namespace first", "hook", "custom strategy"],
 )
 def test_incremental_fingerprint_follows_macros_its_sql_does_not_name(raw_code: str, config: dict, macro: str) -> None:
     def _fp(body: str) -> str:
