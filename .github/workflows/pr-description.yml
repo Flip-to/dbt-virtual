@@ -1,0 +1,31 @@
+name: PR description
+
+# `edited` is why this is not a job of ci.yml: the title and the body are read from the event, so fixing them must
+# start a new run, and that must not start the whole CI again.
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-description-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # No `if:` here. It also runs, and passes, on Dependabot's PRs: the script lets them through.
+  pr-description:
+    name: PR description
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check the PR title and description
+        # Through the environment, never inside the command: anyone can write a PR title.
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_CREATED_AT: ${{ github.event.pull_request.created_at }}
+        run: python3 scripts/check_pr_description.py
