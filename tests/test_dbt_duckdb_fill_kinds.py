@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 
 import pytest
-
 from test_dbt_duckdb_regressions import make_project  # noqa: F401 - fixture
 
 EVENTS = """{{ config(materialized='incremental', incremental_strategy='delete+insert', unique_key='day') }}
