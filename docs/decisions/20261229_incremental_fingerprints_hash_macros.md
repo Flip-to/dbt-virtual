@@ -1,7 +1,7 @@
 ---
 status: accepted
 kind: developer
-who: "Agent: Claude (session 01JdL4wNRVUN2WxXaioqombc), approved by pending: the owner's review of the PR"
+who: "Agent: Claude (session 01JdL4wNRVUN2WxXaioqombc), approved by the owner (answered in the parent session on 2026-12-29, relayed to this one)"
 ticket: None
 prs: []
 ---
@@ -43,4 +43,6 @@ definitions too (`sqlmesh/core/model/definition.py`, commit `628e3b2`).
 ## Who
 
 Developer decision by the agent (session 01JdL4wNRVUN2WxXaioqombc) while working on the request to compare
-dbt-virtual with SQLMesh and dbt State; the owner's approval is the PR's review.
+dbt-virtual with SQLMesh and dbt State. The owner accepted the one-time fingerprint change on 2026-12-29:
+asked in the parent session "Você aceita essa mudança de fingerprint do #53?", they answered "sim".
+This session received that answer relayed by the parent session. The PR review is still pending.
