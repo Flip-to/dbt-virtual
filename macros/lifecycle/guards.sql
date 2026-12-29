@@ -2,6 +2,7 @@
   Promotion guards: an incomplete table must never reach a target environment.
 
   - `build_quality()`        'partial' for a windowed / `--empty` build, else 'full'.
+  - `build_window()`         the exact window of a windowed build: only the same window may reuse its tables.
   - `set_build_quality_sql`  marks the pointer and release rows a build just wrote.
   - `seal_release_sql`       marks a release sealed once `dbt build` finished for all of it.
   - `promotion_guard_problems` fingerprint / partial / sealed checks used by `virtual_promote`.
@@ -29,20 +30,47 @@
 
 
 {% macro build_quality() -%}
-  {#- TECH_DEBT(reuse_pointer_build_quality): per invocation; REUSE pointers should keep the reused release's quality. docs/tech_debt/reuse_pointer_build_quality.md -#}
+  {#- For the tables this invocation builds. A reused table keeps the quality it was built with
+      (`virtual_sync_reused_views`). -#}
   {{ return('partial' if (dbt_virtual.build_partial_reasons() | length) > 0 else 'full') }}
 {%- endmacro %}
 
 
-{% macro set_build_quality_sql(physical_schema, env_name, model_name, release_id, quality) -%}
-  {#- Statements stamping `build_quality` on the rows the surrounding post-hook just wrote.
+{% macro build_window() -%}
+  {#- DECISION(reuse_partial_tables_of_the_same_window): the values of the `partial_build_vars` that are set, and of
+      `_dbt_virtual_start` / `_dbt_virtual_end`, as JSON text; none when the tables of this invocation must never be
+      reused. `_build_window` in cli.py computes the same mapping for the plan. -#}
+  {%- if (flags is defined and flags.EMPTY) or var('_dbt_virtual_partial', false) in [true, 'true', 'True', 'TRUE', 1] -%}
+    {{ return(none) }}
+  {%- endif -%}
+  {%- set window = {} -%}
+  {%- for var_name in (dbt_virtual.get_config().get('partial_build_vars') or []) | sort -%}
+    {%- set var_value = var(var_name, none) -%}
+    {%- if var_value is not none and var_value != '' -%}
+      {%- do window.update({var_name: var_value | string}) -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {%- if not window -%}
+    {{ return(none) }}
+  {%- endif -%}
+  {%- for var_name in ['_dbt_virtual_end', '_dbt_virtual_start'] -%}
+    {%- if var(var_name, '') -%}
+      {%- do window.update({var_name: var(var_name) | string}) -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {{ return(tojson(window)) }}
+{%- endmacro %}
+
+
+{% macro set_build_quality_sql(physical_schema, env_name, model_name, release_id, quality, window=none) -%}
+  {#- Statements stamping `build_quality` and `build_window` on the rows the surrounding post-hook just wrote.
       Always written, so a full rebuild clears an earlier 'partial' on the same pointer row. -#}
   UPDATE {{ dbt_virtual.registry_relation(physical_schema, '_environments') }}
-  SET build_quality = '{{ quality }}'
+  SET build_quality = '{{ quality }}', build_window = {{ dbt_virtual.sql_nullable_literal(window) }}
   WHERE environment = '{{ env_name }}' AND model_name = '{{ model_name }}';
   {%- if release_id != '' %}
   UPDATE {{ dbt_virtual.registry_relation(physical_schema, '_releases') }}
-  SET build_quality = '{{ quality }}'
+  SET build_quality = '{{ quality }}', build_window = {{ dbt_virtual.sql_nullable_literal(window) }}
   WHERE release_id = '{{ release_id }}' AND model_name = '{{ model_name }}';
   {%- endif %}
 {%- endmacro %}

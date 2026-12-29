@@ -337,7 +337,8 @@
     release_id STRING,
     updated_at TIMESTAMP NOT NULL,
     schema_key STRING,
-    build_quality STRING
+    build_quality STRING,
+    build_window STRING
   )
   CLUSTER BY environment, model_name;
 
@@ -357,7 +358,8 @@
     rolled_back_at TIMESTAMP,
     schema_key STRING,
     build_quality STRING,
-    sealed_at TIMESTAMP
+    sealed_at TIMESTAMP,
+    build_window STRING
   )
   PARTITION BY DATE(created_at)
   CLUSTER BY release_id, status;
@@ -392,7 +394,8 @@
     release_id VARCHAR,
     updated_at TIMESTAMP NOT NULL,
     schema_key VARCHAR,
-    build_quality VARCHAR
+    build_quality VARCHAR,
+    build_window VARCHAR
   );
 
   CREATE TABLE IF NOT EXISTS {{ dbt_virtual.qualify_schema(database, physical_schema) }}._releases (
@@ -411,7 +414,8 @@
     rolled_back_at TIMESTAMP,
     schema_key VARCHAR,
     build_quality VARCHAR,
-    sealed_at TIMESTAMP
+    sealed_at TIMESTAMP,
+    build_window VARCHAR
   );
 
   CREATE TABLE IF NOT EXISTS {{ dbt_virtual.qualify_schema(database, physical_schema) }}._locks (
@@ -443,7 +447,8 @@
     release_id VARCHAR,
     updated_at TIMESTAMP,
     schema_key VARCHAR,
-    build_quality VARCHAR
+    build_quality VARCHAR,
+    build_window VARCHAR
   );
 
   CREATE TABLE IF NOT EXISTS {{ dbt_virtual.qualify_schema(database, physical_schema) }}._releases (
@@ -462,7 +467,8 @@
     rolled_back_at TIMESTAMP,
     schema_key VARCHAR,
     build_quality VARCHAR,
-    sealed_at TIMESTAMP
+    sealed_at TIMESTAMP,
+    build_window VARCHAR
   );
 
   CREATE TABLE IF NOT EXISTS {{ dbt_virtual.qualify_schema(database, physical_schema) }}._locks (
@@ -497,7 +503,9 @@
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS schema_key STRING;
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_environments', database) }} ADD COLUMN IF NOT EXISTS build_quality STRING;
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS build_quality STRING;
-  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS sealed_at TIMESTAMP
+  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS sealed_at TIMESTAMP;
+  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_environments', database) }} ADD COLUMN IF NOT EXISTS build_window STRING;
+  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS build_window STRING
 {%- endmacro %}
 
 {% macro default__registry_migrations_sql(physical_schema, database=none) -%}
@@ -505,7 +513,9 @@
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS schema_key VARCHAR;
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_environments', database) }} ADD COLUMN IF NOT EXISTS build_quality VARCHAR;
   ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS build_quality VARCHAR;
-  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS sealed_at TIMESTAMP
+  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS sealed_at TIMESTAMP;
+  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_environments', database) }} ADD COLUMN IF NOT EXISTS build_window VARCHAR;
+  ALTER TABLE {{ dbt_virtual.registry_relation(physical_schema, '_releases', database) }} ADD COLUMN IF NOT EXISTS build_window VARCHAR
 {%- endmacro %}
 
 

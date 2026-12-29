@@ -349,6 +349,9 @@
     {%- do payload['existing_physical_tables'].extend(part['existing_physical_tables']) -%}
     {%- do payload['registered_physical_tables'].extend(part['registered_physical_tables']) -%}
     {%- do payload['physical_schemas'].extend(part['physical_schemas']) -%}
+    {%- if 'partial_windows' in part -%}
+      {%- do payload['partial_windows'].update(part['partial_windows']) -%}
+    {%- endif -%}
     {%- if 'partial_physical_tables' in part -%}
       {%- do payload['partial_physical_tables'].extend(part['partial_physical_tables']) -%}
     {%- endif -%}
@@ -400,13 +403,18 @@
 
   {#- Physical tables some environment or release points at, i.e. written by a successful build.
       A table that exists but is not registered (e.g. a clone whose build failed) must not be reused, and one
-      whose latest registration is a windowed / `--empty` build must not be reused or cloned. -#}
-  {%- set latest_quality = dbt_virtual.physical_table_quality(phys_schema) if registry_exists else {} -%}
-  {%- set registered_tables = latest_quality.keys() | list -%}
+      whose latest registration is a windowed / `--empty` build must not be cloned, nor reused by a build of
+      another window (`partial_windows`: {table: window}). -#}
+  {%- set latest_builds = dbt_virtual.physical_table_builds(phys_schema) if registry_exists else {} -%}
+  {%- set registered_tables = latest_builds.keys() | list -%}
   {%- set partial_tables = [] -%}
-  {%- for tbl, quality in latest_quality.items() -%}
-    {%- if quality == 'partial' -%}
+  {%- set partial_windows = {} -%}
+  {%- for tbl, build in latest_builds.items() -%}
+    {%- if build['quality'] == 'partial' -%}
       {%- do partial_tables.append(tbl) -%}
+      {%- if build['window'] -%}
+        {%- do partial_windows.update({tbl: build['window']}) -%}
+      {%- endif -%}
     {%- endif -%}
   {%- endfor -%}
 
@@ -431,6 +439,7 @@
   {%- set payload = {
     'base_physical_tables': base_tables,
     'partial_physical_tables': partial_tables | sort,
+    'partial_windows': partial_windows,
     'registered_physical_tables': registered_tables | unique | list | sort,
     'env': env,
     'base_env': base_env,
@@ -936,12 +945,16 @@
     Zero-compute view sync for `REUSE` models whose `<model>__<fp>` physical table already exists in
     `<physical_schema>`. Avoids invoking `dbt build` on unchanged models while keeping `<env_schema>.<model>`
     views and `_environments` / `_releases` up to date.
+    The pointer takes the `build_quality` and `build_window` the table was built with, not those of this
+    invocation: a reused `partial` table must stay refused by `virtual_promote`.
   -#}
   {%- set cfg = dbt_virtual.get_config() -%}
   {%- set models_map = fromjson(models_json) if models_json is string else models_json -%}
   {%- set ensured_schemas = [] -%}
   {%- set ensured_registries = [] -%}
   {%- set authorized_schemas = [] -%}
+  {%- set builds = {} -%}
+  {%- set partial_pointers = {} -%}
 
   {%- for model_name, fp in models_map.items() -%}
     {#- A model's table and registry are in the location of its node. -#}
@@ -951,6 +964,9 @@
     {%- if phys_schema not in ensured_registries -%}
       {%- do dbt_virtual.ensure_registry(node_loc) -%}
       {%- do ensured_registries.append(phys_schema) -%}
+      {%- do builds.update({phys_schema: dbt_virtual.physical_table_builds(phys_schema)}) -%}
+      {%- set partial_rows = run_query("SELECT model_name FROM " ~ dbt_virtual.registry_relation(phys_schema, '_environments') ~ " WHERE environment = '" ~ env ~ "' AND build_quality = 'partial'") -%}
+      {%- do partial_pointers.update({phys_schema: (partial_rows.rows | map(attribute=0) | list) if partial_rows else []}) -%}
     {%- endif -%}
     {%- set schema_key = dbt_virtual.node_schema_key(node) -%}
     {%- set env_schema = dbt_virtual.env_schema_for(env, schema_key) -%}
@@ -967,7 +983,7 @@
     {%- do dbt_virtual.create_env_view(view_rel, phys_rel, view_node, phys_schema, authorized_schemas) -%}
 
     {%- set moving = dbt_virtual.companion_depart(dbt_virtual.virtual_node_by_name(model_name), env, fp) -%}
-    {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.upsert_environment_pointer_sql(
+    {%- set pointer_sql = dbt_virtual.upsert_environment_pointer_sql(
       phys_schema,
       env,
       model_name,
@@ -976,7 +992,15 @@
       phys_schema ~ '.' ~ phys_table,
       release_id,
       schema_key
-    )) -%}
+    ) -%}
+    {%- set build = builds[phys_schema].get(phys_table, {}) -%}
+    {%- if build.get('quality') == 'partial' or model_name in partial_pointers[phys_schema] -%}
+      {#- The upsert leaves both columns as they were. -#}
+      {%- set pointer_sql = (pointer_sql | trim).rstrip(';') ~ ';\n' ~ dbt_virtual.set_build_quality_sql(
+        phys_schema, env, model_name, '', build.get('quality') or 'full', build.get('window')
+      ) -%}
+    {%- endif -%}
+    {%- do dbt_virtual.exec_ddl_dml(pointer_sql) -%}
     {%- if moving -%}
       {#- A reused table keeps its data, so the environment's state must become the table's. -#}
       {%- do dbt_virtual.restore_companion_state(model_name, fp, env, prefer_env=cfg.get('base_environment', 'prod')) -%}
@@ -1654,7 +1678,7 @@
   {%- endif -%}
 
   {%- set env_query -%}
-    SELECT model_name, resource_type, fingerprint, physical_identifier, schema_key, build_quality
+    SELECT model_name, resource_type, fingerprint, physical_identifier, schema_key, build_quality, build_window
     FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments') }}
     WHERE environment = '{{ env }}'
   {%- endset -%}
@@ -1662,7 +1686,7 @@
   {%- set env_ptrs = {} -%}
   {%- if env_rows -%}
     {%- for row in env_rows.rows -%}
-      {%- do env_ptrs.update({row[0]: {'resource_type': row[1], 'fingerprint': row[2], 'physical_identifier': row[3], 'schema_key': dbt_virtual.row_value(row, 4), 'build_quality': dbt_virtual.row_value(row, 5) or 'full'}}) -%}
+      {%- do env_ptrs.update({row[0]: {'resource_type': row[1], 'fingerprint': row[2], 'physical_identifier': row[3], 'schema_key': dbt_virtual.row_value(row, 4), 'build_quality': dbt_virtual.row_value(row, 5) or 'full', 'build_window': dbt_virtual.row_value(row, 6)}}) -%}
     {%- endfor -%}
   {%- endif -%}
 
@@ -1700,7 +1724,8 @@
         ~ ptr['fingerprint'] ~ "', '" ~ ptr['physical_identifier'] ~ "', "
         ~ (dbt_virtual.sql_string_literal(template) if template is not none else 'NULL')
         ~ ", 'candidate', " ~ dbt_virtual.current_timestamp_sql() ~ ", NULL, NULL, "
-        ~ dbt_virtual.sql_nullable_literal(ptr['schema_key']) ~ ", '" ~ ptr['build_quality'] ~ "')"
+        ~ dbt_virtual.sql_nullable_literal(ptr['schema_key']) ~ ", '" ~ ptr['build_quality'] ~ "', "
+        ~ dbt_virtual.sql_nullable_literal(ptr['build_window']) ~ ")"
       ) -%}
     {%- endif -%}
   {%- endfor -%}
@@ -1716,7 +1741,7 @@
       INSERT INTO {{ releases_rel }} (
         release_id, source_environment, target_environment, model_name, resource_type, dependency_tier,
         fingerprint, physical_identifier, routine_ddl_template, status, created_at, promoted_at, rolled_back_at,
-        schema_key, build_quality
+        schema_key, build_quality, build_window
       ) VALUES
       {{ batch | join(',\n') }}
     {%- endset -%}

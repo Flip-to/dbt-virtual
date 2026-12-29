@@ -93,6 +93,21 @@ dbt-virtual promote \
 
 If the job already holds the `prod` lock (acquired with `virtual_acquire_lock`), pass the same owner with `--lock-owner`: with a different owner, `promote`'s own lock request loses to the older lease and fails.
 
+### CI over a date window
+
+A PR environment reuses the tables of a windowed build when the window is exactly the same. Set it from the day the
+PR was opened, not from today: with today's date every table is rebuilt each day. For example, for the 7 days before
+the PR was opened, with `start_date` listed in `partial_build_vars`:
+
+```bash
+START=$(date -u -d "${PR_CREATED_AT} -7 days" +%F)   # github.event.pull_request.created_at
+dbt-virtual status --env "${PR_ENV}" --output state.json
+dbt-virtual build --env "${PR_ENV}" --state-file state.json --vars "{start_date: ${START}}"
+```
+
+A model without an end date in its SQL still reads the source data of the day it was built. These tables are marked
+`partial`, so `promote` refuses them.
+
 ### Staging as the base environment
 
 PR environments can start from staging instead of prod: set `base_environment: staging` and list both in

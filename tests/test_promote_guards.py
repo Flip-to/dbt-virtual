@@ -8,6 +8,7 @@ d) the audit compares BigQuery partitions of the candidate with the current targ
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 from pathlib import Path
@@ -16,7 +17,7 @@ from unittest.mock import patch
 import duckdb
 import pytest
 
-from dbt_virtual.cli import main
+from dbt_virtual.cli import _same_window_tables, main
 from dbt_virtual.fingerprint import compute_manifest_fingerprints
 from dbt_virtual.planner import classify_plan_actions
 from tests.test_macros_execution import FakeRelation, FakeResult, MacroTestHarness
@@ -144,26 +145,31 @@ def test_export_state_lists_partial_physical_tables_by_latest_registration() -> 
             FakeResult([]),  # env pointers
             FakeResult([]),  # existing tables
             FakeResult(  # the latest registration of each table
-                [("analytics_physical.orders__fp1", "partial"), ("analytics_physical.events__fp2", "full")]
+                [
+                    ("analytics_physical.orders__fp1", "partial", '{"backfill_start": "2026-11-01"}'),
+                    ("analytics_physical.events__fp2", "full", None),
+                    ("analytics_physical.empty__fp3", "partial", None),
+                ]
             ),
         ]
     )
     harness.call_macro("virtual_export_state", env="staging", base_env="prod")
     state = json.loads(next(m for m in harness.logs if "DBT_VIRTUAL_STATE_JSON:" in m).split(":", 1)[1])
-    assert state["partial_physical_tables"] == ["orders__fp1"]
-    assert state["registered_physical_tables"] == ["events__fp2", "orders__fp1"]
+    assert state["partial_physical_tables"] == ["empty__fp3", "orders__fp1"]
+    assert state["partial_windows"] == {"orders__fp1": '{"backfill_start": "2026-11-01"}'}
+    assert state["registered_physical_tables"] == ["empty__fp3", "events__fp2", "orders__fp1"]
     # A table rebuilt in full after a partial build counts as full.
     con = duckdb.connect()
     con.execute("create schema analytics_physical")
     for registry, ts in (("_environments", "updated_at"), ("_releases", "created_at")):
         con.execute(
             f"create table analytics_physical.{registry}"
-            f"(physical_identifier text, build_quality text, resource_type text, {ts} timestamp)"
+            f"(physical_identifier text, build_quality text, resource_type text, {ts} timestamp, build_window text)"
         )
-    con.execute("insert into analytics_physical._releases values ('p.e', 'partial', 'model', '2026-01-01')")
-    con.execute("insert into analytics_physical._environments values ('p.e', 'full', 'model', '2026-01-02')")
+    con.execute("insert into analytics_physical._releases values ('p.e', 'partial', 'model', '2026-01-01', '{}')")
+    con.execute("insert into analytics_physical._environments values ('p.e', 'full', 'model', '2026-01-02', NULL)")
     query = next(q for q in harness.executed_queries if "ROW_NUMBER" in q)
-    assert con.execute(re.sub(r"`[^`]*`\.`|`", "", query)).fetchall() == [("p.e", "full")]
+    assert con.execute(re.sub(r"`[^`]*`\.`|`", "", query)).fetchall() == [("p.e", "full", None)]
 
 
 def _node(name: str, sql: str) -> dict:
@@ -189,6 +195,72 @@ def test_planner_never_reuses_a_partial_table() -> None:
         fps, env_state={"events": fps["model.p.events"].fingerprint}, partial_physical_tables={phys}
     )
     assert pointers["model.p.events"].action == "FULL_BUILD"
+
+
+def test_build_window_records_the_exact_values() -> None:
+    def window(empty: bool = False, **dbt_vars) -> dict | None:
+        harness = _harness(partial_build_vars=["until", "backfill_start"])
+        harness.vars_dict.update(dbt_vars)
+        harness.flags = type("Flags", (), {"FULL_REFRESH": False, "EMPTY": empty})()
+        text = harness.call_macro("build_window")
+        return json.loads(text) if text else None
+
+    assert window() is None
+    assert window(other="2026-11-01") is None
+    assert window(backfill_start="2026-11-01") == {"backfill_start": "2026-11-01"}
+    both = {"backfill_start": "2026-11-01", "until": "7", "_dbt_virtual_start": "2026-11-02"}
+    assert window(backfill_start="2026-11-01", until=7, _dbt_virtual_start="2026-11-02") == both
+    # `--empty` and an explicit partial build hold no known window.
+    assert window(empty=True, backfill_start="2026-11-01") is None
+    assert window(_dbt_virtual_partial=True, backfill_start="2026-11-01") is None
+
+    sql = _sync_sql(_harness(partial_build_vars=["backfill_start"]), backfill_start="2026-11-01")
+    assert sql.count("""build_quality = 'partial', build_window = '{"backfill_start": "2026-11-01"}'""") == 2
+
+
+@pytest.mark.parametrize(
+    ("env", "dbt_vars", "extra", "reused"),
+    [
+        ("pr_2", "{backfill_start: 2026-11-01}", [], True),
+        ("pr_2", "{backfill_start: 2026-11-02}", [], False),
+        ("pr_2", None, [], False),
+        ("pr_2", "{backfill_start: 2026-11-01, _dbt_virtual_partial: true}", [], False),
+        ("pr_2", "{backfill_start: 2026-11-01}", ["--start", "2026-11-01"], False),
+        ("staging", "{backfill_start: 2026-11-01}", [], False),
+        ("main", "{backfill_start: 2026-11-01}", [], False),
+    ],
+    ids=["same window", "other window", "full build", "explicit partial", "other interval", "listed env", "base env"],
+)
+def test_the_cli_reuses_partial_tables_only_for_the_same_window(
+    tmp_path, monkeypatch, env: str, dbt_vars: str | None, extra: list[str], reused: bool
+) -> None:
+    monkeypatch.delenv("DBT_EMPTY", raising=False)
+    (tmp_path / "dbt_project.yml").write_text(
+        "vars:\n  dbt_virtual:\n    base_environment: main\n    partial_build_vars: [backfill_start]\n"
+        "    env_schemas: {staging: s, prod: p}\n",
+        encoding="utf-8",
+    )
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"partial_windows": {"m__1": '{"backfill_start": "2026-11-01"}'}}), encoding="utf-8")
+    args = argparse.Namespace(env=env, vars=dbt_vars, state_file=str(state), start=extra[1] if extra else None)
+    assert _same_window_tables(args, tmp_path) == ({"m__1"} if reused else set())
+
+
+def test_planner_reuses_but_never_clones_a_table_of_the_same_window() -> None:
+    node = _node("events", "select 1 as id")
+    node["config"] = {"materialized": "incremental", "virtual_env": True}
+    fps = compute_manifest_fingerprints({"nodes": {"model.p.events": node}})
+    phys = fps["model.p.events"].physical_identifier
+
+    def action(tables: set[str], **kwargs) -> str:
+        return classify_plan_actions(
+            fps, existing_physical_tables=tables, partial_physical_tables=tables, same_window_tables=tables, **kwargs
+        )["model.p.events"].action
+
+    assert action({phys}) == "REUSE"
+    assert action({phys}, registered_physical_tables=set()) == "FULL_BUILD"
+    assert action({phys}, full_refresh=True) == "FULL_BUILD"
+    assert action({"events__basefp"}, base_env_state={"events": "basefp"}) == "FULL_BUILD"
 
 
 def test_planner_does_not_seed_an_incremental_from_a_partial_base_table() -> None:
@@ -223,7 +295,7 @@ def test_snapshot_release_seals_the_release() -> None:
         models_json=json.dumps({"orders": {"materialized": "table", "fingerprint": "fp1"}}),
     )
     insert = next(q for q in harness.executed_queries if q.startswith("INSERT INTO"))
-    assert "build_quality" in insert and "NULL, 'full')" in insert
+    assert "build_quality" in insert and "NULL, 'full', NULL)" in insert
     assert harness.executed_queries[-1].startswith("UPDATE `test_proj`.`analytics_physical`._releases")
     assert "SET sealed_at =" in harness.executed_queries[-1]
     assert "release_id = 'r1' AND sealed_at IS NULL" in harness.executed_queries[-1]

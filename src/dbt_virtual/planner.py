@@ -157,6 +157,7 @@ def classify_plan_actions(
     registered_physical_tables: set[str] | None = None,
     partial_physical_tables: set[str] | None = None,
     base_physical_tables: set[str] | None = None,
+    same_window_tables: set[str] | None = None,
 ) -> dict[str, NodePlanAction]:
     """Classify each virtualized node into REUSE, SEED_INCREMENTAL, FULL_BUILD, or ROUTINE_DEPLOY.
 
@@ -184,6 +185,9 @@ def classify_plan_actions(
         Physical tables whose latest registration is a windowed or `--empty` build
         (`build_quality = 'partial'`). They are neither reused nor cloned as an incremental
         seed: another environment would inherit the missing data.
+    same_window_tables:
+        The partial tables built with exactly the window of this build: they hold the data it would
+        build, so they are reused (never cloned).
     """
     env_map = env_state or {}
     base_map = base_env_state or {}
@@ -196,6 +200,7 @@ def classify_plan_actions(
     if existing_physical_tables is None:
         for model_name, fp in (*env_map.items(), *base_map.items()):
             phys_tables.add(f"{model_name}__{fp}")
+    same_window = phys_tables & set(same_window_tables or set())
     if partial_physical_tables:
         phys_tables -= set(partial_physical_tables)
 
@@ -227,7 +232,7 @@ def classify_plan_actions(
                     if base_fp
                     else "New virtualized routine"
                 )
-        elif not full_refresh and fp_obj.physical_identifier in phys_tables:
+        elif not full_refresh and fp_obj.physical_identifier in phys_tables | same_window:
             action = "REUSE"
             reason = f"Physical table {fp_obj.physical_identifier} already exists in warehouse (0 compute)"
         elif (

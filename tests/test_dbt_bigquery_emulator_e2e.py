@@ -349,6 +349,44 @@ def test_drop_env_frees_the_tables_of_its_releases_once_they_are_old_enough(tmp_
         p.drop_everything()
 
 
+def test_pull_requests_with_the_same_window_share_tables_that_stay_partial(tmp_path: Path) -> None:
+    model = (
+        "{{ config(materialized='table') }}\nselect n from (select 1 as n, date '2026-01-01' as day)\n"
+        "where day >= date '{{ var('start_date', '2000-01-01') }}'\n"
+    )
+    p = BqProject(tmp_path, {"one": model}, extra_targets=("pr_a", "pr_b", "pr_c"))
+    config = p.dir / "dbt_project.yml"
+    config.write_text(
+        config.read_text("utf-8").replace("    env_schemas:\n", "    partial_build_vars: [start_date]\n    env_schemas:\n"),
+        encoding="utf-8",
+    )
+    state = str(p.dir / "state.json")
+
+    def build(env: str, start: str) -> None:
+        assert p.cli("status", "--env", env, "--output", state) == 0
+        window = ("--vars", f"{{start_date: {start}}}")
+        assert p.cli("build", "--env", env, "--state-file", state, "--release", f"r_{env}", *window) == 0
+
+    try:
+        build("pr_a", "2025-06-01")
+        (table,) = [t for t, _ in p.tables(p.physical) if t.startswith("one__")]
+        p.query(f"insert into {_fq(p, p.physical, table)} (n) values (99)")  # gone once dbt rebuilds the table
+
+        build("pr_b", "2025-06-01")
+        assert sorted(p.query(f"select n from {_fq(p, p.schemas['pr_b'], 'one')}")) == [(1,), (99,)]
+        for registry in ("_environments", "_releases"):
+            rows = p.query(f"select distinct build_quality, build_window from {_fq(p, p.physical, registry)}")
+            assert rows == [("partial", '{"start_date": "2025-06-01"}')], registry
+        promote = ("promote", "--from", "pr_b", "--to", "prod", "--release", "r_pr_b", "--skip-fingerprint-check")
+        assert p.cli(*promote) != 0
+        assert p.tables(p.schemas["prod"]) == []
+
+        build("pr_c", "2025-07-01")
+        assert p.query(f"select n from {_fq(p, p.schemas['pr_c'], 'one')}") == [(1,)]
+    finally:
+        p.drop_everything()
+
+
 def test_a_persistent_staging_as_base_environment(tmp_path: Path, capfd: pytest.CaptureFixture) -> None:
     """`base_environment: staging`: PR environments start from staging, prod keeps its guards, and the CLI
     defaults follow the base."""

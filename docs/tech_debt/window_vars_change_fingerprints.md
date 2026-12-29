@@ -15,8 +15,7 @@ such as `backfill_end` rendered into the SQL is part of the fingerprint, and chi
 `partial_build_vars` does not remove it from the hash; it marks every table of the run `partial`, and the planner
 never reuses a partial table (`src/dbt_virtual/planner.py:199-200`).
 
-The code marker `TECH_DEBT(window_vars_change_fingerprints)` is not in place yet: the review that wrote this file
-was not allowed to change package code (2026-12-28). Add it at `compute_node_fingerprint` with the fix.
+The code marker is at `_same_window_tables` in `src/dbt_virtual/cli.py`.
 
 ## Why it exists
 
@@ -35,12 +34,18 @@ each day. How many models that is downstream was not counted.
 With `partial_build_vars` set as the configuration reference suggests, REUSE is zero even within one day. Without
 it, REUSE works only between runs that use the same dates.
 
+## Partly fixed 2026-12-28
+
+PR environments with exactly the same window share partial tables
+(`docs/decisions/20261228_reuse_partial_tables_of_the_same_window.md`). The text above describes the code before it.
+
 ## Fix
 
-Not decided. One option: a CI mode in which partial tables may be reused by an environment built with the same
-values of `partial_build_vars` (the values become part of the match instead of a veto).
+Still open: the tables of a model that the window does not affect are not shared between PRs with different windows.
+First measure how many models that is, by compiling with and without the window and comparing the fingerprints. A var
+that changes the data without appearing in the SQL needs its own answer.
 
 ## Workaround meanwhile
 
-Pin the window for the life of the PR (for example from the PR's creation date) instead of the current date, and
-leave the vars out of `partial_build_vars` in an environment that is never promoted.
+Pin the window for the life of the PR, from the PR's creation date instead of the current date
+(`docs/guides/ci_cd_workflows.md`).

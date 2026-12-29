@@ -192,7 +192,7 @@ def run_feature_steps(client, q, project, requests, endpoint) -> list[str]:
     # 11. Registry DDL from `ensure_registry_tables_sql`, and `registry_migrations_sql` on an old registry
     h = make_harness()
     exec_script(h.call_macro("ensure_registry_tables_sql", "e2e_reg"))
-    assert table_columns("e2e_reg", "_releases")[-3:] == ["schema_key", "build_quality", "sealed_at"]
+    assert table_columns("e2e_reg", "_releases")[-4:] == ["schema_key", "build_quality", "sealed_at", "build_window"]
     assert "build_quality" in table_columns("e2e_reg", "_environments")
     for table in ("_locks", "_intervals"):
         assert lookup(project, "e2e_reg", table) is not None, table
@@ -208,8 +208,8 @@ def run_feature_steps(client, q, project, requests, endpoint) -> list[str]:
     q(f"INSERT INTO `{project}.e2e_old._releases` (release_id, model_name) VALUES ('legacy', 'm')")
     exec_script(h.call_macro("registry_migrations_sql", "e2e_old"))
     exec_script(h.call_macro("registry_migrations_sql", "e2e_old"))  # idempotent: IF NOT EXISTS
-    assert table_columns("e2e_old", "_releases")[-3:] == ["schema_key", "build_quality", "sealed_at"], table_columns("e2e_old", "_releases")
-    assert table_columns("e2e_old", "_environments")[-2:] == ["schema_key", "build_quality"]
+    assert table_columns("e2e_old", "_releases")[-4:] == ["schema_key", "build_quality", "sealed_at", "build_window"], table_columns("e2e_old", "_releases")
+    assert table_columns("e2e_old", "_environments")[-3:] == ["schema_key", "build_quality", "build_window"]
     legacy = q(f"SELECT release_id, sealed_at, build_quality FROM `{project}.e2e_old._releases`")
     assert legacy == [{"release_id": "legacy", "sealed_at": None, "build_quality": None}], legacy
     print("[registry] ensure_registry_tables_sql + registry_migrations_sql (old-shape registry, idempotent) verified.")

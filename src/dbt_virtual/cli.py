@@ -72,6 +72,43 @@ def _load_state_file(
     return env_state, base_env_state, existing_tables, registered
 
 
+def _build_window(ns: argparse.Namespace, project_dir: Path) -> dict[str, str] | None:
+    """The date window of this build, as `build_window()` in guards.sql records it; None without one.
+
+    Only `--vars` is read: with a window var set anywhere else the mapping differs from the recorded one, and
+    nothing is reused.
+    """
+    user_vars = _user_vars(ns)
+    names = _package_vars(project_dir).get("partial_build_vars")
+    if not isinstance(names, list) or user_vars.get("_dbt_virtual_partial") or os.environ.get("DBT_EMPTY"):
+        return None
+    window = {str(n): str(user_vars[n]) for n in names if user_vars.get(n) not in (None, "")}
+    if not window:
+        return None
+    for name in ("start", "end"):  # `plan` has neither option
+        if value := getattr(ns, name, None):
+            window[f"_dbt_virtual_{name}"] = str(value)
+    return window
+
+
+def _same_window_tables(ns: argparse.Namespace, project_dir: Path) -> set[str]:
+    """Partial tables of the state snapshot that this build may reuse.
+
+    DECISION(reuse_partial_tables_of_the_same_window): built with exactly this window, and only for an ephemeral
+    environment, never for the base environment or one listed in `env_schemas`.
+    TECH_DEBT(window_vars_change_fingerprints): also asked of models the window does not affect.
+    """
+    window = _build_window(ns, project_dir) if ns.state_file else None
+    if window is None:
+        return set()
+    recorded = json.loads(Path(ns.state_file).read_text(encoding="utf-8")).get("partial_windows") or {}
+    tables = {table for table, text in recorded.items() if json.loads(text) == window}
+    if not tables or ns.env in _listed_environments(project_dir):
+        return set()
+    base_env = _base_environment(project_dir)
+    return set() if base_env is None or ns.env == base_env else tables
+
+
 def _load_partial_tables(state_path: str | None) -> set[str]:
     """Physical tables the state snapshot marks as built from a window or with `--empty`."""
     if not state_path:
@@ -115,6 +152,12 @@ def _package_vars(project_dir: Path) -> dict[str, object]:
         return dict((project.get("vars") or {}).get("dbt_virtual") or {})
     except Exception:  # noqa: BLE001 - no project file / unparsable: use the defaults
         return {}
+
+
+def _listed_environments(project_dir: Path) -> set[str]:
+    """The environments of `env_schemas`. DECISION(listed_envs_are_persistent)."""
+    listed = _package_vars(project_dir).get("env_schemas", _DEFAULT_ENV_SCHEMAS)
+    return set(listed) if isinstance(listed, dict) else set()
 
 
 def _base_environment(project_dir: Path) -> str | None:
@@ -532,6 +575,7 @@ def cmd_plan(ns: argparse.Namespace) -> int:
         registered_physical_tables=registered,
         partial_physical_tables=_load_partial_tables(ns.state_file),
         base_physical_tables=_load_base_tables(ns.state_file),
+        same_window_tables=_same_window_tables(ns, project_dir),
     )
 
     counts: dict[str, int] = {}
@@ -590,6 +634,7 @@ def cmd_build(ns: argparse.Namespace) -> int:
         registered_physical_tables=registered,
         partial_physical_tables=_load_partial_tables(ns.state_file),
         base_physical_tables=_load_base_tables(ns.state_file),
+        same_window_tables=_same_window_tables(ns, project_dir),
     )
     models_to_build, reused_models = compute_dbt_select_for_build(actions)
 
@@ -854,7 +899,7 @@ def cmd_promote(ns: argparse.Namespace) -> int:
     # environment or into one listed in `env_schemas` (prod, when the base is staging).
     if ns.audit is not None:
         audit = ns.audit
-    elif ns.to_env in (_package_vars(project_dir).get("env_schemas", _DEFAULT_ENV_SCHEMAS) or {}):
+    elif ns.to_env in _listed_environments(project_dir):
         audit = True
     else:
         base_env = _base_environment(project_dir)
