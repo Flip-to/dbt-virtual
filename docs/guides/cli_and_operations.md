@@ -77,7 +77,7 @@ The clone source is `vars.dbt_virtual.base_environment`; `build` has no `--base-
 
 ### `dbt-virtual dbt <dbt args...>` (passthrough)
 
-Runs any dbt command with the Merkle fingerprints computed in Python, so a plain `build` / `run` / `test` / `ls` / `seed` / `snapshot` / `compile` / `run-operation` names physical tables exactly like `dbt-virtual build` does. dbt generates aliases while parsing (`execute` is False), where Jinja cannot see parents, so only fingerprints passed in from outside can put them in a name ([tech debt](../tech_debt/bare_dbt_run_parse_time_fingerprint.md)).
+Runs any dbt command with the Merkle fingerprints computed in Python, so a plain `build` / `run` / `test` / `ls` / `seed` / `snapshot` / `compile` / `run-operation` names physical tables exactly like `dbt-virtual build` does, except in a PR environment over a date window (`partial_build_vars`): there `build` puts the window into the name, and this command and `--print-fps` do not, so their tables are not shared. dbt generates aliases while parsing (`execute` is False), where Jinja cannot see parents, so only fingerprints passed in from outside can put them in a name ([tech debt](../tech_debt/bare_dbt_run_parse_time_fingerprint.md)).
 
 ```bash
 dbt-virtual dbt build --target staging --select state:modified+ --vars '{start_date: 2026-01-01}'
@@ -173,7 +173,7 @@ With `physical_schemas_by_location`, every location is locked first, then steps 
 **Promotion guards** (an incomplete table never reaches `--to`):
 
 - **Fingerprint**: every release row must have the fingerprint of the code compiled for `--to` (a windowed build renders other SQL, so it and its descendants differ). Macro argument `expected_fps_json`, always set by the CLI.
-- **Partial**: `sync_env_view` marks rows `build_quality = 'partial'` when dbt runs with `--empty`, when a var listed in `vars.dbt_virtual.partial_build_vars` is set, or when `_dbt_virtual_partial: true`. Partial rows are refused, and `plan` / `build` never reuse or clone a partial table (`status --output` exports `partial_physical_tables`).
+- **Partial**: `sync_env_view` marks rows `build_quality = 'partial'` when dbt runs with `--empty`, when a var listed in `vars.dbt_virtual.partial_build_vars` is set, or when `_dbt_virtual_partial: true`. Partial rows are refused, and `plan` / `build` never clone a partial table. They reuse one only in a PR environment and for exactly the same window, which is part of the table's name there (`status --output` exports `partial_physical_tables`).
 - **Sealed**: `dbt-virtual build --release` seals the release (`_releases.sealed_at`) only after `dbt build` succeeded. An unsealed release is refused unless `--allow-unsealed`. A release created before sealing existed has no seal; it is refused while `--require-sealed` is on (default). After checking its tables, seal it with `dbt run-operation virtual_seal_release --args '{release_id: v1}'` or pass `--no-require-sealed`.
 - **Coverage** (BigQuery, part of `--audit`): the candidate must have every partition the current target table has, except `__NULL__`, `__UNPARTITIONED__` and partitions older than `--coverage-ignore-before` (or `vars.dbt_virtual.coverage_ignore_before`). Missing ranges are reported. Other adapters skip it; `--no-coverage-check` disables it.
 

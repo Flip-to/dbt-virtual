@@ -164,7 +164,8 @@
       `raw_rel` is the shared physical table of the version this project compiles to, when that table exists.
       Otherwise it is the table the `--state` manifest names, which can be an older version. dbt only looks
       whether the table exists, so this macro adds two checks:
-      - this environment's view is used only when it points at that table: it may still show an older version;
+      - this environment's view is used only when it points at that table, or at this environment's table of the
+        same date window: it may still show an older version;
       - a table that no finished full build registered (being filled, left over, or `partial`) is not read, unless
         this environment's own view shows it. The relation of the `--state` manifest is used instead, or the model
         stops with an error.
@@ -187,7 +188,7 @@
   {%- endif -%}
 
   {%- set registry = dbt_virtual.deferral_registry(raw_rel.schema) -%}
-  {%- if registry['pointers'].get(logical_name) == raw_rel.identifier -%}
+  {%- if registry['pointers'].get(logical_name) in [raw_rel.identifier] + dbt_virtual.window_table_names(logical_name) -%}
     {{ return(none) }}
   {%- endif -%}
   {#- TECH_DEBT(deferred_view_parent_unprotected_from_gc) -#}
@@ -214,6 +215,26 @@
     ~ ", and --state names no other table for it. Another build may still be filling it. Select '" ~ logical_name
     ~ "' too, or retry once that build is done."
   ) }}
+{%- endmacro %}
+
+
+{% macro window_table_names(model_name) -%}
+  {#- The names the CLI gives the table of the current code in a build over the date window of this run (`renamed` in
+      fingerprint.py): shared between environments, and of this environment only. Empty without a window.
+      DECISION(reuse_partial_tables_of_the_same_window) -#}
+  {%- set window = var('_dbt_virtual_window', '') -%}
+  {%- set fp = dbt_virtual.get_precomputed_fps().get(model_name) -%}
+  {%- if window == '' or not fp -%}
+    {{ return([]) }}
+  {%- endif -%}
+  {%- set env_name = dbt_virtual.get_current_env() -%}
+  {%- set shared = local_md5(fp ~ ':' ~ window)[:12] -%}
+  {#- `build` passes a fingerprint that has the window already, `dbt-virtual dbt` the plain one. -#}
+  {{ return([
+    model_name ~ '__' ~ shared,
+    model_name ~ '__' ~ local_md5(shared ~ ':' ~ env_name)[:12],
+    model_name ~ '__' ~ local_md5(fp ~ ':' ~ env_name)[:12]
+  ]) }}
 {%- endmacro %}
 
 

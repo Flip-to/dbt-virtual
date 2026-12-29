@@ -183,7 +183,8 @@ def classify_plan_actions(
     partial_physical_tables:
         Physical tables whose latest registration is a windowed or `--empty` build
         (`build_quality = 'partial'`). They are neither reused nor cloned as an incremental
-        seed: another environment would inherit the missing data.
+        seed: another environment would inherit the missing data. The caller leaves out the ones that
+        hold exactly the date window of this build.
     """
     env_map = env_state or {}
     base_map = base_env_state or {}

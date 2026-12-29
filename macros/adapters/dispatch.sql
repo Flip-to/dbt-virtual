@@ -659,10 +659,12 @@
 {% macro upsert_environment_pointers_sql(physical_schema, env_name, rows, database=none) -%}
   {#-
     DECISION(atomic_registry_upserts): multi-row form of `upsert_environment_pointer_sql`
-    (also used for one row) for `flush_registry`: ONE statement for N pointers of one environment, so
-    the replace of a pointer is atomic on every adapter. `rows` are dicts with `name`,
-    `resource_type`, `fingerprint`, `physical_identifier`, `release_id` and `schema_key`; names must
-    be unique within `rows` (MERGE rejects a source that matches one target row twice).
+    (also used for one row) for `flush_registry`, `virtual_sync_reused_views` and `virtual_rollback` (the
+    last two pass `build_quality`; `flush_registry` stamps it afterwards): ONE statement for N pointers of one
+    environment, so the replace of a pointer is atomic on every adapter. `rows` are dicts with `name`,
+    `resource_type`, `fingerprint`, `physical_identifier`, `release_id`, `schema_key` and, in all
+    rows or in none, `build_quality`; names must be unique within `rows` (MERGE rejects a source
+    that matches one target row twice).
     BigQuery, Snowflake, Databricks, DuckDB: MERGE on (environment, model_name); PostgreSQL: one
     statement with a data-modifying CTE (DELETE + INSERT, atomic, any server version); default:
     DELETE + INSERT that callers run in one transaction (`exec_ddl_dml`).
@@ -681,7 +683,8 @@
     {{ dbt_virtual.sql_string_literal(r['physical_identifier']) }} AS physical_identifier,
     {{ dbt_virtual.sql_string_literal(r['release_id']) }} AS release_id,
     {{ now_sql }} AS updated_at,
-    CAST({{ dbt_virtual.sql_nullable_literal(r['schema_key']) }} AS {{ null_type }}) AS schema_key
+    CAST({{ dbt_virtual.sql_nullable_literal(r['schema_key']) }} AS {{ null_type }}) AS schema_key{%- if 'build_quality' in rows[0] %},
+    {{ dbt_virtual.sql_string_literal(r['build_quality']) }} AS build_quality{% endif %}
   {%- endfor %}
 {%- endmacro %}
 
@@ -698,9 +701,10 @@
     physical_identifier = S.physical_identifier,
     release_id = S.release_id,
     updated_at = S.updated_at,
-    schema_key = S.schema_key
-  WHEN NOT MATCHED THEN INSERT (environment, model_name, resource_type, fingerprint, physical_identifier, release_id, updated_at, schema_key)
-    VALUES (S.environment, S.model_name, S.resource_type, S.fingerprint, S.physical_identifier, S.release_id, S.updated_at, S.schema_key)
+    schema_key = S.schema_key{%- if 'build_quality' in rows[0] %},
+    build_quality = S.build_quality{% endif %}
+  WHEN NOT MATCHED THEN INSERT (environment, model_name, resource_type, fingerprint, physical_identifier, release_id, updated_at, schema_key{{ ', build_quality' if 'build_quality' in rows[0] else '' }})
+    VALUES (S.environment, S.model_name, S.resource_type, S.fingerprint, S.physical_identifier, S.release_id, S.updated_at, S.schema_key{{ ', S.build_quality' if 'build_quality' in rows[0] else '' }})
 {%- endmacro %}
 
 {% macro bigquery__upsert_environment_pointers_sql(physical_schema, env_name, rows, database=none) -%}
@@ -729,10 +733,10 @@
     RETURNING 1
   )
   INSERT INTO {{ dbt_virtual.registry_relation(physical_schema, '_environments', database) }} (
-    environment, model_name, resource_type, fingerprint, physical_identifier, release_id, updated_at, schema_key
+    environment, model_name, resource_type, fingerprint, physical_identifier, release_id, updated_at, schema_key{{ ', build_quality' if 'build_quality' in rows[0] else '' }}
   ) VALUES
   {%- for r in rows %}
-  ({{ dbt_virtual.sql_string_literal(env_name) }}, {{ dbt_virtual.sql_string_literal(r['name']) }}, {{ dbt_virtual.sql_string_literal(r['resource_type']) }}, {{ dbt_virtual.sql_string_literal(r['fingerprint']) }}, {{ dbt_virtual.sql_string_literal(r['physical_identifier']) }}, {{ dbt_virtual.sql_string_literal(r['release_id']) }}, CURRENT_TIMESTAMP, {{ dbt_virtual.sql_nullable_literal(r['schema_key']) }}){{ ',' if not loop.last else '' }}
+  ({{ dbt_virtual.sql_string_literal(env_name) }}, {{ dbt_virtual.sql_string_literal(r['name']) }}, {{ dbt_virtual.sql_string_literal(r['resource_type']) }}, {{ dbt_virtual.sql_string_literal(r['fingerprint']) }}, {{ dbt_virtual.sql_string_literal(r['physical_identifier']) }}, {{ dbt_virtual.sql_string_literal(r['release_id']) }}, CURRENT_TIMESTAMP, {{ dbt_virtual.sql_nullable_literal(r['schema_key']) }}{{ ', ' ~ dbt_virtual.sql_string_literal(r['build_quality']) if 'build_quality' in rows[0] else '' }}){{ ',' if not loop.last else '' }}
   {%- endfor %}
 {%- endmacro %}
 
@@ -742,10 +746,10 @@
   WHERE environment = {{ dbt_virtual.sql_string_literal(env_name) }}
     AND model_name IN ({% for r in rows %}{{ dbt_virtual.sql_string_literal(r['name']) }}{{ ', ' if not loop.last else '' }}{% endfor %});
   INSERT INTO {{ dbt_virtual.registry_relation(physical_schema, '_environments', database) }} (
-    environment, model_name, resource_type, fingerprint, physical_identifier, release_id, updated_at, schema_key
+    environment, model_name, resource_type, fingerprint, physical_identifier, release_id, updated_at, schema_key{{ ', build_quality' if 'build_quality' in rows[0] else '' }}
   ) VALUES
   {%- for r in rows %}
-  ({{ dbt_virtual.sql_string_literal(env_name) }}, {{ dbt_virtual.sql_string_literal(r['name']) }}, {{ dbt_virtual.sql_string_literal(r['resource_type']) }}, {{ dbt_virtual.sql_string_literal(r['fingerprint']) }}, {{ dbt_virtual.sql_string_literal(r['physical_identifier']) }}, {{ dbt_virtual.sql_string_literal(r['release_id']) }}, CURRENT_TIMESTAMP, {{ dbt_virtual.sql_nullable_literal(r['schema_key']) }}){{ ',' if not loop.last else '' }}
+  ({{ dbt_virtual.sql_string_literal(env_name) }}, {{ dbt_virtual.sql_string_literal(r['name']) }}, {{ dbt_virtual.sql_string_literal(r['resource_type']) }}, {{ dbt_virtual.sql_string_literal(r['fingerprint']) }}, {{ dbt_virtual.sql_string_literal(r['physical_identifier']) }}, {{ dbt_virtual.sql_string_literal(r['release_id']) }}, CURRENT_TIMESTAMP, {{ dbt_virtual.sql_nullable_literal(r['schema_key']) }}{{ ', ' ~ dbt_virtual.sql_string_literal(r['build_quality']) if 'build_quality' in rows[0] else '' }}){{ ',' if not loop.last else '' }}
   {%- endfor %}
 {%- endmacro %}
 

@@ -33,7 +33,7 @@ Canonical references (maintain DRY — consult these guides for full CLI flags a
    - `SEED_INCREMENTAL`: Cloned from `prod` via zero-copy `CLONE` (`seed_incremental_clones`, before `dbt build`), then incremental delta merged.
    - `FULL_BUILD`: New or changed table, or full refresh.
    - `ROUTINE_DEPLOY`: `table_function`, `virtual_function`, `function`, or `procedure`.
-   - Fingerprints are the same in dev, PR and prod. An unchanged model that shows `FULL_BUILD` usually reads a per-target schema outside `ref()`: add `--known-schema <schema>`.
+   - Fingerprints are the same in dev, PR and prod, except in a PR environment over a date window (`partial_build_vars`), where the window is part of the name (`docs/decisions/20261228_reuse_partial_tables_of_the_same_window.md`). Otherwise, an unchanged model that shows `FULL_BUILD` usually reads a per-target schema outside `ref()`: add `--known-schema <schema>`.
 
 2. **Build a Candidate Release in Staging (`build`)**:
    ```bash

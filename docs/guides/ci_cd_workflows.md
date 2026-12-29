@@ -93,6 +93,30 @@ dbt-virtual promote \
 
 If the job already holds the `prod` lock (acquired with `virtual_acquire_lock`), pass the same owner with `--lock-owner`: with a different owner, `promote`'s own lock request loses to the older lease and fails.
 
+### CI over a date window
+
+A PR environment reuses the tables of a windowed build when the window is exactly the same. Set it from the day the
+PR was opened, not from today: with today's date every table that is not
+already built in full is rebuilt each day. For example, for the 7 days before
+the PR was opened, with `start_date` listed in `partial_build_vars`:
+
+```bash
+START=$(date -u -d "${PR_CREATED_AT} -7 days" +%F)   # github.event.pull_request.created_at
+dbt-virtual status --env "${PR_ENV}" --output state.json
+dbt-virtual build --env "${PR_ENV}" --state-file state.json --vars "{start_date: ${START}}"
+```
+
+A table below a dbt model or snapshot that is not virtual is not shared: `build` does not build that model, so nothing
+says which window it holds. Set `virtual_env: true` on the model to share the tables below it.
+A snapshot cannot be virtual, so tables below one are never shared.
+
+A model without an end date in its SQL still reads the source data of the day it was built. These tables are marked
+`partial`, so `promote` refuses them.
+
+A table that is already built in full is used as it is, also in a build over a window. `dbt-virtual run` with a window
+refuses an environment that uses such a table, because the window needs a table of its own:
+`run --allow-changes` or `build --full-refresh` creates it.
+
 ### Staging as the base environment
 
 PR environments can start from staging instead of prod: set `base_environment: staging` and list both in
@@ -100,8 +124,8 @@ PR environments can start from staging instead of prod: set `base_environment: s
 listed (`drop-env` and `init-env` refuse it, `dbt-virtual promote` audits it).
 
 The base must be built in full. A staging built over a date window (`partial_build_vars`) or with `--empty` cannot be
-one: its tables are marked `partial`, `init-env` refuses to start from it, and every table model of the PR is planned
-as `FULL_BUILD`, also the unchanged ones.
+one: its tables are marked `partial`, `init-env` refuses to start from it, and the PR builds
+every table model, also the unchanged ones, unless another PR environment built them over exactly the same window.
 
 ---
 

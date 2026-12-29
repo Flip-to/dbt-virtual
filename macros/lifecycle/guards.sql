@@ -29,7 +29,8 @@
 
 
 {% macro build_quality() -%}
-  {#- TECH_DEBT(reuse_pointer_build_quality): per invocation; REUSE pointers should keep the reused release's quality. docs/tech_debt/reuse_pointer_build_quality.md -#}
+  {#- Of the tables this invocation builds; a REUSE pointer keeps its table's (`virtual_sync_reused_views`).
+      TECH_DEBT(partial_run_can_overwrite_a_full_table): written only after the table is. -#}
   {{ return('partial' if (dbt_virtual.build_partial_reasons() | length) > 0 else 'full') }}
 {%- endmacro %}
 

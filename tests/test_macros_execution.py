@@ -1299,6 +1299,10 @@ def test_databricks_logs_an_experimental_warning_and_other_adapters_do_not() -> 
         assert not any("EXPERIMENTAL" in m for m in other.logs)
 
 
+def _md5(text: str) -> str:
+    return hashlib.md5(text.encode(), usedforsecurity=False).hexdigest()[:12]
+
+
 @pytest.mark.parametrize(
     ("change", "expected"),
     [
@@ -1312,13 +1316,16 @@ def test_databricks_logs_an_experimental_warning_and_other_adapters_do_not() -> 
         ({"quality": "partial"}, "state"),
         ({"quality": None}, "state"),
         ({"quality": "partial", "pointer": "up__abcdef123456"}, "view"),
+        ({"quality": None, "window": "w", "pointer": f"up__{_md5('abcdef123456:w')}"}, "view"),
+        ({"quality": None, "window": "x", "pointer": f"up__{_md5('abcdef123456:w')}"}, "state"),
         ({"quality": "partial", "state": ("prod_proj", "analytics_physical", "up__abcdef123456")}, "other project"),
         ({"state": ("test_proj", "analytics_physical", "up__0123456789ab"), "quality": None, "state_quality": "full"}, "older"),
         ({"state": ("test_proj", "analytics_physical", "up__0123456789ab"), "quality": None, "state_quality": "partial"}, "error"),
         ({"state": ("test_proj", "analytics_physical", "up__abcdef123456"), "quality": None}, "error"),
     ],
     ids=["other env built it", "no --defer", "parent is built", "compile selects all", "parent is REUSE", "own view",
-         "own view is older", "partial", "not registered", "own partial view", "same names in another project",
+         "own view is older", "partial", "not registered", "own partial view",
+         "own view of the same window", "own view of another window", "same names in another project",
          "older version", "partial older version", "state names the same table"],
 )  # fmt: skip
 def test_where_a_deferred_parent_is_read(change: dict, expected: str) -> None:
@@ -1330,6 +1337,8 @@ def test_where_a_deferred_parent_is_read(change: dict, expected: str) -> None:
     harness.graph = {"nodes": {"model.p.up": up}}
     harness.vars_dict["_dbt_virtual_env"] = "pr_9"
     harness.vars_dict["_dbt_virtual_reuse"] = change.get("reuse", {})
+    if "window" in change:
+        harness.vars_dict |= {"_dbt_virtual_window": change["window"], "_dbt_virtual_fps": {"up": "abcdef123456"}}
     harness.flags.WHICH = change.get("which", "build")
     harness.context_extras = {
         "selected_resources": [change.get("selected", "model.p.down")],

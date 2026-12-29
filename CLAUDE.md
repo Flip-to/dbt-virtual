@@ -44,6 +44,7 @@ tests/
   test_dbt_duckdb_multi_schema.py # Real dbt-duckdb: one schema per custom schema per environment
   test_dbt_duckdb_views_and_run.py # Real dbt-duckdb: virtual views and `dbt-virtual run`
   test_dbt_duckdb_adopt_objects.py # Real dbt-duckdb: adopt registers deployed views and routines
+  test_dbt_duckdb_same_window.py # Real dbt-duckdb: PR environments with the same date window share partial tables
   test_dbt_duckdb_small_gaps.py # Real dbt-duckdb: `ref_resolution` validation, `status` without a registry
   test_dbt_parse_warehouses.py # `dbt parse` on BigQuery/Snowflake profiles with fake credentials (uv; skipped offline)
   test_dbt_bigquery_emulator_e2e.py # Real dbt-core + dbt-bigquery lifecycle against the BigQuery emulator (needs DBT_VIRTUAL_BQ_EMULATOR; skipped otherwise)

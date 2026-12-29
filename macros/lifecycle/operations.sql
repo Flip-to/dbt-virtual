@@ -499,8 +499,8 @@
       'physical_identifier': row[3],
       'routine_ddl': row[4],
       'schema_key': dbt_virtual.row_value(row, schema_key_index),
-      'build_quality': dbt_virtual.row_value(row, 7),
-      'sealed_at': dbt_virtual.row_value(row, 8),
+      'build_quality': dbt_virtual.row_value(row, schema_key_index + 1),
+      'sealed_at': dbt_virtual.row_value(row, schema_key_index + 2),
       'group': 0 if row[1] == 'model' else 1,
       'depth': depths.get(row[0], 0),
       'rank': {'view': 0, 'function': 1, 'virtual_function': 1, 'table_function': 2}.get(row[1], 3)
@@ -948,21 +948,24 @@
     Zero-compute view sync for `REUSE` models whose `<model>__<fp>` physical table already exists in
     `<physical_schema>`. Avoids invoking `dbt build` on unchanged models while keeping `<env_schema>.<model>`
     views and `_environments` / `_releases` up to date.
+    Each pointer takes the `build_quality` its table was built with, in the statement that writes it: a reused
+    `partial` table must stay refused by `virtual_promote`. A table that is no longer registered counts as partial.
   -#}
   {%- set cfg = dbt_virtual.get_config() -%}
   {%- set models_map = fromjson(models_json) if models_json is string else models_json -%}
   {%- set ensured_schemas = [] -%}
-  {%- set ensured_registries = [] -%}
   {%- set authorized_schemas = [] -%}
+  {%- set pointers = {} -%}  {#- {physical schema: rows}: one statement per 200 rows of a location, not one per model -#}
+  {%- set qualities = {} -%}
 
   {%- for model_name, fp in models_map.items() -%}
     {#- A model's table and registry are in the location of its node. -#}
     {%- set node = dbt_virtual.virtual_node_by_name(model_name) -%}
     {%- set phys_schema = dbt_virtual.physical_schema_for_node(node) -%}
     {%- set node_loc = dbt_virtual.node_location(node) -%}
-    {%- if phys_schema not in ensured_registries -%}
+    {%- if phys_schema not in qualities -%}
       {%- do dbt_virtual.ensure_registry(node_loc) -%}
-      {%- do ensured_registries.append(phys_schema) -%}
+      {%- do qualities.update({phys_schema: dbt_virtual.physical_table_quality(phys_schema)}) -%}
     {%- endif -%}
     {%- set schema_key = dbt_virtual.node_schema_key(node) -%}
     {%- set env_schema = dbt_virtual.env_schema_for(env, schema_key) -%}
@@ -978,21 +981,25 @@
     {%- set view_node = dbt_virtual.virtual_node_by_name(model_name) -%}
     {%- do dbt_virtual.create_env_view(view_rel, phys_rel, view_node, phys_schema, authorized_schemas) -%}
 
-    {%- set moving = dbt_virtual.companion_depart(dbt_virtual.virtual_node_by_name(model_name), env, fp) -%}
-    {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.upsert_environment_pointer_sql(
-      phys_schema,
-      env,
-      model_name,
-      'model',
-      fp,
-      phys_schema ~ '.' ~ phys_table,
-      release_id,
-      schema_key
-    )) -%}
-    {%- if moving -%}
-      {#- A reused table keeps its data, so the environment's state must become the table's. -#}
+    {%- set row = {
+      'name': model_name, 'resource_type': 'model', 'fingerprint': fp,
+      'physical_identifier': phys_schema ~ '.' ~ phys_table, 'release_id': release_id, 'schema_key': schema_key,
+      'build_quality': qualities[phys_schema].get(phys_table, 'partial') or 'full'
+    } -%}
+    {%- if dbt_virtual.companion_depart(node, env, fp) -%}
+      {#- A reused table keeps its data, so the environment's state must become the table's: right after its pointer,
+          because a retry only restores the models whose pointer still has to move. -#}
+      {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.upsert_environment_pointers_sql(phys_schema, env, [row])) -%}
       {%- do dbt_virtual.restore_companion_state(model_name, fp, env, prefer_env=cfg.get('base_environment', 'prod')) -%}
+    {%- else -%}
+      {%- do pointers.setdefault(phys_schema, []).append(row) -%}
     {%- endif -%}
+  {%- endfor -%}
+
+  {%- for phys_schema, rows in pointers.items() -%}
+    {%- for some_rows in rows | batch(200) -%}
+      {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.upsert_environment_pointers_sql(phys_schema, env, some_rows)) -%}
+    {%- endfor -%}
   {%- endfor -%}
 {%- endmacro %}
 
@@ -1208,7 +1215,7 @@
   {%- endif -%}
 
   {%- set rows_query -%}
-    SELECT model_name, resource_type, fingerprint, physical_identifier, routine_ddl_template, schema_key
+    SELECT model_name, resource_type, fingerprint, physical_identifier, routine_ddl_template, schema_key, build_quality
     FROM {{ dbt_virtual.registry_relation(phys_schema, '_releases') }}
     WHERE release_id = '{{ target_release }}'
     ORDER BY CASE resource_type WHEN 'model' THEN 1 WHEN 'function' THEN 2 WHEN 'table_function' THEN 3 ELSE 4 END ASC, model_name ASC
@@ -1233,6 +1240,8 @@
     {%- endif -%}
   {%- endfor -%}
   {%- set ordered = dbt_virtual.ordered_registry_rows(release_rows, 5) -%}
+  {#- A partial run may have overwritten a table since the release was built in full. -#}
+  {%- set quality = dbt_virtual.physical_table_quality(phys_schema) -%}
   {#- Pre-flight: every physical table of the target release must still exist (GC may have
       dropped it), otherwise the rollback would stop halfway with views re-pointed. -#}
   {%- for item in ordered -%}
@@ -1284,16 +1293,11 @@
     {%- if resource_type == 'model' -%}
       {%- do dbt_virtual.companion_depart(dbt_virtual.virtual_node_by_name(model_name), env, fp) -%}
     {%- endif -%}
-    {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.upsert_environment_pointer_sql(
-      phys_schema,
-      env,
-      model_name,
-      resource_type,
-      fp,
-      phys_ident,
-      target_release,
-      schema_key
-    )) -%}
+    {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.upsert_environment_pointers_sql(phys_schema, env, [{
+      'name': model_name, 'resource_type': resource_type, 'fingerprint': fp,
+      'physical_identifier': phys_ident, 'release_id': target_release, 'schema_key': schema_key,
+      'build_quality': 'partial' if 'partial' in [item['build_quality'], quality.get(item['physical_identifier'].split('.')[-1])] else 'full'
+    }])) -%}
     {%- if resource_type == 'model' -%}
       {#- Back to the table's own state, so the next run does not skip what it never consumed. -#}
       {%- do dbt_virtual.restore_companion_state(model_name, fp, env) -%}

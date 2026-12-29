@@ -63,6 +63,8 @@ flowchart LR
 
 Since points 1 and 4 above (commit `48d2c41`), the same model gets the same fingerprint whatever target compiled it (`tests/test_fingerprint.py::test_ref_locations_do_not_change_fingerprints_across_environments`). That is what lets a PR environment reuse prod's tables and a promotion move pointers instead of rebuilding.
 
+The exception is a PR environment that builds over a date window (`partial_build_vars`): `plan` and `build` add the window to the fingerprint of the tables that are not already built in full, and `run` to that of every table ([decision](../decisions/20261228_reuse_partial_tables_of_the_same_window.md)).
+
 `--known-schema <name>` (on `plan`, `build` and `adopt`) is now only needed when compiled SQL contains a schema name that is **not** the location of a dependency and that differs per target, for example:
 - a hard-coded `analytics_staging.lookup` or `{{ target.schema }}_raw.events` written in SQL instead of a `ref()`;
 - a hand-written two-part reference (`schema.table`) to a model: the automatic rule only rewrites three-part names, because a two-part name may be `alias.column`.
@@ -100,7 +102,7 @@ When you run `dbt-virtual plan --env staging --state-file state.json`, each virt
 
 | Action | Condition | Compute Cost |
 |---|---|---|
-| **`REUSE`** | Physical table `<model>__<fp>` already exists in `analytics_physical` and is registered (an environment or release points at it, i.e. a build finished writing it); for a routine, the same fingerprint is already active in the target environment | **0 table compute** (only syncs the environment `VIEW`) |
+| **`REUSE`** | Physical table `<model>__<fp>` already exists in `analytics_physical` and is registered (an environment or release points at it, i.e. a build finished writing it) and is not `partial`, except in a PR environment that builds over exactly the same date window; for a routine, the same fingerprint is already active in the target environment | **0 table compute** (only syncs the environment `VIEW`) |
 | **`SEED_INCREMENTAL`** | `materialized='incremental'`, `<model>__<fp>` does not exist yet, and `base_environment` (`prod`) has an active physical table `<model>__<prod_fp>` | **Delta-only compute** (zero-copy `CLONE` from `prod_fp` + incremental merge) |
 | **`FULL_BUILD`** | Brand-new model, changed `table` model, `--full-refresh`, or `virtual_env_epoch` bumped with no base table | Standard table build (an incremental that turns out to have a complete base table is still cloned, unless `--full-refresh` or, on BigQuery, a changed partitioning or clustering) |
 | **`ROUTINE_DEPLOY`** | `table_function`, `virtual_function`, `function`, or `procedure` whose fingerprint is not active in the target environment | Metadata DDL only (`CREATE OR REPLACE ...`) |

@@ -16,13 +16,16 @@ from typing import ClassVar
 from dbt_virtual import __version__
 from dbt_virtual.fingerprint import (
     MissingCompiledCodeError,
+    NodeFingerprint,
     compute_manifest_fingerprints,
     explain_fingerprint,
     is_virtual_node,
+    renamed,
     set_virtual_materializations,
     write_fingerprints_file,
 )
 from dbt_virtual.planner import (
+    NodePlanAction,
     classify_plan_actions,
     compute_dbt_select_for_build,
     diff_manifests,
@@ -74,6 +77,133 @@ def _load_state_file(
     return env_state, base_env_state, existing_tables, registered
 
 
+_TABLE_TYPES = ("table", "incremental")
+
+
+def _build_window(ns: argparse.Namespace, project_dir: Path) -> dict[str, str] | None:
+    """The date window of a build in a PR environment; None without one.
+
+    The values of the `partial_build_vars` given in `--vars`, and `--start` / `--end`. None as well in the base
+    environment and the ones of `env_schemas`, with `--empty` or `_dbt_virtual_partial`, and when dbt_project.yml
+    sets a window var that `--vars` does not: the window is then not known here.
+    """
+    user_vars = _user_vars(ns)
+    names = _package_vars(project_dir).get("partial_build_vars")
+    if not isinstance(names, list) or user_vars.get("_dbt_virtual_partial") or _dbt_flag_env("EMPTY"):
+        return None
+    window = {str(n): str(user_vars[n]) for n in names if user_vars.get(n) not in (None, "")}
+    if not window or _project_var_names(project_dir) & (set(names) - set(user_vars)):
+        return None
+    for name in ("start", "end"):  # `plan` has neither option
+        key = f"_dbt_virtual_{name}"
+        if value := getattr(ns, name, None) or user_vars.get(key):
+            window[key] = str(value)
+    if ns.env in _listed_environments(project_dir):
+        return None
+    base_env = _base_environment(project_dir)
+    return None if base_env is None or ns.env == base_env else window
+
+
+def _window_key(window: dict[str, str]) -> str:
+    return hashlib.sha256(json.dumps(window, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _ancestors(manifest: dict, uid: str) -> set[str]:
+    nodes = manifest.get("nodes") or {}
+    found: set[str] = set()
+    todo = [uid]
+    while todo:
+        for parent in ((nodes.get(todo.pop()) or {}).get("depends_on") or {}).get("nodes") or []:
+            if parent not in found:
+                found.add(parent)
+                todo.append(parent)
+    return found
+
+
+def _rename_nodes(
+    manifest: dict, fps: dict[str, NodeFingerprint], keys: dict[str, tuple[str, ...]]
+) -> dict[str, NodeFingerprint]:
+    """`fps` with the nodes in `keys` renamed. A view or routine over them changes too: with
+    `ref_resolution: physical` its DDL names those tables, so it must be deployed again."""
+    out = {uid: renamed(fp, *keys.get(uid, ())) for uid, fp in fps.items()}
+    for uid, fp in fps.items():
+        if fp.materialized not in _TABLE_TYPES:
+            parents = sorted(out[p].physical_identifier for p in _ancestors(manifest, uid) & keys.keys())
+            out[uid] = renamed(fp, *parents, *keys.get(uid, ()))
+    return out
+
+
+def _built_from_other_data(
+    manifest: dict, fps: dict[str, NodeFingerprint], built: set[str], stale: set[str]
+) -> set[str]:
+    """The nodes in `built` that may not hold the whole window, so no other environment may take them for it.
+
+    A name is shared only when every ancestor is built in this run or up to date. Not so: an ancestor in `stale`
+    that this run leaves out, and any model or snapshot that is not virtual, because nothing here builds it or
+    knows what it holds. A seed counts as up to date: no window changes it. The SQL of an ephemeral model is inlined,
+    so only the ancestors of that model count.
+    """
+    unknown = {uid for uid in stale if uid not in built and fps[uid].materialized != "ephemeral"} | {
+        uid
+        for uid, node in (manifest.get("nodes") or {}).items()
+        if uid not in fps
+        and node.get("resource_type") in {"model", "snapshot"}
+        and (node.get("config") or {}).get("materialized") != "ephemeral"
+    }
+    return {uid for uid in built if _ancestors(manifest, uid) & unknown}
+
+
+def _plan(
+    ns: argparse.Namespace,
+    project_dir: Path,
+    manifest: dict,
+    fps: dict[str, NodeFingerprint],
+    window: dict[str, str] | None,
+    selected: set[str] | None = None,
+) -> tuple[dict[str, NodeFingerprint], dict[str, NodePlanAction]]:
+    """The action per node, with the fingerprints it is planned for. `selected`: model names, None for all.
+
+    TECH_DEBT(window_vars_change_fingerprints): the models a window does not affect get a table per window too,
+    unless a complete table of the same code exists.
+    """
+    env_state, base_env_state, existing_tables, registered = _load_state_file(ns.state_file)
+    partial = _load_partial_tables(ns.state_file)
+    base_tables = _load_base_tables(ns.state_file)
+
+    def classify(fps: dict[str, NodeFingerprint], same_window: set[str]) -> dict[str, NodePlanAction]:
+        return classify_plan_actions(
+            fps,
+            env_state=env_state,
+            base_env_state=base_env_state,
+            existing_physical_tables=existing_tables,
+            full_refresh=getattr(ns, "full_refresh", False),
+            registered_physical_tables=registered,
+            partial_physical_tables=partial - same_window,
+            base_physical_tables=base_tables,
+        )
+
+    actions = classify(fps, set())
+    if window is None:
+        return fps, actions
+    window_key = _window_key(window)
+    keys: dict[str, tuple[str, ...]] = {
+        uid: (window_key,)
+        for uid, fp in fps.items()
+        if fp.materialized in _TABLE_TYPES and actions[uid].action != "REUSE"
+    }
+    named = _rename_nodes(manifest, fps, keys)
+    same_window = {named[uid].physical_identifier for uid in keys}
+    actions = classify(named, same_window)
+    stale = {uid for uid, act in actions.items() if act.action != "REUSE"}
+    built = {uid for uid in stale if selected is None or fps[uid].name in selected}
+    own = _built_from_other_data(manifest, fps, built, stale)
+    if own:
+        keys.update(dict.fromkeys(own, (window_key, ns.env)))
+        named = _rename_nodes(manifest, fps, keys)
+        actions = classify(named, same_window)
+    return named, actions
+
+
 def _load_partial_tables(state_path: str | None) -> set[str]:
     """Physical tables the state snapshot marks as built from a window or with `--empty`."""
     if not state_path:
@@ -108,15 +238,33 @@ def _source_location_args(value: str | None) -> dict[str, object]:
 _DEFAULT_ENV_SCHEMAS = {"staging": "staging", "prod": "prod"}
 
 
-def _package_vars(project_dir: Path) -> dict[str, object]:
-    """`vars.dbt_virtual` of dbt_project.yml, unrendered; empty when it cannot be read."""
+def _project_vars(project_dir: Path) -> dict[str, object]:
+    """`vars` of dbt_project.yml, unrendered; empty when it cannot be read."""
     try:
         import yaml
 
         project = yaml.safe_load((project_dir / "dbt_project.yml").read_text(encoding="utf-8")) or {}
-        return dict((project.get("vars") or {}).get("dbt_virtual") or {})
+        return dict(project.get("vars") or {})
     except Exception:  # noqa: BLE001 - no project file / unparsable: use the defaults
         return {}
+
+
+def _package_vars(project_dir: Path) -> dict[str, object]:
+    """`vars.dbt_virtual` of dbt_project.yml, unrendered."""
+    values = _project_vars(project_dir).get("dbt_virtual")
+    return dict(values) if isinstance(values, dict) else {}
+
+
+def _project_var_names(project_dir: Path) -> set[str]:
+    """Names set under `vars:` of dbt_project.yml, for every package or for one."""
+    values = _project_vars(project_dir)
+    return {str(k) for scope in (values, *values.values()) if isinstance(scope, dict) for k in scope}
+
+
+def _listed_environments(project_dir: Path) -> set[str]:
+    """The environments of `env_schemas`. DECISION(listed_envs_are_persistent)."""
+    listed = _package_vars(project_dir).get("env_schemas", _DEFAULT_ENV_SCHEMAS)
+    return set(listed) if isinstance(listed, dict) else set()
 
 
 def _base_environment(project_dir: Path) -> str | None:
@@ -331,6 +479,10 @@ def _dbt_option_env(name: str) -> str | None:
     return os.environ.get(f"DBT_ENGINE_{name}") or os.environ.get(f"DBT_{name}")
 
 
+def _dbt_flag_env(name: str) -> bool:
+    return (_dbt_option_env(name) or "").lower() in ("1", "true", "t", "yes", "y", "on")
+
+
 def _deferral_args(args: list[str]) -> list[str]:
     """The options among `args` that decide which relation dbt's `ref()` resolves to."""
     out = [a for a in args if a in ("--defer", "--no-defer")]
@@ -494,8 +646,7 @@ def cmd_dbt_passthrough(project_dir_arg: str, argv: list[str]) -> int:
     if command is None or command in _NO_FINGERPRINT_COMMANDS or any(a in ("-h", "--help") for a in argv):
         return _run_dbt(argv, project_dir)
 
-    favor_env = (_dbt_option_env("FAVOR_STATE") or "").lower() in ("1", "true", "t", "yes", "y", "on")
-    if "--favor-state" in argv or (favor_env and "--no-favor-state" not in argv):
+    if "--favor-state" in argv or (_dbt_flag_env("FAVOR_STATE") and "--no-favor-state" not in argv):
         # dbt favors the state only for unselected parents, and the fingerprint compile selects every model.
         sys.stderr.write(
             "dbt-virtual: WARNING --favor-state does not reach the fingerprint compile: a model that reads its "
@@ -507,6 +658,9 @@ def cmd_dbt_passthrough(project_dir_arg: str, argv: list[str]) -> int:
     merged: dict[str, object] = {**user_vars, "_dbt_virtual_fps": by_name}
     if env:
         merged["_dbt_virtual_env"] = env
+        window = _build_window(argparse.Namespace(env=env, vars=json.dumps(user_vars)), project_dir)
+        if window:
+            merged["_dbt_virtual_window"] = _window_key(window)
     return _run_dbt([*_strip_option(argv, "--vars"), "--vars", json.dumps(merged)], project_dir)
 
 
@@ -550,21 +704,13 @@ def cmd_plan(ns: argparse.Namespace) -> int:
         return 0
     fps = _fingerprints(manifest, ns)
     out_file = project_dir / ".dbt_virtual" / "fingerprints.json"
-    write_fingerprints_file(fps, out_file)
     if ns.print_fps:
+        write_fingerprints_file(fps, out_file)
         print(json.dumps(_fps_by_name(fps), separators=(",", ":"), sort_keys=True))
         return 0
 
-    env_state, base_env_state, existing_tables, registered = _load_state_file(ns.state_file)
-    actions = classify_plan_actions(
-        fps,
-        env_state=env_state,
-        base_env_state=base_env_state,
-        existing_physical_tables=existing_tables,
-        registered_physical_tables=registered,
-        partial_physical_tables=_load_partial_tables(ns.state_file),
-        base_physical_tables=_load_base_tables(ns.state_file),
-    )
+    fps, actions = _plan(ns, project_dir, manifest, fps, _build_window(ns, project_dir))
+    write_fingerprints_file(fps, out_file)
 
     counts: dict[str, int] = {}
     for act in actions.values():
@@ -610,19 +756,21 @@ def cmd_build(ns: argparse.Namespace) -> int:
     manifest = _load_manifest(project_dir)
     fps = _fingerprints(manifest, ns)
     out_file = project_dir / ".dbt_virtual" / "fingerprints.json"
+    selected: set[str] | None = None
+    if ns.select or ns.exclude:
+        selected = _selected_model_names(
+            project_dir,
+            _dbt_target(ns),
+            ns.select,
+            exclude=ns.exclude,
+            user_vars=_user_vars(ns),
+            state_args=_state_args(ns),
+        )
+        if selected is None:
+            return 1
+    window = _build_window(ns, project_dir)
+    fps, actions = _plan(ns, project_dir, manifest, fps, window, selected)
     write_fingerprints_file(fps, out_file)
-
-    env_state, base_env_state, existing_tables, registered = _load_state_file(ns.state_file)
-    actions = classify_plan_actions(
-        fps,
-        env_state=env_state,
-        base_env_state=base_env_state,
-        existing_physical_tables=existing_tables,
-        full_refresh=ns.full_refresh,
-        registered_physical_tables=registered,
-        partial_physical_tables=_load_partial_tables(ns.state_file),
-        base_physical_tables=_load_base_tables(ns.state_file),
-    )
     models_to_build, reused_models = compute_dbt_select_for_build(actions)
 
     by_name = {fp.name: fp.fingerprint for fp in fps.values()}
@@ -632,6 +780,8 @@ def cmd_build(ns: argparse.Namespace) -> int:
         "_dbt_virtual_env": ns.env,
         "_dbt_virtual_release": ns.release or "",
     }
+    if window:
+        dbt_vars["_dbt_virtual_window"] = _window_key(window)
     if ns.start:
         dbt_vars["_dbt_virtual_start"] = ns.start
     if ns.end:
@@ -658,18 +808,8 @@ def cmd_build(ns: argparse.Namespace) -> int:
     # to an unscoped `dbt build` (which would build the whole project). `dbt build` of an empty
     # selection runs no hooks, so REUSE sync and the snapshot take one `run-operation` instead.
     # A user `--select` narrows the plan, it never widens it: REUSE nodes only get a view pointer,
-    # whatever the selector matches. Resolve the selector with `dbt ls` and intersect.
-    if ns.select or ns.exclude:
-        selected = _selected_model_names(
-            project_dir,
-            _dbt_target(ns),
-            ns.select,
-            exclude=ns.exclude,
-            user_vars=_user_vars(ns),
-            state_args=_state_args(ns),
-        )
-        if selected is None:
-            return 1
+    # whatever the selector matches. The selector was resolved with `dbt ls` above: intersect.
+    if selected is not None:
         models_to_build = sorted(n for n in models_to_build if n in selected)
     if not models_to_build:
         if reused_models:
@@ -802,8 +942,13 @@ def cmd_run(ns: argparse.Namespace) -> int:
             return rc
 
     manifest = _load_manifest(project_dir)
-    fps = _fingerprints(manifest, ns)
-    write_fingerprints_file(fps, project_dir / ".dbt_virtual" / "fingerprints.json")
+    # A windowed run may only refresh tables of its own window, never a complete one the environment reuses.
+    plain = fps = _fingerprints(manifest, ns)
+    window = _build_window(ns, project_dir)
+    keys: dict[str, tuple[str, ...]] = {}
+    if window:
+        keys = {uid: (_window_key(window),) for uid, fp in plain.items() if fp.materialized in _TABLE_TYPES}
+        fps = _rename_nodes(manifest, plain, keys)
 
     if ns.state_file:
         env_state, _base, _existing, _registered = _load_state_file(ns.state_file)
@@ -817,17 +962,25 @@ def cmd_run(ns: argparse.Namespace) -> int:
             return rc or 1
         env_state = dict(state.get("env_state") or {})
 
-    candidates = sorted(
-        (fp for fp in fps.values() if fp.materialized in {"table", "incremental"}),
-        key=lambda fp: fp.name,
-    )
+    selected: set[str] | None = None
     if ns.select:
         selected = _selected_model_names(
             project_dir, _dbt_target(ns), ns.select, user_vars=_user_vars(ns)
         )
         if selected is None:
             return 1
-        candidates = [fp for fp in candidates if fp.name in selected]
+    if window:
+        # `run` builds no views or routines, so a changed one counts as a parent that is left out.
+        built = {uid for uid in keys if selected is None or plain[uid].name in selected}
+        stale = {uid for uid, fp in fps.items() if env_state.get(fp.name) != fp.fingerprint}
+        own = _built_from_other_data(manifest, plain, built, stale)
+        keys.update(dict.fromkeys(own, (_window_key(window), ns.env)))
+        fps = _rename_nodes(manifest, plain, keys)
+    write_fingerprints_file(fps, project_dir / ".dbt_virtual" / "fingerprints.json")
+    candidates = sorted(
+        (fp for fp in fps.values() if fp.materialized in _TABLE_TYPES and (selected is None or fp.name in selected)),
+        key=lambda fp: fp.name,
+    )
     if not candidates:
         print("dbt-virtual run: no virtual table or incremental models to run.")
         return 0
@@ -886,7 +1039,7 @@ def cmd_promote(ns: argparse.Namespace) -> int:
     # environment or into one listed in `env_schemas` (prod, when the base is staging).
     if ns.audit is not None:
         audit = ns.audit
-    elif ns.to_env in (_package_vars(project_dir).get("env_schemas", _DEFAULT_ENV_SCHEMAS) or {}):
+    elif ns.to_env in _listed_environments(project_dir):
         audit = True
     else:
         base_env = _base_environment(project_dir)
