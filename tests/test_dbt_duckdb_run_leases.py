@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import duckdb
 import pytest
 
@@ -89,3 +91,75 @@ def test_an_interval_model_without_the_check_is_refused(make_project, capfd: pyt
     p: Project = make_project({"events": model})
     assert p.cli("build", "--env", "staging") != 0
     assert "have no lease check" in capfd.readouterr().out
+
+
+def test_a_run_that_cannot_start_leaves_the_other_runs_alone(make_project) -> None:  # noqa: F811
+    """`other` is held by production, so this run stops: it takes over nothing, and the CLI's cleanup after exit
+    code 2 releases only what this run leased."""
+    p: Project = make_project({"events": _model([CHECK]), "other": _model([CHECK])})
+    assert p.cli("build", "--env", "staging") == 0
+    tables = {name.split("__")[0]: name for (name,) in p.query(
+        "select table_name from information_schema.tables where table_name like 'events__%' or table_name like 'other__%'")}
+    _hold(p, tables["events"], "run:staging:live")
+    _hold(p, tables["other"], "run:prod:abc")
+    assert p.cli("build", "--env", "staging", "--full-refresh") == 2
+    assert sorted(_leases(p)) == [("run:prod:abc",), ("run:staging:live",)]
+
+
+def test_seeding_by_hand_respects_the_lease_of_a_live_run(make_project) -> None:  # noqa: F811
+    p: Project = make_project({"events": _model([CHECK])})
+    assert p.cli("build", "--env", "staging") == 0
+    table = _table(p)
+    # A table that is filling: it exists and is not registered yet.
+    _execute(p, "delete from analytics_physical._environments")
+    _hold(p, table, "run:staging:live")
+    seed = p.dbt("run-operation", "virtual_seed_incremental_clones", "--args", "{model_names: [events]}",
+                 "--vars", json.dumps({"_dbt_virtual_fps": {"events": table.split("__")[1]}, "_dbt_virtual_env": "staging"}),
+                 expect_ok=False)  # fmt: skip
+    assert seed.returncode != 0 and "run:staging:live" in seed.stdout
+    assert p.query(f"select id from analytics_physical.{table}") == [(1,)]
+
+
+@pytest.mark.parametrize("minutes", [10, -10])
+def test_a_lease_past_its_half_is_renewed_before_the_model_writes(make_project, minutes: int) -> None:  # noqa: F811
+    age = f"update analytics_physical._locks set expires_at = now()::timestamp + interval ({minutes}) minute"
+    keep = "create or replace table analytics_physical.seen as select owner, expires_at > now()::timestamp + interval 100 minute as fresh from analytics_physical._locks"
+    p: Project = make_project({"events": _model([age, CHECK, keep])})
+    assert p.cli("build", "--env", "staging") == 0
+    ((owner, fresh),) = p.query("select * from analytics_physical.seen")
+    assert owner.startswith("run:staging:") and fresh
+
+
+def test_dbt_retry_after_a_failed_run_leases_again(make_project, monkeypatch) -> None:  # noqa: F811
+    gate = "\nwhere (select case when max(stop) = 1 then error('stop now') else true end from analytics.gate)"
+    p: Project = make_project({"events": _model([CHECK]).rstrip() + gate + "\n"})
+    monkeypatch.setenv("DBT_PROFILES_DIR", str(p.dir))
+    _execute(p, "create schema if not exists analytics; create table analytics.gate as select 0 as stop")
+    assert p.cli("build", "--env", "staging") == 0
+    _execute(p, "update analytics.gate set stop = 1")
+    assert p.cli("run", "--env", "staging") == 1
+    assert _leases(p) == []
+    _execute(p, "update analytics.gate set stop = 0")
+    p.dbt("retry")
+    assert _leases(p) == []
+
+
+def test_promote_reads_the_release_and_audits_under_its_lease(make_project, capfd: pytest.CaptureFixture) -> None:  # noqa: F811
+    p: Project = make_project({"events": _model([CHECK])})
+    assert p.cli("build", "--env", "staging", "--release", "r1") == 0
+    _hold(p, _table(p), "run:staging:writing")
+    capfd.readouterr()
+    assert p.cli("promote", "--from", "staging", "--to", "prod", "--release", "r1", "--skip-fingerprint-check", "--audit") != 0
+    out = capfd.readouterr().out
+    assert "holds the same physical table" in out and "audit" not in out.split("Acquired lock")[1].split("holds the same")[0].lower()
+    # The environment's lock is free again too.
+    assert p.query("select owner from analytics_physical._locks") == [("run:staging:writing",)]
+
+
+def test_drop_env_removes_the_leases_of_its_runs(make_project) -> None:  # noqa: F811
+    p: Project = make_project({"events": _model([CHECK])})
+    assert p.cli("build", "--env", "pr_1", "--target", "staging") == 0
+    for table, owner in (("a", "run:pr_1:killed"), ("b", "run:pr_10:live")):
+        _hold(p, table, owner)
+    p.operation("virtual_drop_env", {"env": "pr_1"})
+    assert _leases(p) == [("run:pr_10:live",)]

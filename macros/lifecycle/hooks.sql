@@ -247,8 +247,6 @@
   {%- if model_names is none and flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry'] -%}
     {{ return('') }}
   {%- endif -%}
-  {#- `interval` tables are leased per run, before anything here reads the registry. -#}
-  {%- do dbt_virtual.acquire_run_leases() -%}
   {#- `_dbt_virtual_seeded`: models an earlier pass of this build leased and seeded (or left for dbt to build
       in full). The hook runs twice in a CLI build of a project that lists it. A second look would take a fresh clone for the leftover of a failed run. -#}
   {%- set handled = var('_dbt_virtual_seeded', none) -%}
@@ -267,7 +265,6 @@
   {%- set env_name = dbt_virtual.get_current_env() -%}
   {%- set tracked = dbt_virtual.companion_entries() | length > 0 -%}
   {%- set full_builds = [] -%}
-  {%- set partial_tables = [] -%}
   {%- if flags.FULL_REFRESH -%}
     {#- `--full-refresh` rebuilds every selected incremental from scratch (unless the model sets
         `full_refresh: false`): nothing is seeded, but companion state must still be checked. -#}
@@ -280,6 +277,7 @@
         {%- endif -%}
       {%- endfor -%}
       {%- if (full_builds | length) > 0 -%}
+        {%- do dbt_virtual.release_build_leases(candidates) -%}
         {%- do dbt_virtual.raise_companion_full_build(full_builds, env_name) -%}
       {%- endif -%}
     {%- endif -%}
@@ -287,6 +285,9 @@
   {%- endif -%}
   {#- One registry per location: the base tables and the registered tables of a node are read
       from the registry of its own location. -#}
+  {%- set has_window = dbt_virtual.build_has_window() -%}
+  {#- `run_start()` leased the `interval` tables of this run. A run-operation (`model_names`) has no such lease. -#}
+  {%- set run_leased = model_names is none and dbt_virtual.build_lease_minutes() > 0 -%}
   {%- set seed_info = {} -%}
   {%- set to_lease = {} -%}
   {%- for node in candidates -%}
@@ -299,11 +300,11 @@
       {%- do seed_info.update({phys_schema: dbt_virtual.seed_registry_info(phys_schema, base_env, base_loc['schema'], base_loc['database'])}) -%}
       {%- do seed_info[phys_schema].update({'base_loc': base_loc}) -%}
       {%- do to_lease.update({phys_schema: []}) -%}
-      {%- do seed_info[phys_schema].update({'quality': {} if dbt_virtual.build_has_window() else dbt_virtual.physical_table_quality(phys_schema)}) -%}
     {%- endif -%}
     {%- set identifier = dbt_virtual.node_attr(node, 'alias', dbt_virtual.node_attr(node, 'name', '')) -%}
-    {%- if (identifier not in seed_info[phys_schema]['registered'] or seed_info[phys_schema]['quality'].get(identifier) == 'partial')
-          and not (dbt_virtual.declares_interval(node) and dbt_virtual.build_lease_minutes() > 0) -%}
+    {%- if (identifier not in seed_info[phys_schema]['registered']
+            or (not has_window and seed_info[phys_schema]['registered'][identifier] == 'partial'))
+          and not (run_leased and dbt_virtual.declares_interval(node)) -%}
       {%- do to_lease[phys_schema].append(identifier) -%}
     {%- endif -%}
   {%- endfor -%}
@@ -315,14 +316,36 @@
     {%- if (identifiers | length) > 0 and dbt_virtual.build_lease_minutes() > 0 -%}
       {%- do dbt_virtual.acquire_build_leases(phys_schema, identifiers, leased) -%}
       {%- do leased.append(phys_schema) -%}
-      {%- do seed_info[phys_schema].update({'registered': dbt_virtual.registered_physical_tables(phys_schema)}) -%}
-      {%- if 'partial' in seed_info[phys_schema]['quality'].values() | list -%}
-        {#- A build that just finished may have completed it. -#}
-        {%- do seed_info[phys_schema].update({'quality': dbt_virtual.physical_table_quality(phys_schema)}) -%}
-      {%- endif -%}
+      {%- do seed_info[phys_schema].update({'registered': dbt_virtual.physical_table_quality(phys_schema)}) -%}
     {%- endif -%}
   {%- endfor -%}
 
+  {#- DECISION(dates_in_vars_make_new_objects_partial): before any table is touched, a run without a window stops
+      at a `partial` incremental table, which it would only add to; `--full-refresh` rebuilds it. `full_refresh:
+      false` and companion state keep appending. A partial table that is gone is simply built again. -#}
+  {%- if not has_window and not tracked -%}
+    {%- set partial_models = [] -%}
+    {%- for node in candidates if dbt_virtual.appends_to_table(node)
+          and dbt_virtual.node_attr(dbt_virtual.node_attr(node, 'config', {}), 'full_refresh', none) != false -%}
+      {%- set phys_schema = dbt_virtual.physical_schema_for_node(node) -%}
+      {%- set table_rel = dbt_virtual.incremental_table_relation(node, phys_schema) -%}
+      {%- if seed_info[phys_schema]['registered'].get(table_rel.identifier) == 'partial'
+            and dbt_virtual.find_physical_table(table_rel, true) is not none -%}
+        {%- do partial_models.append(dbt_virtual.node_attr(node, 'name', '')) -%}
+      {%- endif -%}
+    {%- endfor -%}
+    {%- if (partial_models | length) > 0 -%}
+      {%- do dbt_virtual.release_build_leases(candidates) -%}
+      {{ exceptions.raise_compiler_error(
+        "dbt-virtual: the table(s) of " ~ (partial_models | sort | join(', ')) ~ " were built partially and this run has no "
+        ~ "window. Nothing was dropped or added. To rebuild them in full, run again with `--full-refresh --select "
+        ~ (partial_models | sort | join(' ')) ~ "`."
+      ) }}
+    {%- endif -%}
+  {%- endif -%}
+
+  {%- set over_dates = (dbt_virtual.date_window_vars() | length) > 0 -%}
+  {%- set created = {} -%}
   {%- for node in candidates -%}
     {%- set phys_schema = dbt_virtual.physical_schema_for_node(node) -%}
     {%- set base_loc = seed_info[phys_schema]['base_loc'] -%}
@@ -332,20 +355,8 @@
     {%- set node_name = dbt_virtual.node_attr(node, 'name', '') -%}
     {%- set node_db = dbt_virtual.node_attr(node, 'database', target.database) -%}
     {%- set node_cfg = dbt_virtual.node_attr(node, 'config', {}) -%}
-    {%- set target_rel = api.Relation.create(
-      database=node_db,
-      schema=dbt_virtual.node_attr(node, 'schema', phys_schema),
-      identifier=dbt_virtual.node_attr(node, 'alias', node_name),
-      type='table'
-    ) -%}
-    {%- set existing_target = adapter.get_relation(database=target_rel.database, schema=target_rel.schema, identifier=target_rel.identifier) -%}
-    {%- if existing_target is none and target_rel.identifier in registered
-          and adapter.get_columns_in_relation is defined
-          and (adapter.get_columns_in_relation(target_rel) | length) > 0 -%}
-      {#- Not in the schema listing dbt cached at the start, but there: another build finished it since. -#}
-      {%- do adapter.cache_added(target_rel) -%}
-      {%- set existing_target = target_rel -%}
-    {%- endif -%}
+    {%- set target_rel = dbt_virtual.incremental_table_relation(node, phys_schema) -%}
+    {%- set existing_target = dbt_virtual.find_physical_table(target_rel, target_rel.identifier in registered) -%}
     {%- if existing_target is not none and target_rel.identifier not in registered -%}
       {#- A table nobody points at, and whose lease this run just took, is a leftover of a run that
           failed after seeding (only a finished build registers its table): it holds base data
@@ -356,17 +367,6 @@
         {%- do adapter.cache_dropped(existing_target) -%}
       {%- endif -%}
       {%- set existing_target = none -%}
-    {%- endif -%}
-    {#- DECISION(dates_in_vars_make_new_objects_partial): a run without a window neither adds to a `partial`
-        incremental table nor drops it: it stops, and `--full-refresh` rebuilds it. `full_refresh: false` and
-        companion state keep appending. A partial table that is gone is simply built again. -#}
-    {%- if seed_info[phys_schema]['quality'].get(target_rel.identifier) == 'partial' and not tracked
-          and dbt_virtual.node_attr(node_cfg, 'full_refresh', none) != false and dbt_virtual.appends_to_table(node) -%}
-      {%- if existing_target is not none -%}
-        {%- do partial_tables.append(node_name) -%}
-      {%- else -%}
-        {%- do dbt_virtual.mark_table_rebuilt(phys_schema, target_rel.identifier) -%}
-      {%- endif -%}
     {%- endif -%}
     {%- set cloned = false -%}
     {%- set base_ident = base_map.get(node_name, '') -%}
@@ -412,6 +412,13 @@
         {%- set cloned = true -%}
       {%- endif -%}
     {%- endif -%}
+    {#- The registry describes a table that is gone. Its row is wrong for the new one when a run without a window
+        completes a `partial` table, and when a run over dates creates a `full` one without a complete base. -#}
+    {%- if existing_target is none and target_rel.identifier in registered
+          and ((registered[target_rel.identifier] == 'partial' and not has_window)
+               or (registered[target_rel.identifier] != 'partial' and over_dates and not cloned)) -%}
+      {%- do created.setdefault(phys_schema, []).append(target_rel.identifier) -%}
+    {%- endif -%}
     {%- if tracked and target_rel.identifier.startswith(node_name ~ '__') -%}
       {%- set new_fp = target_rel.identifier[((node_name ~ '__') | length):] -%}
       {#- `depart` saves the state the environment holds for the table it leaves, before the
@@ -430,16 +437,11 @@
       {%- endif -%}
     {%- endif -%}
   {%- endfor -%}
-  {%- if (partial_tables | length) > 0 -%}
-    {%- do dbt_virtual.release_leases_in(leased) -%}
-    {{ exceptions.raise_compiler_error(
-      "dbt-virtual: the table(s) of " ~ (partial_tables | sort | join(', ')) ~ " were built partially and this run has no "
-      ~ "window. Nothing was dropped or added. To rebuild them in full, run again with `--full-refresh --select "
-      ~ (partial_tables | sort | join(' ')) ~ "`."
-    ) }}
-  {%- endif -%}
+  {%- for phys_schema, tables in created.items() -%}
+    {%- do dbt_virtual.note_created_tables(phys_schema, tables) -%}
+  {%- endfor -%}
   {%- if (full_builds | length) > 0 -%}
-    {%- do dbt_virtual.release_leases_in(leased) -%}
+    {%- do dbt_virtual.release_build_leases(candidates) -%}
     {%- do dbt_virtual.raise_companion_full_build(full_builds, env_name) -%}
   {%- endif -%}
   {%- if handled is not none -%}
@@ -448,6 +450,28 @@
     {%- endfor -%}
   {%- endif -%}
   {{ return('') }}
+{%- endmacro %}
+
+
+{% macro incremental_table_relation(node, phys_schema) -%}
+  {{ return(api.Relation.create(
+    database=dbt_virtual.node_attr(node, 'database', target.database),
+    schema=dbt_virtual.node_attr(node, 'schema', phys_schema),
+    identifier=dbt_virtual.node_attr(node, 'alias', dbt_virtual.node_attr(node, 'name', '')),
+    type='table'
+  )) }}
+{%- endmacro %}
+
+
+{% macro find_physical_table(table_rel, is_registered) -%}
+  {%- set existing = adapter.get_relation(database=table_rel.database, schema=table_rel.schema, identifier=table_rel.identifier) -%}
+  {%- if existing is none and is_registered and adapter.get_columns_in_relation is defined
+        and (adapter.get_columns_in_relation(table_rel) | length) > 0 -%}
+    {#- Not in the schema listing dbt cached at the start, but there: another build finished it since. -#}
+    {%- do adapter.cache_added(table_rel) -%}
+    {{ return(table_rel) }}
+  {%- endif -%}
+  {{ return(existing) }}
 {%- endmacro %}
 
 
@@ -563,7 +587,8 @@
     {%- do dbt_virtual.finalize_env_view(view_rel, model, phys_schema, []) -%}
   {%- endif -%}
 
-  {#- Read before the statements below run: the pointers as the build found them. -#}
+  {#- Read before the statements below run: the pointers as the build found them. A windowed / `--empty` build is
+      marked `partial`, so promote refuses it (guards.sql). -#}
   {%- set quality = none -%}
   {%- if not batched -%}
     {%- set quality = dbt_virtual.object_build_quality(
@@ -577,16 +602,11 @@
     {%- endif %}
     {%- if not batched %}
 
-    {{ dbt_virtual.upsert_environment_pointer_sql(
-      phys_schema,
-      env_name,
-      model.name,
-      'model',
-      fp,
-      phys_schema ~ '.' ~ this.identifier,
-      release_id,
-      schema_key
-    ) }};
+    {{ dbt_virtual.upsert_environment_pointers_sql(phys_schema, env_name, [{
+      'name': model.name, 'resource_type': 'model', 'fingerprint': fp,
+      'physical_identifier': phys_schema ~ '.' ~ this.identifier, 'release_id': release_id,
+      'schema_key': schema_key, 'build_quality': quality
+    }]) }};
 
     {%- if release_id != '' %}
     INSERT INTO {{ dbt_virtual.registry_relation(phys_schema, '_releases') }} (
@@ -603,7 +623,8 @@
       created_at,
       promoted_at,
       rolled_back_at,
-      schema_key
+      schema_key,
+      build_quality
     ) VALUES (
       '{{ release_id }}',
       '{{ env_name }}',
@@ -618,12 +639,10 @@
       {{ dbt_virtual.current_timestamp_sql() }},
       NULL,
       NULL,
-      {{ dbt_virtual.sql_nullable_literal(schema_key) }}
+      {{ dbt_virtual.sql_nullable_literal(schema_key) }},
+      '{{ quality }}'
     );
     {%- endif %}
-
-    {#- Mark windowed / `--empty` builds so promote refuses them (guards.sql). -#}
-    {{ dbt_virtual.set_build_quality_sql(phys_schema, env_name, model.name, release_id, quality) }}
 
     {%- set start_ts = var('_dbt_virtual_start', '') -%}
     {%- set end_ts = var('_dbt_virtual_end', '') -%}
@@ -714,16 +733,11 @@
       target_relation.schema ~ '.' ~ target_relation.identifier
     ) -%}
     {%- call statement('register_routine_env', fetch_result=False) -%}
-      {{ dbt_virtual.upsert_environment_pointer_sql(
-        phys_schema,
-        env_name,
-        node.name,
-        routine_type,
-        fp,
-        target_relation.schema ~ '.' ~ target_relation.identifier,
-        release_id,
-        schema_key
-      ) }};
+      {{ dbt_virtual.upsert_environment_pointers_sql(phys_schema, env_name, [{
+        'name': node.name, 'resource_type': routine_type, 'fingerprint': fp,
+        'physical_identifier': target_relation.schema ~ '.' ~ target_relation.identifier, 'release_id': release_id,
+        'schema_key': schema_key, 'build_quality': quality
+      }]) }};
 
       {%- if release_id != '' %}
       INSERT INTO {{ dbt_virtual.registry_relation(phys_schema, '_releases') }} (
@@ -740,7 +754,8 @@
         created_at,
         promoted_at,
         rolled_back_at,
-        schema_key
+        schema_key,
+        build_quality
       ) VALUES (
         '{{ release_id }}',
         '{{ env_name }}',
@@ -755,11 +770,11 @@
         {{ dbt_virtual.current_timestamp_sql() }},
         NULL,
         NULL,
-        {{ dbt_virtual.sql_nullable_literal(schema_key) }}
+        {{ dbt_virtual.sql_nullable_literal(schema_key) }},
+        '{{ quality }}'
       );
       {%- endif %}
 
-      {{ dbt_virtual.set_build_quality_sql(phys_schema, env_name, node.name, release_id, quality) }}
     {%- endcall -%}
   {%- endif -%}
 {%- endmacro %}
@@ -797,16 +812,11 @@
   ) -%}
 
   {%- set sql_statements -%}
-    {{ dbt_virtual.upsert_environment_pointer_sql(
-      phys_schema,
-      env_name,
-      node.name,
-      'view',
-      fp,
-      phys_ident,
-      release_id,
-      schema_key
-    ) }};
+    {{ dbt_virtual.upsert_environment_pointers_sql(phys_schema, env_name, [{
+      'name': node.name, 'resource_type': 'view', 'fingerprint': fp,
+      'physical_identifier': phys_ident, 'release_id': release_id,
+      'schema_key': schema_key, 'build_quality': quality
+    }]) }};
 
     {%- if release_id != '' %}
     INSERT INTO {{ dbt_virtual.registry_relation(phys_schema, '_releases') }} (
@@ -823,7 +833,8 @@
       created_at,
       promoted_at,
       rolled_back_at,
-      schema_key
+      schema_key,
+      build_quality
     ) VALUES (
       '{{ release_id }}',
       '{{ env_name }}',
@@ -838,11 +849,11 @@
       {{ dbt_virtual.current_timestamp_sql() }},
       NULL,
       NULL,
-      {{ dbt_virtual.sql_nullable_literal(schema_key) }}
+      {{ dbt_virtual.sql_nullable_literal(schema_key) }},
+      '{{ quality }}'
     );
     {%- endif %}
 
-    {{ dbt_virtual.set_build_quality_sql(phys_schema, env_name, node.name, release_id, quality) }}
   {%- endset -%}
   {{ return(sql_statements) }}
 {%- endmacro %}
@@ -865,8 +876,8 @@
 
 {% macro seed_registry_info(phys_schema, base_env, base_schema=none, base_database=none) -%}
   {#- What `seed_incremental_clones` needs from one registry: the physical table `base_env` points
-      at per model, and the tables some environment or release points at, i.e. written by a build
-      that finished. A `partial` base table (windowed or `--empty` build) is left out, as in the plan: a clone
+      at per model, and (`registered`) the tables some environment or release points at, i.e. written by a build
+      that finished, with their latest `build_quality`. A `partial` base table (windowed or `--empty` build) is left out, as in the plan: a clone
       would hand its missing rows to another environment. A base registry in another project may predate
       `build_quality`, and is not migrated from here. -#}
   {%- set has_quality = base_database is none or dbt_virtual.registry_has_build_quality(base_schema, base_database) -%}
@@ -896,7 +907,7 @@
     {%- endfor -%}
   {%- endif -%}
 
-  {{ return({'base_map': base_map, 'base_fp_map': base_fp_map, 'registered': dbt_virtual.registered_physical_tables(phys_schema)}) }}
+  {{ return({'base_map': base_map, 'base_fp_map': base_fp_map, 'registered': dbt_virtual.physical_table_quality(phys_schema)}) }}
 {%- endmacro %}
 
 
@@ -933,22 +944,4 @@
     {%- endfor -%}
   {%- endif -%}
   {{ return(latest) }}
-{%- endmacro %}
-
-
-{% macro registered_physical_tables(phys_schema) -%}
-  {#- Names of the physical tables some environment or release points at. -#}
-  {%- set registered_query -%}
-    SELECT DISTINCT physical_identifier FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments') }} WHERE resource_type = 'model'
-    {{ 'UNION DISTINCT' if target.type == 'bigquery' else 'UNION' }}
-    SELECT DISTINCT physical_identifier FROM {{ dbt_virtual.registry_relation(phys_schema, '_releases') }} WHERE resource_type = 'model'
-  {%- endset -%}
-  {%- set registered_rows = run_query(registered_query) -%}
-  {%- set registered = [] -%}
-  {%- if registered_rows -%}
-    {%- for row in registered_rows.rows -%}
-      {%- do registered.append(row[0].split('.')[-1]) -%}
-    {%- endfor -%}
-  {%- endif -%}
-  {{ return(registered) }}
 {%- endmacro %}

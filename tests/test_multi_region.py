@@ -188,6 +188,10 @@ def test_gates_run_in_every_location_with_their_arguments() -> None:
     seen: dict[str, list[dict]] = {"virtual_audit": [], "virtual_data_diff": []}
     for name, calls in seen.items():
         harness.macro_overrides[name] = lambda _calls=calls, **kwargs: _calls.append(kwargs) or ""
+    # The gates run on what the release holds: an empty location is skipped before them.
+    routine = ("f", "function", "fp", "x.f", "CREATE FUNCTION f() AS (1)", 1, None)
+    harness.existing_relations |= {("test_proj", s, "_releases") for s in ("rt_virtual_physical", "rt_virtual_physical_us")}
+    harness.query_responses += [FakeResult([routine]), FakeResult([routine])]
     registries: list[object] = []
     harness.macro_overrides["ensure_registry"] = lambda location=None: registries.append(location) or ""
     with pytest.raises(RuntimeError, match="nothing found in any location"):

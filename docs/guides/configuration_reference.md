@@ -54,7 +54,7 @@ Always set the keys you rely on: `vars` are not deep-merged, so a `vars.dbt_virt
   2. **State registry tables** are stored:
      - `analytics_physical._environments` (active model/routine pointers per environment, with the object's custom schema in `schema_key`)
      - `analytics_physical._releases` (immutable release history and routine DDL templates for promotion & rollback)
-     - `analytics_physical._locks` (TTL-based concurrency leases: one row per environment being promoted, and one `table:<physical table>` row per incremental table a build is creating)
+     - `analytics_physical._locks` (TTL-based concurrency leases: one row per environment being promoted, one `table:<physical table>` row per incremental table a build is creating, and one `created:<physical table>` row per table that had disappeared and that a run is creating again; the run deletes its own rows when it ends)
      - `analytics_physical._intervals` (days held by tracked `interval` tables, and the `--start` / `--end` notes of other models)
   The registry is created the first time it is needed. A registry created before `schema_key` existed gets the column added (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS schema_key`) on the next run; rows without it mean "the environment's default schema".
 - **Best Practice**:
@@ -239,7 +239,11 @@ The same layout, run on DuckDB, is covered by `tests/test_dbt_duckdb_multi_schem
 - **Type**: list of var names
 - **Default**: `[]`
 - **What it does**:
-  A build whose `--vars` hold a value that looks like a date (`YYYY-MM-DD`, with or without a time, or `YYYYMMDD`; also inside a list or mapping) registers what it **creates** as `build_quality = 'partial'`: `table` models, new or full-refreshed incremental tables, and views and routines with a new fingerprint. A run that only adds to an incremental table an environment already points at as complete leaves it `full`, and one that only adds to a `partial` table leaves it `partial` until `--full-refresh`. `dbt-virtual build --start` / `--end` are not detected. List here the vars that hold a date and are not a window (for example a run date written into an audit column). Not detected: a window given as a number (`days: 3`), by an environment variable or in `dbt_project.yml`; use `partial_build_vars` for those ([decision](../decisions/20261229_dates_in_vars_make_new_objects_partial.md)).
+  A build whose `--vars` hold a value that looks like a date (`YYYY-MM-DD`, with or without a time, or `YYYYMMDD`; also inside a list or mapping) registers what it **creates** as `build_quality = 'partial'`: `table` models, new or full-refreshed incremental tables, and views and routines with a new fingerprint. A run that only adds to an incremental table an environment already points at as complete leaves it `full`, and one that only adds to a `partial` table leaves it `partial`. dbt's `--event-time-start` / `--event-time-end` count as dates. `dbt-virtual build --start` / `--end` do not mark anything `partial`.
+
+  A run **without** a window stops at a `partial` incremental table before it touches anything, because it would only add to it: run it again with `--full-refresh --select <the models in the message>`. It does not stop, and the table stays `partial`, for a model with `full_refresh: false`, in a project with `companion_state`, when the project has no `on-run-start` hook of the package, or when `--start` / `--end` are passed.
+
+  List here the vars that hold a date and are not a window (for example a run date written into an audit column). Not detected: a window given as a number (`days: 3`), by an environment variable or in `dbt_project.yml`; use `partial_build_vars` for those ([decision](../decisions/20261229_dates_in_vars_make_new_objects_partial.md)).
 
 ---
 
@@ -259,7 +263,12 @@ vars:
 - **Type**: `{column, start, lookback}`
 - **Default**: unset
 - **What it does**:
-  Declares that an incremental model replaces whole days of `column` and can be completed day by day ([interval tracking spec](../specs/20261229_interval_tracking.md)). Each such table has one writer at a time (below), and `plan` shows its fill kind: `interval` (declared), `rebuild` (`table` models) or `preview_only` (every other incremental model). By declaring it you state that the model replaces whole days, that the start and end it is given alone decide which days it writes, and that it does not read its own table. `plan` refuses the declaration when it can see that it does not hold: a strategy other than `insert_overwrite` (partitioned by day on `column`) or `delete+insert` (with `column` as the only `unique_key`), `this` in the model or its hooks, `partition_expiration_days`, or companion state. It does not look inside the macros the model calls. Set it in a `.yml` file: in `config()` it is part of the raw SQL, so adding it renames the table.
+  Declares that an incremental model replaces whole days of `column` and can be completed day by day ([interval tracking spec](../specs/20261229_interval_tracking.md)). Each such table has one writer at a time (below), and `plan` shows its fill kind: `interval` (declared), `rebuild` (`table` models) or `preview_only` (every other incremental model). By declaring it you state that the model replaces whole days, that the start and end it is given alone decide which days it writes, and that it does not read its own table. `plan` refuses the declaration when it can see that it does not hold:
+  - a strategy other than `insert_overwrite` (partitioned by day on `column`, without a fixed `partitions` list; not on Snowflake, where it replaces the whole table) or `delete+insert` (with `column` as the only `unique_key` and no `incremental_predicates`);
+  - `this` in the model or its hooks, `partition_expiration_days`, or companion state;
+  - an unknown or empty setting, or a `start` that is not `YYYY-MM-DD`.
+
+  It does not look inside the macros the model calls. With `delete+insert`, `column` must be a `DATE`: `plan` refuses another type only when the model's `columns` declare it. Below a model or snapshot that dbt-virtual does not build, the declaration has no effect, and `plan` says so. Set it in a `.yml` file: in `config()` it is part of the raw SQL, so adding it renames the table.
 
 ```yaml
 models:
@@ -280,6 +289,11 @@ models:
 ```
 
 A run leases the table of every selected `interval` model in `on-run-start` (a row of `_locks`), and `promote` holds it from its checks until the views have moved. A second environment, or a run during a promotion, stops before it writes. A new run of the same environment takes over an earlier one, which then stops at its next model. A statement already running in the warehouse is not stopped. `build_lease_minutes: 0` and `promote --no-lock` turn this off.
+
+- A killed run leaves its lease until `build_lease_minutes` have passed; the next run of the same environment takes it over at once. To free it for another environment sooner: `dbt run-operation virtual_release_build_leases --args '{env: pr_42, any_run: true}'`, only when no run of that environment is alive.
+- A killed `promote` leaves its leases for 15 minutes, like its lock on the environment. `dbt run-operation virtual_release_lock --args '{env: prod, owner: <owner shown in the error>}'` frees both, with the part after `promote:prod:` as the owner.
+- `dbt retry` works after `dbt-virtual build` and `dbt-virtual run`. After a plain `dbt build` it stops at the `interval` models: dbt tells hooks nothing about what a retry selects.
+- With `promote --source-location`, the source registry is only read: a run that is writing there stops the promotion, but one that starts while the tables are being cloned is not stopped.
 
 ---
 
@@ -314,9 +328,9 @@ A run leases the table of every selected `interval` model in `on-run-start` (a r
 - **Type**: `integer`
 - **Default**: `120`
 - **What it does**:
-  Before a run seeds or builds a new incremental table, it takes a lease on the physical table name in `_locks`. If another environment's build holds a live lease on the same table, the run fails in `on-run-start`, before it touches any of those tables, and names that build. `on-run-end` removes the leases (`flush_registry`). A killed build, or a `dbt build` (plain, or through `dbt-virtual dbt`; not `dbt-virtual build` or `run`) whose `on-run-start` failed on a warehouse error, leaves its lease until this many minutes have passed. It never blocks the next build of the same environment, which removes it when it ends if it built an incremental in that physical schema. `drop-env` removes it at once, and so does `dbt run-operation virtual_release_build_leases --args '{env: pr_42}'`; run that only when no build of that environment is running. Set it above your longest build. `0` turns the leases off. See `docs/decisions/20261228_build_leases_per_physical_table.md`.
+  Before a run seeds or builds a new incremental table, it takes a lease on the physical table name in `_locks`. If another environment's build holds a live lease on the same table, the run fails in `on-run-start`, before it touches any of those tables, and names that build. `on-run-end` removes the leases (`flush_registry`). A killed build, or a `dbt build` (plain, or through `dbt-virtual dbt`; not `dbt-virtual build` or `run`) whose `on-run-start` failed on a warehouse error, leaves its lease until this many minutes have passed. It never blocks the next build of the same environment, which removes it when it ends if it built an incremental in that physical schema. `drop-env` removes it at once, and so does `dbt run-operation virtual_release_build_leases --args '{env: pr_42}'` (`any_run: true` adds the run leases of [`interval` models](#metadbt_virtualinterval-model-config)); run that only when no build of that environment is running. Set it above your longest build. `0` turns the leases off. See `docs/decisions/20261228_build_leases_per_physical_table.md`.
 - **Requires** the package's `on-run-start` hook: either `"{{ dbt_virtual.seed_incremental_clones() }}"` or `"{{ dbt_virtual.on_run_start() }}"`. `dbt-virtual build` and `dbt-virtual run --allow-changes` lease without it.
-- **Does not cover**: `table` models (each build replaces the table with the same SQL), `--full-refresh`, a `dbt retry` of a plain `dbt build` or of a partly successful microbatch model (dbt tells hooks nothing about what a retry selects; `dbt-virtual build` leaves the names for it), and two builds of the same environment at once (serialize those with a CI concurrency group).
+- **Does not cover** (`interval` models have a stricter lease, above): `table` models (each build replaces the table with the same SQL), `--full-refresh`, a `dbt retry` of a plain `dbt build` or of a partly successful microbatch model (dbt tells hooks nothing about what a retry selects; `dbt-virtual build` leaves the names for it), and two builds of the same environment at once (serialize those with a CI concurrency group).
 
 ---
 

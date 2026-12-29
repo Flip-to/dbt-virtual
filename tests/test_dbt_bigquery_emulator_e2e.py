@@ -203,6 +203,24 @@ MULTI_MODELS = {
 }
 
 
+def test_incremental_fingerprint_follows_a_dispatched_macro_of_the_incremental_branch(tmp_path: Path) -> None:
+    events = EVENTS_V1.replace("{% if is_incremental() %}", "{% if is_incremental() %} {{ keep() }}")
+    p = BqProject(tmp_path, {"events": events})
+    macro = p.dir / "macros" / "keep.sql"
+    macro.parent.mkdir(exist_ok=True)
+    text = (
+        "{% macro keep() %}{{ adapter.dispatch(macro_name='keep')() }}{% endmacro %}\n"
+        "{% macro bigquery__keep() %} where event_id > 1 {% endmacro %}\n"
+    )
+    try:
+        macro.write_text(text, encoding="utf-8")
+        before = p.fingerprints()["events"]
+        macro.write_text(text.replace("> 1", "> 2"), encoding="utf-8")
+        assert p.fingerprints()["events"] != before
+    finally:
+        p.drop_everything()
+
+
 def test_multi_dataset_environments_refresh_and_demotion_on_bigquery(tmp_path: Path) -> None:
     """Prod spreads objects over datasets by custom schema (`gold`, `spacetime`); staging uses one.
 
@@ -558,6 +576,43 @@ def test_dates_in_vars_keep_a_windowed_build_out_of_prod(tmp_path: Path, capfd: 
         # A complete incremental table stays complete when a later run with a date only appends to it.
         assert p.cli("run", "--env", "prod", "--select", "events", *window) == 0
         assert ("events", "full") in p.query(qualities + "'prod'")
+
+        # The table is gone: a run with a date creates a `partial` one, and the next loss is repaired in full.
+        table = p.query(f"select physical_identifier from `{PROJECT}.{p.physical}._environments` where model_name = 'events'")[0][0]
+        for args, quality in ((window, "partial"), ((), "full")):
+            p.query(f"drop table `{PROJECT}.{table}`")
+            assert p.cli("build", "--env", "prod", *args) == 0
+            assert ("events", quality) in p.query(qualities + "'prod'")
+    finally:
+        p.drop_everything()
+
+
+@pytest.mark.parametrize(
+    ("extra", "refused"),
+    [("", None), (", partition_expiration_days=30", "would drop days"), (", incremental_strategy='merge'", "does not replace whole days")],
+)
+def test_plan_checks_an_interval_declaration_of_a_partitioned_model(
+    tmp_path: Path, capfd: pytest.CaptureFixture, extra: str, refused: str | None
+) -> None:
+    """The manifest dbt-bigquery writes for a declaration in a .yml file."""
+    strategy = "" if "strategy" in extra else ", incremental_strategy='insert_overwrite'"
+    p = BqProject(tmp_path, {
+        "events": "{{ config(materialized='incremental', unique_key='day', partition_by={'field': 'day', 'data_type': 'date'}"
+        f"{strategy}{extra}) }}}}\nselect date '2026-01-01' as day\n"
+    })  # fmt: skip
+    (p.dir / "models" / "events.yml").write_text(
+        "version: 2\nmodels:\n  - name: events\n    config:\n      meta:\n        dbt_virtual:\n"
+        "          interval: {column: day, start: 2026-01-01}\n", encoding="utf-8",
+    )  # fmt: skip
+    try:
+        p.dbt("compile", "--target", "staging")
+        if refused:
+            with pytest.raises(SystemExit, match=refused):
+                p.cli("plan", "--env", "staging", "--skip-compile")
+        else:
+            capfd.readouterr()
+            assert p.cli("plan", "--env", "staging", "--skip-compile") == 0
+            assert "fill=interval" in capfd.readouterr().out
     finally:
         p.drop_everything()
 
@@ -591,12 +646,36 @@ def test_an_interval_table_has_one_writer(tmp_path: Path, capfd: pytest.CaptureF
         p.query(f"delete from {locks} where true")
         assert p.cli(*promote) == 0
         assert p.query(leases) == []
+
+        # An earlier run of the same environment is taken over, and a lease about to end is renewed.
+        p.query(
+            f"insert into {locks} (environment, owner, acquired_at, expires_at) values ('table:{table}', "
+            "'run:staging:cancelled', current_timestamp(), timestamp_add(current_timestamp(), interval 1 hour))"
+        )
+        check = "pre_hook=['{{ dbt_virtual.check_run_lease() }}']"
+        only = "where environment like \\'table:%\\'"
+        age = f"update {locks} set expires_at = timestamp_add(current_timestamp(), interval 5 minute) {only}"
+        seen = f"create or replace table `{PROJECT}.{p.physical}.seen` as select owner, expires_at > timestamp_add(current_timestamp(), interval 1 hour) as fresh from {locks} {only}"
+        hooked = events.replace(check, f"pre_hook=['{age}', '{{{{ dbt_virtual.check_run_lease() }}}}', '{seen}']")
+        p.write_models({"events": hooked})
+        assert p.cli("build", "--env", "staging", "--full-refresh") == 0
+        ((owner, fresh),) = p.query(f"select owner, fresh from `{PROJECT}.{p.physical}.seen`")
+        assert owner.startswith("run:staging:") and owner != "run:staging:cancelled" and fresh
+        assert p.query(leases) == []
+
+        # A run whose lease was taken does not write.
+        steal = f"update {locks} set owner = \\'run:staging:newer\\' {only}"
+        p.write_models({"events": events.replace(check, f"pre_hook=['{steal}', '{{{{ dbt_virtual.check_run_lease() }}}}']")})
+        capfd.readouterr()
+        assert p.cli("build", "--env", "staging", "--full-refresh") != 0
+        assert "lost the lease" in capfd.readouterr().out
     finally:
         p.drop_everything()
 
 
 def test_interval_days_are_recorded_and_inherited(tmp_path: Path) -> None:
-    # Static partitions: the emulator does not run the script dbt writes for dynamic ones (`DECLARE`).
+    # Static partitions: the emulator does not run the script dbt writes for dynamic ones (`DECLARE`). `plan`
+    # refuses a fixed list, so this test runs dbt directly: what is under test is the record of days.
     events = (
         "{{ config(materialized='incremental', incremental_strategy='insert_overwrite',\n"
         "    partition_by={'field': 'day', 'data_type': 'date'}, partitions=[\"date '2026-01-09'\"],\n"

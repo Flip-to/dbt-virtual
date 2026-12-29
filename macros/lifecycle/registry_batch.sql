@@ -74,7 +74,7 @@
   {#-
     Registry rows for the virtual nodes in `results` that were built successfully:
     a list of dicts (`name`, `resource_type`, `fingerprint`, `physical_identifier`, `schema_key`,
-    `tier`, `routine_ddl_template`).
+    `tier`, `routine_ddl_template`, `location`, `node`).
   -#}
   {%- set rows = [] -%}
   {%- set routine_types = {'table_function': 'table_function', 'function': 'function', 'virtual_function': 'function', 'procedure': 'procedure'} -%}
@@ -158,16 +158,11 @@
   {%- set phys_schema = dbt_virtual.physical_schema_for(location) -%}
   {%- do dbt_virtual.ensure_registry(location) -%}
   {#- Judged against the registry as the build found it, before anything is written here. -#}
-  {%- set nodes_of_rows = [] -%}
-  {%- for row in rows -%}
-    {%- do nodes_of_rows.append(row.get('node') or {'name': row['name']}) -%}
-  {%- endfor -%}
-  {%- set registry = dbt_virtual.registry_before_write(phys_schema, nodes_of_rows) -%}
+  {%- set registry = dbt_virtual.registry_before_write(phys_schema, rows | map(attribute='node') | list) -%}
   {%- set qualities = {} -%}
   {%- for row in rows -%}
-    {%- set resource_type = row['resource_type'] -%}
     {%- do qualities.update({row['name']: dbt_virtual.object_build_quality(
-      registry, row.get('node') or {'name': row['name']}, resource_type, row['fingerprint'], row['physical_identifier']
+      registry, row['node'], row['resource_type'], row['fingerprint'], row['physical_identifier']
     )}) -%}
   {%- endfor -%}
   {%- for chunk in rows | batch(chunk_size) -%}
@@ -175,25 +170,11 @@
     {%- for row in chunk -%}
       {%- do env_rows.append({
         'name': row['name'], 'resource_type': row['resource_type'], 'fingerprint': row['fingerprint'],
-        'physical_identifier': row['physical_identifier'], 'release_id': release_id, 'schema_key': row['schema_key']
+        'physical_identifier': row['physical_identifier'], 'release_id': release_id, 'schema_key': row['schema_key'],
+        'build_quality': qualities[row['name']]
       }) -%}
     {%- endfor -%}
     {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.upsert_environment_pointers_sql(phys_schema, env_name, env_rows)) -%}
-    {#- Promotion guards read `build_quality` ('partial' for windowed / --empty builds); stamp the
-        whole chunk with one statement per value, as the per-model path does for one row. -#}
-    {%- for quality in ['full', 'partial'] -%}
-      {%- set names_of_quality = [] -%}
-      {%- for row in chunk if qualities[row['name']] == quality -%}
-        {%- do names_of_quality.append(dbt_virtual.sql_string_literal(row['name'])) -%}
-      {%- endfor -%}
-      {%- if names_of_quality -%}
-        {%- do dbt_virtual.exec_sql_statement(
-          "UPDATE " ~ dbt_virtual.registry_relation(phys_schema, '_environments')
-          ~ " SET build_quality = '" ~ quality ~ "' WHERE environment = " ~ dbt_virtual.sql_string_literal(env_name)
-          ~ " AND model_name IN (" ~ (names_of_quality | join(', ')) ~ ")"
-        ) -%}
-      {%- endif -%}
-    {%- endfor -%}
 
     {%- if release_id != '' -%}
       {%- set values = [] -%}
@@ -276,6 +257,7 @@
     {%- do dbt_virtual.leave_vars_for_retry(incrementals, results) -%}
     {%- do dbt_virtual.flush_registry_rows(results) -%}
     {%- do dbt_virtual.record_intervals(results) -%}
+    {%- do dbt_virtual.drop_unfinished_tables(incrementals, results) -%}
     {%- do dbt_virtual.release_build_leases(incrementals) -%}
   {%- endif -%}
   {{ return('') }}

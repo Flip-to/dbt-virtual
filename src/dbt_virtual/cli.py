@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import ClassVar
@@ -25,7 +26,7 @@ from dbt_virtual.fingerprint import (
     set_virtual_materializations,
     write_fingerprints_file,
 )
-from dbt_virtual.intervals import INTERVAL, IntervalConfigError, below_unmanaged, fill_kinds
+from dbt_virtual.intervals import INTERVAL, IntervalConfigError, fill_kinds, interval_vars
 from dbt_virtual.planner import (
     NodePlanAction,
     classify_plan_actions,
@@ -177,14 +178,20 @@ def _built_from_other_data(
     knows what it holds. A seed counts as up to date: no window changes it. The SQL of an ephemeral model is inlined,
     so only the ancestors of that model count.
     """
-    unknown = {uid for uid in stale if uid not in built and fps[uid].materialized != "ephemeral"} | {
+    unknown = {uid for uid in stale if uid not in built and fps[uid].materialized != "ephemeral"}
+    unknown |= _not_virtual(manifest, fps)
+    return {uid for uid in built if _ancestors(manifest, uid) & unknown}
+
+
+def _not_virtual(manifest: dict, fps: dict[str, NodeFingerprint]) -> set[str]:
+    """The models and snapshots that dbt-virtual does not build. The SQL of an ephemeral one is inlined."""
+    return {
         uid
         for uid, node in (manifest.get("nodes") or {}).items()
         if uid not in fps
         and node.get("resource_type") in {"model", "snapshot"}
         and (node.get("config") or {}).get("materialized") != "ephemeral"
     }
-    return {uid for uid in built if _ancestors(manifest, uid) & unknown}
 
 
 def _plan(
@@ -201,9 +208,9 @@ def _plan(
     unless a complete table of the same code exists.
     """
     env_state, base_env_state, existing_tables, registered = _load_state_file(ns.state_file)
-    partial = _load_partial_tables(ns.state_file)
+    partial = _load_state_names(ns.state_file, "partial_physical_tables")
     base_tables = _load_base_tables(ns.state_file)
-    partial_objects = set() if _has_window(ns, project_dir) else _load_partial_objects(ns.state_file)
+    partial_objects = set() if _has_window(ns, project_dir) else _load_state_names(ns.state_file, "partial_objects")
 
     def classify(fps: dict[str, NodeFingerprint], same_window: set[str]) -> dict[str, NodePlanAction]:
         return classify_plan_actions(
@@ -240,20 +247,12 @@ def _plan(
     return named, actions
 
 
-def _load_partial_tables(state_path: str | None) -> set[str]:
-    """Physical tables the state snapshot marks as built from a window or with `--empty`."""
+def _load_state_names(state_path: str | None, key: str) -> set[str]:
+    """A list of the state snapshot: `partial_physical_tables` or `partial_objects` (views and routines)."""
     if not state_path:
         return set()
     raw = json.loads(Path(state_path).read_text(encoding="utf-8"))
-    return set(raw.get("partial_physical_tables") or [])
-
-
-def _load_partial_objects(state_path: str | None) -> set[str]:
-    """Views and routines the state snapshot marks as built over a window."""
-    if not state_path:
-        return set()
-    raw = json.loads(Path(state_path).read_text(encoding="utf-8"))
-    return set(raw.get("partial_objects") or [])
+    return set(raw.get(key) or [])
 
 
 def _load_base_tables(state_path: str | None) -> set[str]:
@@ -335,12 +334,15 @@ def _base_environment(project_dir: Path) -> str | None:
 _BASE_ENV_MARKER = "DBT_VIRTUAL_BASE_ENV:"
 
 
+def _effective_package_vars(project_dir: Path, user_vars: dict[str, object]) -> dict[str, object]:
+    """`vars.dbt_virtual`, from `--vars` first, then `dbt_project.yml`."""
+    package_vars = user_vars.get("dbt_virtual")
+    return package_vars if isinstance(package_vars, dict) else _package_vars(project_dir)
+
+
 def _virtual_materializations(project_dir: Path, user_vars: dict[str, object]) -> list[str] | None:
     """`vars.dbt_virtual.virtual_materializations`, from `--vars` first, then `dbt_project.yml`."""
-    package_vars = user_vars.get("dbt_virtual")
-    if not isinstance(package_vars, dict):
-        package_vars = _package_vars(project_dir)
-    value = package_vars.get("virtual_materializations")
+    value = _effective_package_vars(project_dir, user_vars).get("virtual_materializations")
     if value is None:
         return None
     if not isinstance(value, list) or not all(isinstance(v, str) and "{" not in v for v in value):
@@ -579,10 +581,10 @@ def _inputs_hash(
     profiles_dir: str | None,
     deferral: list[str],
 ) -> str:
-    """Hash of what `dbt compile` reads: project files (path, mtime, size), target, vars, profiles, deferral
+    """Hash of the dbt-virtual version and of what `dbt compile` reads: project files (path, mtime, size), target, vars, profiles, deferral
     options and their state manifests, DBT_* env."""
     h = hashlib.sha256()
-    h.update(json.dumps([target, user_vars, deferral], sort_keys=True, default=str).encode("utf-8"))
+    h.update(json.dumps([__version__, target, user_vars, deferral], sort_keys=True, default=str).encode("utf-8"))
     for flag, env_name in (("--state", "STATE"), ("--defer-state", "DEFER_STATE")):
         state = _option_value(deferral, (flag,)) or _dbt_option_env(env_name)
         state_manifest = project_dir / state / "manifest.json" if state else None
@@ -746,6 +748,12 @@ def cmd_plan(ns: argparse.Namespace) -> int:
         except ValueError as exc:
             raise SystemExit(f"dbt-virtual: {exc}") from exc
         return 0
+    package_vars = _effective_package_vars(project_dir, _user_vars(ns))
+    try:
+        interval_vars(package_vars)
+        kinds = fill_kinds(manifest, companion_state=package_vars.get("companion_state"))
+    except IntervalConfigError as exc:
+        raise SystemExit(f"dbt-virtual: {exc}") from exc
     fps = _fingerprints(manifest, ns)
     out_file = project_dir / ".dbt_virtual" / "fingerprints.json"
     if ns.print_fps:
@@ -755,12 +763,12 @@ def cmd_plan(ns: argparse.Namespace) -> int:
 
     fps, actions = _plan(ns, project_dir, manifest, fps, _build_window(ns, project_dir))
     write_fingerprints_file(fps, out_file)
-    try:
-        kinds = fill_kinds(manifest, companion_state=_package_vars(project_dir).get("companion_state"))
-    except IntervalConfigError as exc:
-        raise SystemExit(f"dbt-virtual: {exc}") from exc
-
-    no_effect = {uid for uid, kind in kinds.items() if kind == INTERVAL and below_unmanaged(manifest, uid)}
+    # Nothing here knows which days a model that is not virtual holds, so `interval` has no effect below one.
+    not_virtual = _not_virtual(manifest, fps)
+    no_effect: dict[str, str] = {}
+    for uid, kind in kinds.items():
+        if kind == INTERVAL and (above := _ancestors(manifest, uid) & not_virtual):
+            no_effect[uid] = manifest["nodes"][min(above)]["name"]
 
     counts: dict[str, int] = {}
     for act in actions.values():
@@ -778,7 +786,7 @@ def cmd_plan(ns: argparse.Namespace) -> int:
                 "reason": actions[uid].reason,
                 "base_fingerprint": actions[uid].base_fingerprint,
                 "fill_kind": kinds.get(uid),
-                "interval_has_no_effect": uid in no_effect,
+                "interval_no_effect_below": no_effect.get(uid),
             }
             for uid, fp in fps.items()
         ],
@@ -795,7 +803,7 @@ def cmd_plan(ns: argparse.Namespace) -> int:
                 f"  - [{act.action:<16}] {fp.name:<32} [{fp.materialized:<14}] "
                 f"fp={fp.fingerprint} -> {fp.physical_identifier} (upstreams={upstreams})"
                 + (f" fill={kinds[uid]}" if uid in kinds else "")
-                + (" (no effect: a model above it is not virtual)" if uid in no_effect else "")
+                + (f" (no effect: below {no_effect[uid]}, which is not virtual)" if uid in no_effect else "")
             )
     return 0
 
@@ -936,11 +944,16 @@ def _run_build(
     build_args: list[str], project_dir: Path, *, target: str, env: str, dbt_vars: dict[str, object]
 ) -> int:
     """Run `dbt build`; release its leases when dbt stops before on-run-end. That is exit code 2: an error
-    raised by a macro in on-run-start. With 1 (a failed model, or a failed SQL hook) on-run-end did run."""
-    rc = _run_dbt(build_args, project_dir)
-    if rc == 2:
-        _release_build_leases(target, project_dir, env=env, dbt_vars=dbt_vars)
-    return rc
+    raised by a macro in on-run-start. With 1 (a failed model, or a failed SQL hook) on-run-end did run.
+    `DBT_VIRTUAL_RUN_ID` names the owner of its run leases, so the release cannot touch another run's."""
+    os.environ["DBT_VIRTUAL_RUN_ID"] = uuid.uuid4().hex
+    try:
+        rc = _run_dbt(build_args, project_dir)
+        if rc == 2:
+            _release_build_leases(target, project_dir, env=env, dbt_vars=dbt_vars)
+        return rc
+    finally:
+        del os.environ["DBT_VIRTUAL_RUN_ID"]
 
 
 def _selected_model_names(
@@ -1059,6 +1072,7 @@ def cmd_run(ns: argparse.Namespace) -> int:
         **_user_vars(ns),
         "_dbt_virtual_fps": by_name,
         "_dbt_virtual_env": ns.env,
+        "_dbt_virtual_retry": [],  # as in `build`: `dbt retry` has to lease the `interval` tables again
     }
     if ns.start:
         dbt_vars["_dbt_virtual_start"] = ns.start
@@ -1069,7 +1083,6 @@ def cmd_run(ns: argparse.Namespace) -> int:
     # base environment, as in `build`.
     if any(fp.materialized == "incremental" for fp in changed) and not ns.full_refresh:
         dbt_vars["_dbt_virtual_seeded"] = []
-        dbt_vars["_dbt_virtual_retry"] = []
 
     build_args = [
         "build",
