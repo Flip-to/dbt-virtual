@@ -101,7 +101,7 @@ def test_promote_audits_by_default_when_base_environment_is_jinja(tmp_path) -> N
     # Before the fix the Jinja value was read as the default `prod`, never equal to `--to`, so the
     # audit was off and r2 was promoted.
     assert proj.cli(*PROMOTE, "--release", "r2") != 0
-    assert proj.query("SELECT count(*) FROM analytics.m") == [(1,)]
+    assert proj.query("SELECT count(*) FROM analytics_staging_shared_with_prod.m") == [(1,)]
 
 
 SOURCES = """version: 2
