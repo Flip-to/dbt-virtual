@@ -7,14 +7,15 @@
   - `partition_coverage_sql` BigQuery partition comparison used by `virtual_audit`.
 -#}
 
-{% macro build_partial_reasons() -%}
-  {#- Why this dbt invocation builds only part of the data. Empty list = a full build. -#}
+{% macro build_partial_reasons(ignore=[]) -%}
+  {#- Why this dbt invocation builds only part of the data. Empty list = a full build. `ignore`: var names that do
+      not count. -#}
   {%- set cfg = dbt_virtual.get_config() -%}
   {%- set reasons = [] -%}
   {%- if flags is defined and flags.EMPTY -%}
     {%- do reasons.append('dbt --empty') -%}
   {%- endif -%}
-  {%- for var_name in (cfg.get('partial_build_vars') or []) -%}
+  {%- for var_name in (cfg.get('partial_build_vars') or []) if var_name not in ignore -%}
     {%- set var_value = var(var_name, none) -%}
     {%- if var_value is not none and var_value != '' -%}
       {%- do reasons.append("var '" ~ var_name ~ "' is set") -%}
