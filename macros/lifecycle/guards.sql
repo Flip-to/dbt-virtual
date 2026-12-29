@@ -43,7 +43,7 @@
   {#-
     Names of the `--vars` whose value holds a date: the package cannot know which vars are windows, so any date
     counts unless the var is listed in `complete_build_vars`. The `_dbt_virtual_*` vars are the package's own
-    (a release id can look like a date). dbt's `--event-time-start` / `--event-time-end` count too.
+    (a release id can look like a date). dbt's `--event-time-start` / `--event-time-end` and `--sample` count too.
     DECISION(dates_in_vars_make_new_objects_partial).
   -#}
   {%- set found = [] -%}
@@ -51,6 +51,9 @@
   {#- Not in the Jinja `flags` (dbt-core 1.12). -#}
   {%- if args.get('event_time_start') or args.get('event_time_end') -%}
     {%- do found.append('--event-time-start / --event-time-end') -%}
+  {%- endif -%}
+  {%- if args.get('sample') -%}
+    {%- do found.append('--sample') -%}
   {%- endif -%}
   {%- set given = args.get('vars') -%}
   {%- if given is string -%}
@@ -96,6 +99,24 @@
       "UPDATE " ~ dbt_virtual.registry_relation(phys_schema, registry_table) ~ " SET build_quality = 'partial'"
       ~ " WHERE resource_type = 'model' AND physical_identifier = " ~ dbt_virtual.sql_string_literal(phys_schema ~ '.' ~ table)
     ) -%}
+  {%- endfor -%}
+{%- endmacro %}
+
+
+{% macro mark_gone_tables_partial(nodes) -%}
+  {#- `mark_table_partial` for a `--full-refresh`, which seeds nothing: every registered table of `nodes` that is gone. -#}
+  {%- set registered = {} -%}
+  {%- for node in nodes -%}
+    {%- set phys_schema = dbt_virtual.physical_schema_for_node(node) -%}
+    {%- if phys_schema not in registered -%}
+      {%- do dbt_virtual.ensure_registry(dbt_virtual.node_location(node)) -%}
+      {%- do registered.update({phys_schema: dbt_virtual.physical_table_quality(phys_schema)}) -%}
+    {%- endif -%}
+    {%- set table_rel = dbt_virtual.incremental_table_relation(node, phys_schema) -%}
+    {%- if registered[phys_schema].get(table_rel.identifier, 'partial') != 'partial'
+          and dbt_virtual.find_physical_table(table_rel, true) is none -%}
+      {%- do dbt_virtual.mark_table_partial(phys_schema, table_rel.identifier) -%}
+    {%- endif -%}
   {%- endfor -%}
 {%- endmacro %}
 

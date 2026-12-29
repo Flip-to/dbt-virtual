@@ -68,6 +68,10 @@ costs a rebuild or one line of config.
 - Still not seen: windows given as numbers, environment variables or `dbt_project.yml` vars.
 - A table recorded as complete, overwritten over a window by a build that stops before it registers, stays recorded
   as complete (`docs/tech_debt/partial_run_can_overwrite_a_full_table.md`).
+- Two cases stay `partial` although the table is complete, so a promotion is refused and nothing wrong is promoted.
+  A full rebuild registers only the environment that ran it: older releases of a table that was gone, and the
+  pointers of other environments, stay `partial` until they are built again. And a `dbt retry` that completes a
+  microbatch model of a run without a window registers `partial`; `--full-refresh` makes it `full`.
 
 ## Who
 
