@@ -615,3 +615,63 @@ def test_plan_checks_an_interval_declaration_of_a_partitioned_model(
             assert "fill=interval" in capfd.readouterr().out
     finally:
         p.drop_everything()
+
+
+def test_an_interval_table_has_one_writer(tmp_path: Path, capfd: pytest.CaptureFixture) -> None:
+    events = (
+        "{{ config(materialized='incremental', incremental_strategy='insert_overwrite',\n"
+        "    partition_by={'field': 'day', 'data_type': 'date'}, pre_hook=['{{ dbt_virtual.check_run_lease() }}'],\n"
+        "    meta={'dbt_virtual': {'interval': {'column': 'day', 'start': '2026-01-01'}}}) }}\n"
+        "select date '2026-01-09' as day, 1 as id\n"
+    )
+    p = BqProject(tmp_path, {"events": events})
+    locks = f"`{PROJECT}.{p.physical}._locks`"
+    leases = f"select owner from {locks} where environment like 'table:%'"
+    promote = ("promote", "--from", "staging", "--to", "prod", "--release", "r1", "--skip-fingerprint-check")
+    try:
+        assert p.cli("build", "--env", "staging", "--release", "r1") == 0
+        assert p.query(leases) == []
+        table = p.query(
+            f"select physical_identifier from `{PROJECT}.{p.physical}._environments` where environment = 'staging'"
+        )[0][0].split(".")[-1].strip("`")
+        p.query(
+            f"insert into {locks} (environment, owner, acquired_at, expires_at) values ('table:{table}', "
+            "'run:prod:other', current_timestamp(), timestamp_add(current_timestamp(), interval 1 hour))"
+        )
+        for args in (("build", "--env", "staging", "--full-refresh"), promote):
+            capfd.readouterr()
+            assert p.cli(*args) != 0
+            assert "holds the same physical table" in capfd.readouterr().out
+            assert p.query(leases) == [("run:prod:other",)]
+        p.query(f"delete from {locks} where true")
+        assert p.cli(*promote) == 0
+        assert p.query(leases) == []
+
+        # An earlier run of the same environment is taken over.
+        p.query(
+            f"insert into {locks} (environment, owner, acquired_at, expires_at) values ('table:{table}', "
+            "'run:staging:cancelled', current_timestamp(), timestamp_add(current_timestamp(), interval 1 hour))"
+        )
+        assert p.cli("build", "--env", "staging", "--full-refresh") == 0
+        assert p.query(leases) == []
+
+        # A lease about to end is renewed.
+        check = "pre_hook=['{{ dbt_virtual.check_run_lease() }}']"
+        only = "where environment like \\'table:%\\'"
+        age = f"update {locks} set expires_at = timestamp_add(current_timestamp(), interval 5 minute) {only}"
+        seen = f"create or replace table `{PROJECT}.{p.physical}.seen` as select owner, expires_at > timestamp_add(current_timestamp(), interval 1 hour) as fresh from {locks} {only}"
+        hooked = events.replace(check, f"pre_hook=['{age}', '{{{{ dbt_virtual.check_run_lease() }}}}', '{seen}']")
+        p.write_models({"events": hooked})
+        assert p.cli("build", "--env", "staging", "--full-refresh") == 0
+        ((owner, fresh),) = p.query(f"select owner, fresh from `{PROJECT}.{p.physical}.seen`")
+        assert owner.startswith("run:staging:") and fresh
+        assert p.query(leases) == []
+
+        # A run whose lease was taken does not write.
+        steal = f"update {locks} set owner = \\'run:staging:newer\\' {only}"
+        p.write_models({"events": events.replace(check, f"pre_hook=['{steal}', '{{{{ dbt_virtual.check_run_lease() }}}}']")})
+        capfd.readouterr()
+        assert p.cli("build", "--env", "staging", "--full-refresh") != 0
+        assert "lost the lease" in capfd.readouterr().out
+    finally:
+        p.drop_everything()

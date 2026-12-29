@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import ClassVar
@@ -943,11 +944,16 @@ def _run_build(
     build_args: list[str], project_dir: Path, *, target: str, env: str, dbt_vars: dict[str, object]
 ) -> int:
     """Run `dbt build`; release its leases when dbt stops before on-run-end. That is exit code 2: an error
-    raised by a macro in on-run-start. With 1 (a failed model, or a failed SQL hook) on-run-end did run."""
-    rc = _run_dbt(build_args, project_dir)
-    if rc == 2:
-        _release_build_leases(target, project_dir, env=env, dbt_vars=dbt_vars)
-    return rc
+    raised by a macro in on-run-start. With 1 (a failed model, or a failed SQL hook) on-run-end did run.
+    `DBT_VIRTUAL_RUN_ID` names the owner of its run leases, so the release cannot touch another run's."""
+    os.environ["DBT_VIRTUAL_RUN_ID"] = uuid.uuid4().hex
+    try:
+        rc = _run_dbt(build_args, project_dir)
+        if rc == 2:
+            _release_build_leases(target, project_dir, env=env, dbt_vars=dbt_vars)
+        return rc
+    finally:
+        del os.environ["DBT_VIRTUAL_RUN_ID"]
 
 
 def _selected_model_names(
@@ -1066,6 +1072,7 @@ def cmd_run(ns: argparse.Namespace) -> int:
         **_user_vars(ns),
         "_dbt_virtual_fps": by_name,
         "_dbt_virtual_env": ns.env,
+        "_dbt_virtual_retry": [],  # as in `build`: `dbt retry` has to lease the `interval` tables again
     }
     if ns.start:
         dbt_vars["_dbt_virtual_start"] = ns.start
@@ -1078,7 +1085,6 @@ def cmd_run(ns: argparse.Namespace) -> int:
     seeds = any(fp.materialized == "incremental" for fp in changed) and not ns.full_refresh
     if seeds or (_user_vars(ns) and any(fp.materialized == "incremental" for fp in candidates)):
         dbt_vars["_dbt_virtual_seeded"] = []
-        dbt_vars["_dbt_virtual_retry"] = []
 
     build_args = [
         "build",

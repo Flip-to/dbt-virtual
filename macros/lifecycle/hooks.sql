@@ -243,6 +243,9 @@
   {%- if model_names is none and flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry'] -%}
     {{ return('') }}
   {%- endif -%}
+  {%- if model_names is none -%}
+    {%- do dbt_virtual.acquire_run_leases() -%}
+  {%- endif -%}
   {#- `_dbt_virtual_seeded`: models an earlier pass of this build leased and seeded (or left for dbt to build
       in full). The hook runs twice in a CLI build of a project that lists it. A second look would take a fresh clone for the leftover of a failed run. -#}
   {%- set handled = var('_dbt_virtual_seeded', none) -%}
@@ -274,6 +277,7 @@
         {%- endif -%}
       {%- endfor -%}
       {%- if (full_builds | length) > 0 -%}
+        {%- do dbt_virtual.release_build_leases(candidates) -%}
         {%- do dbt_virtual.raise_companion_full_build(full_builds, env_name) -%}
       {%- endif -%}
     {%- endif -%}
@@ -285,6 +289,8 @@
   {#- One registry per location: the base tables and the registered tables of a node are read
       from the registry of its own location. -#}
   {%- set has_window = dbt_virtual.build_has_window() -%}
+  {#- `acquire_run_leases()` above leased the `interval` tables. A run-operation (`model_names`) has no such lease. -#}
+  {%- set run_leased = model_names is none and dbt_virtual.build_lease_minutes() > 0 -%}
   {%- set seed_info = {} -%}
   {%- set to_lease = {} -%}
   {%- for node in candidates -%}
@@ -299,8 +305,9 @@
       {%- do to_lease.update({phys_schema: []}) -%}
     {%- endif -%}
     {%- set identifier = dbt_virtual.node_attr(node, 'alias', dbt_virtual.node_attr(node, 'name', '')) -%}
-    {%- if identifier not in seed_info[phys_schema]['registered']
-          or (not has_window and seed_info[phys_schema]['registered'][identifier] == 'partial') -%}
+    {%- if (identifier not in seed_info[phys_schema]['registered']
+            or (not has_window and seed_info[phys_schema]['registered'][identifier] == 'partial'))
+          and not (run_leased and dbt_virtual.declares_interval(node)) -%}
       {%- do to_lease[phys_schema].append(identifier) -%}
     {%- endif -%}
   {%- endfor -%}
@@ -310,7 +317,8 @@
   {%- set leased = [] -%}
   {%- for phys_schema, identifiers in to_lease.items() -%}
     {%- if (identifiers | length) > 0 and dbt_virtual.build_lease_minutes() > 0 -%}
-      {%- do dbt_virtual.acquire_build_leases(phys_schema, identifiers, leased) -%}
+      {#- A conflict also gives back the run leases taken above, in every schema. -#}
+      {%- do dbt_virtual.acquire_build_leases(phys_schema, identifiers, seed_info.keys() | list) -%}
       {%- do leased.append(phys_schema) -%}
       {%- do seed_info[phys_schema].update({'registered': dbt_virtual.physical_table_quality(phys_schema)}) -%}
     {%- endif -%}
@@ -331,7 +339,7 @@
       {%- endif -%}
     {%- endfor -%}
     {%- if (partial_models | length) > 0 -%}
-      {%- do dbt_virtual.release_leases_in(leased) -%}
+      {%- do dbt_virtual.release_build_leases(candidates) -%}
       {{ exceptions.raise_compiler_error(
         "dbt-virtual: the table(s) of " ~ (partial_models | sort | join(', ')) ~ " were built partially and this run has no "
         ~ "window. Nothing was dropped or added. To rebuild them in full, run again with `--full-refresh --select "
@@ -435,7 +443,7 @@
     {%- do dbt_virtual.note_created_tables(phys_schema, tables) -%}
   {%- endfor -%}
   {%- if (full_builds | length) > 0 -%}
-    {%- do dbt_virtual.release_leases_in(leased) -%}
+    {%- do dbt_virtual.release_build_leases(candidates) -%}
     {%- do dbt_virtual.raise_companion_full_build(full_builds, env_name) -%}
   {%- endif -%}
   {%- if handled is not none -%}
@@ -546,6 +554,11 @@
 
   {%- if not batched -%}
     {%- do dbt_virtual.ensure_registry(node_loc) -%}
+    {#- `flush_registry` checks this in batch mode. Only incrementals are leased. -#}
+    {%- if mat == 'incremental' and dbt_virtual.interval_tables_lost_by_this_run([model]) | length > 0 -%}
+      {{ exceptions.raise_compiler_error(
+        "dbt-virtual: a newer run took over the table of " ~ model.name ~ " after this run wrote it. It was not registered by this run.") }}
+    {%- endif -%}
   {%- endif -%}
 
   {%- set existing_env_rel = adapter.get_relation(database=this.database, schema=env_schema, identifier=model.name) -%}

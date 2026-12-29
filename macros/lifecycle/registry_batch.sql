@@ -249,15 +249,41 @@
 
 {% macro flush_registry(results=none) -%}
   {#- `on-run-end` hook: registers what this run built, then releases its table leases (in this order: a
-      build waiting for a lease must find the registry rows). -#}
+      build waiting for a lease must find the registry rows). A second call in one run (a project that also lists
+      it) finds everything done. -#}
   {%- if execute and results is not none
         and (flags.WHICH is not defined or flags.WHICH in ['run', 'build', 'retry'])
-        and dbt_virtual.get_config().get('enabled', true) -%}
+        and dbt_virtual.get_config().get('enabled', true)
+        and not dbt_virtual.this_run().get('flushed') -%}
     {%- set incrementals = dbt_virtual.selected_virtual_incrementals() -%}
     {%- do dbt_virtual.leave_vars_for_retry(incrementals, results) -%}
-    {%- do dbt_virtual.flush_registry_rows(results) -%}
-    {%- do dbt_virtual.drop_unfinished_tables(incrementals, results) -%}
+    {#- DECISION(run_leases_for_interval_tables): a table whose lease a newer run took belongs to that run. -#}
+    {%- set lost = dbt_virtual.interval_tables_lost_by_this_run(incrementals) -%}
+    {%- set mine = [] -%}
+    {%- for node in incrementals if dbt_virtual.node_attr(node, 'alias', '') not in lost -%}
+      {%- do mine.append(node) -%}
+    {%- endfor -%}
+    {%- set own_results = [] -%}
+    {%- set taken = [] -%}
+    {%- for r in results -%}
+      {%- if (lost | length) > 0 and dbt_virtual.node_attr(r.node, 'alias', '') in lost -%}
+        {%- if (r.status | string | lower).split('.')[-1] == 'success' -%}
+          {%- do taken.append(dbt_virtual.node_attr(r.node, 'name', '')) -%}
+        {%- endif -%}
+      {%- else -%}
+        {%- do own_results.append(r) -%}
+      {%- endif -%}
+    {%- endfor -%}
+    {%- do dbt_virtual.flush_registry_rows(own_results, complete=(lost | length) == 0) -%}
+    {%- do dbt_virtual.drop_unfinished_tables(mine, results) -%}
     {%- do dbt_virtual.release_build_leases(incrementals) -%}
+    {%- do dbt_virtual.this_run().update({'flushed': true}) -%}
+    {%- if (taken | length) > 0 -%}
+      {#- dbt would report success, and the CLI would seal the release. -#}
+      {{ exceptions.raise_compiler_error(
+        "dbt-virtual: a newer run took over the table(s) of " ~ (taken | sort | join(', ')) ~ " after this run wrote them. "
+        ~ "They were not registered by this run.") }}
+    {%- endif -%}
   {%- endif -%}
   {{ return('') }}
 {%- endmacro %}
@@ -286,12 +312,12 @@
 {%- endmacro %}
 
 
-{% macro flush_registry_rows(results=none) -%}
+{% macro flush_registry_rows(results=none, complete=true) -%}
   {#-
     Body of `flush_registry`: writes the registry rows of every virtual node that built successfully in ONE `_environments`
     MERGE and one INSERT each for `_releases` and `_intervals`, instead of DML per model post-hook.
     Then, when `dbt-virtual build` asked for it (`_dbt_virtual_snapshot`) and nothing failed, completes
-    the release with the objects this run did not build (`virtual_snapshot_release`).
+    the release with the objects this run did not build (`virtual_snapshot_release`); never with `complete=false`.
     When `registry_write_mode` is `per_model` it only repairs companion state.
   -#}
   {#- Companion state is repaired in both registry write modes. -#}
@@ -309,7 +335,7 @@
     {%- do dbt_virtual.write_registry_rows(rows, env_name, release_id, var('_dbt_virtual_start', ''), var('_dbt_virtual_end', '')) -%}
   {%- endif -%}
 
-  {%- if var('_dbt_virtual_snapshot', false) and release_id != '' -%}
+  {%- if var('_dbt_virtual_snapshot', false) and release_id != '' and complete -%}
     {%- set failed = [] -%}
     {%- for r in results -%}
       {%- set status = (r.status | string | lower) -%}
@@ -337,6 +363,7 @@
   {%- if not execute or (flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry']) -%}
     {{ return('') }}
   {%- endif -%}
+  {%- do dbt_virtual.acquire_run_leases() -%}
   {#- Seeding first, for every selected incremental and not only the planned ones: it stops the run when another build holds a table, before any view is re-pointed. -#}
   {%- if var('_dbt_virtual_seeded', none) is not none -%}
     {%- do dbt_virtual.seed_incremental_clones() -%}
