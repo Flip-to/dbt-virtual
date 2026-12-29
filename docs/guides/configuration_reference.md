@@ -243,6 +243,23 @@ The same layout, run on DuckDB, is covered by `tests/test_dbt_duckdb_multi_schem
 
 ---
 
+### `meta.dbt_virtual.interval` (model config)
+- **Type**: `{column, start, lookback}`
+- **Default**: unset
+- **What it does**:
+  Declares that an incremental model replaces whole days of `column` and can be completed day by day ([interval tracking spec](../specs/20261229_interval_tracking.md)). Today it changes nothing but the fill kind `plan` shows: `interval` (declared), `rebuild` (`table` models) or `preview_only` (every other incremental model). By declaring it you state that the model replaces whole days, that the start and end it is given alone decide which days it writes, and that it does not read its own table. `plan` refuses the declaration when it can see that it does not hold: a strategy other than `insert_overwrite` (partitioned by day on `column`) or `delete+insert` (with `column` as the only `unique_key`), `this` in the model or its hooks, `partition_expiration_days`, or companion state. It does not look inside the macros the model calls. Set it in a `.yml` file: in `config()` it is part of the raw SQL, so adding it renames the table.
+
+```yaml
+models:
+  - name: daily_events
+    config:
+      meta:
+        dbt_virtual:
+          interval: {column: event_date, start: "2024-01-01", lookback: 3}
+```
+
+---
+
 ### `coverage_ignore_before`
 - **Type**: date string (e.g. `"2026-01-01"`)
 - **Default**: unset
