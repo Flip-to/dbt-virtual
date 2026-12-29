@@ -128,8 +128,9 @@ def test_passthrough_compiles_with_the_deferral_options_of_the_command(
     with pytest.raises(SystemExit):  # without deferral there is no parent to read
         _passthrough(proj, *run)
     capfd.readouterr()
-    assert _passthrough(proj, *run, *state) == 0
-    assert "compiled and fingerprinted" in capfd.readouterr().err
+    assert _passthrough(proj, *run, *state, "--favor-state") == 0
+    err = capfd.readouterr().err
+    assert "compiled and fingerprinted" in err and "WARNING --favor-state" in err
     assert proj.query("SELECT x FROM analytics_staging.down") == [(1,)]
 
     # `dbt-virtual build` gives the model the same fingerprint, so it reuses that table.
@@ -149,16 +150,20 @@ def test_the_fingerprint_cache_depends_on_the_deferral_and_the_state_manifest(tm
     project, state = tmp_path / "project", tmp_path / "state"
     project.mkdir()
     state.mkdir()
-    monkeypatch.delenv("DBT_STATE", raising=False)
+    names = ("DBT_STATE", "DBT_ENGINE_STATE", "DBT_DEFER_STATE", "DBT_ENGINE_DEFER_STATE")
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
 
     def key(*args: str) -> str:
         return _inputs_hash(project, "staging", {}, None, _deferral_args(list(args)))
 
     def keys() -> list[str]:
-        flags = [key("--defer", "--state", str(state)), key("--defer", "--defer-state", str(state))]
-        with monkeypatch.context() as m:
-            m.setenv("DBT_STATE", str(state))
-            return [*flags, key("--defer")]
+        out = [key("--defer", "--state", str(state)), key("--defer", "--defer-state", str(state))]
+        for name in names:
+            with monkeypatch.context() as m:
+                m.setenv(name, str(state))
+                out.append(key("--defer"))
+        return out
 
     (state / "manifest.json").write_text("{}", encoding="utf-8")
     before = keys()
@@ -170,6 +175,8 @@ def test_the_fingerprint_cache_depends_on_the_deferral_and_the_state_manifest(tm
 
 def test_a_yaml_date_reaches_dbt_as_text() -> None:
     assert _user_vars(argparse.Namespace(vars="{start_date: 2026-01-01}")) == {"start_date": "2026-01-01"}
+    nested = _user_vars(argparse.Namespace(vars="{budget: {2026-01-01: 5}, n: 3}"))
+    assert nested == {"budget": {"2026-01-01": 5}, "n": 3}
 
 
 @pytest.mark.parametrize("raw", ["{enable_hooks: false}", '{"enable_hooks": false}', "enable_hooks: false"])
