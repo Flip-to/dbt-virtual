@@ -351,6 +351,7 @@
     {%- do payload['existing_physical_tables'].extend(part['existing_physical_tables']) -%}
     {%- do payload['registered_physical_tables'].extend(part['registered_physical_tables']) -%}
     {%- do payload['physical_schemas'].extend(part['physical_schemas']) -%}
+    {%- do payload['partial_objects'].extend(part['partial_objects']) -%}
     {%- if 'partial_physical_tables' in part -%}
       {%- do payload['partial_physical_tables'].extend(part['partial_physical_tables']) -%}
     {%- endif -%}
@@ -430,7 +431,19 @@
       {%- endfor -%}
     {%- endif -%}
   {%- endif -%}
+  {#- Views and routines built over a window: the planner deploys them again in a run without one. -#}
+  {%- set partial_objects = [] -%}
+  {%- if registry_exists -%}
+    {%- set object_rows = run_query(
+      "SELECT model_name FROM " ~ dbt_virtual.registry_relation(phys_schema, '_environments')
+      ~ " WHERE environment = '" ~ env ~ "' AND resource_type <> 'model' AND build_quality = 'partial'"
+    ) -%}
+    {%- for r in (object_rows.rows if object_rows else []) -%}
+      {%- do partial_objects.append(r[0]) -%}
+    {%- endfor -%}
+  {%- endif -%}
   {%- set payload = {
+    'partial_objects': partial_objects,
     'base_physical_tables': base_tables,
     'partial_physical_tables': partial_tables | sort,
     'registered_physical_tables': registered_tables | unique | list | sort,
