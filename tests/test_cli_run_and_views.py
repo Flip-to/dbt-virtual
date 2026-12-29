@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from dbt_virtual.cli import main
 from dbt_virtual.fingerprint import compute_manifest_fingerprints
 from dbt_virtual.planner import classify_plan_actions, compute_dbt_select_for_build
@@ -108,6 +110,19 @@ def test_run_refuses_a_changed_fingerprint_unless_allowed(tmp_path: Path, capsys
     # The build's on-run-start hook leases and seeds the changed incremental when this var is set.
     assert [c[0] for c in recorded] == ["build"]
     assert json.loads(recorded[0][recorded[0].index("--vars") + 1])["_dbt_virtual_seeded"] == []
+
+
+@pytest.mark.parametrize("extra", [(), ("--full-refresh",)])
+def test_run_with_vars_turns_on_the_packages_hook(tmp_path: Path, extra: tuple[str, ...]) -> None:
+    """The hook marks a table that is gone `partial` when the vars hold a date; without it the row would stay `full`."""
+    manifest = _manifest()
+    _project(tmp_path, manifest)
+    state = _state(tmp_path, compute_manifest_fingerprints(manifest))
+    for given, seeds in (((), False), (("--vars", '{"from_day": "2026-01-08"}'), True)):
+        rc, recorded = _run(tmp_path, "--env", "prod", "--state-file", str(state), *given, *extra)
+        assert rc == 0
+        run_vars = json.loads(recorded[0][recorded[0].index("--vars") + 1])
+        assert ("_dbt_virtual_seeded" in run_vars) is seeds
 
 
 def test_run_without_state_file_asks_the_warehouse_and_honours_select(tmp_path: Path) -> None:

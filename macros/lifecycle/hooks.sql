@@ -268,6 +268,7 @@
   {%- set env_name = dbt_virtual.get_current_env() -%}
   {%- set tracked = dbt_virtual.companion_entries() | length > 0 -%}
   {%- set full_builds = [] -%}
+  {%- set loads_part = (dbt_virtual.build_partial_reasons() | length) > 0 or (dbt_virtual.date_window_vars() | length) > 0 -%}
   {%- if flags.FULL_REFRESH -%}
     {#- `--full-refresh` rebuilds every selected incremental from scratch (unless the model sets
         `full_refresh: false`): nothing is seeded, but companion state must still be checked. -#}
@@ -283,6 +284,9 @@
         {%- do dbt_virtual.release_build_leases(candidates) -%}
         {%- do dbt_virtual.raise_companion_full_build(full_builds, env_name) -%}
       {%- endif -%}
+    {%- endif -%}
+    {%- if loads_part -%}
+      {%- do dbt_virtual.mark_gone_tables_partial(candidates) -%}
     {%- endif -%}
     {{ return('') }}
   {%- endif -%}
@@ -348,7 +352,6 @@
     {%- endif -%}
   {%- endif -%}
 
-  {%- set loads_part = (dbt_virtual.build_partial_reasons() | length) > 0 or (dbt_virtual.date_window_vars() | length) > 0 -%}
   {%- set created = {} -%}
   {%- for node in candidates -%}
     {%- set phys_schema = dbt_virtual.physical_schema_for_node(node) -%}
@@ -557,6 +560,11 @@
 
   {%- if not batched -%}
     {%- do dbt_virtual.ensure_registry(node_loc) -%}
+    {#- `flush_registry` checks this in batch mode. Only incrementals are leased. -#}
+    {%- if mat == 'incremental' and dbt_virtual.interval_tables_lost_by_this_run([model]) | length > 0 -%}
+      {{ exceptions.raise_compiler_error(
+        "dbt-virtual: a newer run took over the table of " ~ model.name ~ " after this run wrote it. It was not registered by this run.") }}
+    {%- endif -%}
   {%- endif -%}
 
   {%- set existing_env_rel = adapter.get_relation(database=this.database, schema=env_schema, identifier=model.name) -%}
