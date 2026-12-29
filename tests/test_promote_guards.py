@@ -342,6 +342,7 @@ def test_promote_audit_runs_the_coverage_check() -> None:
     harness = _harness()
     harness.query_responses.extend(
         [
+            FakeResult(_release_rows()),
             FakeResult([("events", "analytics_physical.events__fp2")]),
             FakeResult([("events", "analytics_physical.events__fp1")]),
             FakeResult([(100,)]),
