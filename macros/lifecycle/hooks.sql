@@ -361,7 +361,8 @@
         incremental table nor drops it: it stops, and `--full-refresh` rebuilds it. `full_refresh: false` and
         companion state keep appending. A partial table that is gone is simply built again. -#}
     {%- if seed_info[phys_schema]['quality'].get(target_rel.identifier) == 'partial' and not tracked
-          and dbt_virtual.node_attr(node_cfg, 'full_refresh', none) != false and dbt_virtual.appends_to_table(node) -%}
+          and dbt_virtual.node_attr(node_cfg, 'full_refresh', none) != false and dbt_virtual.appends_to_table(node)
+          and not dbt_virtual.tracks_table(node) -%}
       {%- if existing_target is not none -%}
         {%- do partial_tables.append(node_name) -%}
       {%- else -%}

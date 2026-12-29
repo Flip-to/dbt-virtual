@@ -704,6 +704,24 @@
       {%- do dbt_virtual.acquire_build_leases(phys_schema, interval_tables, [], dbt_virtual.promote_lease_owner(to_env, owner)) -%}
     {%- endif -%}
   {%- endif -%}
+  {#- A tracked `interval` table is judged by its days, not by `build_quality`
+      (DECISION(promote_refuses_missing_days)). -#}
+  {%- set days = dbt_virtual.promotion_days(release_rows, to_env, phys_schema, src_schema if cross else phys_schema, src_db if cross else none) -%}
+  {%- if days['problems'] -%}
+    {{ dbt_virtual.fail_releasing_lock(lock, to_env, owner, lock_location, "dbt-virtual promote refused (nothing was changed): "
+      ~ (days['problems'] | join(' | ')) ~ ". Build the missing days in " ~ from_env ~ " and promote again.") }}
+  {%- endif -%}
+  {%- if days['tracked'] -%}
+    {%- set judged = [] -%}
+    {%- for row in release_rows -%}
+      {%- set values = row.values() | list if row.values is defined else row | list -%}
+      {%- if values[0] in days['tracked'] -%}
+        {%- set values = values[:7] + ['full'] + values[8:] -%}
+      {%- endif -%}
+      {%- do judged.append(values) -%}
+    {%- endfor -%}
+    {%- set release_rows = judged -%}
+  {%- endif -%}
   {#- Nothing left to deploy is not an unsealed or stale release. -#}
   {%- set guard_problems = dbt_virtual.promotion_guard_problems(
     release_rows, to_env, release_id, expected_fps_json, allow_unsealed, require_sealed, 7, 8 if release_id != '' else none
@@ -799,6 +817,9 @@
         {%- set phys_rel = api.Relation.create(database=dbt_virtual.active_database(), schema=phys_schema, identifier=phys_table, type='table') -%}
         {%- if cross -%}
           {%- do dbt_virtual.clone_into_location(src_db, src_schema, phys_rel) -%}
+          {%- if dbt_virtual.interval_var_names() is not none -%}
+            {%- do dbt_virtual.copy_intervals(phys_schema, phys_ident, target_phys_ident, src_schema, src_db) -%}
+          {%- endif -%}
         {%- endif -%}
 
         {{ log("dbt-virtual promote [" ~ to_env ~ "]: " ~ view_rel ~ " -> " ~ phys_rel, info=True) }}
