@@ -544,3 +544,44 @@ def test_two_overlapping_builds_never_drop_each_others_table(tmp_path: Path) -> 
         assert p.query(f"select environment from `{PROJECT}.{p.physical}._locks`") == []
     finally:
         p.drop_everything()
+
+
+def test_dates_in_vars_keep_a_windowed_build_out_of_prod(tmp_path: Path, capfd: pytest.CaptureFixture) -> None:
+    """No `partial_build_vars`: the date in `--vars` alone marks what the build creates, views included."""
+    events = (
+        "{{ config(materialized='incremental', unique_key='id') }}\n"
+        "select 1 as id, date '2026-01-09' as day\n"
+    )
+    recent = (
+        "{{ config(materialized='view') }}\n"
+        "select * from {{ ref('events') }} where day >= '{{ var('from_day', '2026-01-01') }}'\n"
+    )
+    p = BqProject(tmp_path, {"events": events, "recent": recent})
+    window = ("--vars", json.dumps({"from_day": "2026-01-08"}))
+    qualities = f"select model_name, build_quality from `{PROJECT}.{p.physical}._environments` where environment = "
+    try:
+        assert p.cli("build", "--env", "staging", "--release", "r1", *window) == 0
+        assert sorted(p.query(qualities + "'staging'")) == [("events", "partial"), ("recent", "partial")]
+        capfd.readouterr()
+        assert p.cli("promote", "--from", "staging", "--to", "prod", "--release", "r1", "--skip-fingerprint-check") != 0
+        assert "built partially" in capfd.readouterr().out
+
+        # `events` reads no date var, so prod shares staging's partial table: prod stops until told to rebuild it.
+        capfd.readouterr()
+        assert p.cli("build", "--env", "prod") != 0
+        assert "were built partially" in capfd.readouterr().out
+        assert p.cli("build", "--env", "prod", "--full-refresh") == 0
+        assert ("events", "full") in p.query(qualities + "'prod'")
+
+        # A complete incremental table stays complete when a later run with a date only appends to it.
+        assert p.cli("run", "--env", "prod", "--select", "events", *window) == 0
+        assert ("events", "full") in p.query(qualities + "'prod'")
+
+        # The table is gone: a run with a date creates a `partial` one, and the next loss is repaired in full.
+        table = p.query(f"select physical_identifier from `{PROJECT}.{p.physical}._environments` where model_name = 'events'")[0][0]
+        for args, quality in ((window, "partial"), ((), "full")):
+            p.query(f"drop table `{PROJECT}.{table}`")
+            assert p.cli("build", "--env", "prod", *args) == 0
+            assert ("events", quality) in p.query(qualities + "'prod'")
+    finally:
+        p.drop_everything()

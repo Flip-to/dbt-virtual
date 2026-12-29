@@ -157,6 +157,7 @@ def classify_plan_actions(
     registered_physical_tables: set[str] | None = None,
     partial_physical_tables: set[str] | None = None,
     base_physical_tables: set[str] | None = None,
+    partial_objects: set[str] | None = None,
 ) -> dict[str, NodePlanAction]:
     """Classify each virtualized node into REUSE, SEED_INCREMENTAL, FULL_BUILD, or ROUTINE_DEPLOY.
 
@@ -185,6 +186,9 @@ def classify_plan_actions(
         (`build_quality = 'partial'`). They are neither reused nor cloned as an incremental
         seed: another environment would inherit the missing data. The caller leaves out the ones that
         hold exactly the date window of this build.
+    partial_objects:
+        Views and routines of the target environment built over a window, deployed again although their
+        fingerprint did not change. The caller passes none for a build with a window.
     """
     env_map = env_state or {}
     base_map = base_env_state or {}
@@ -207,18 +211,20 @@ def classify_plan_actions(
         base_fp = base_map.get(fp_obj.name) or env_map.get(fp_obj.name)
         mat = fp_obj.materialized
 
+        active = env_map.get(fp_obj.name) == fp_obj.fingerprint
+        partial = active and fp_obj.name in (partial_objects or ())
         if mat in VIEW_TYPES:
             # A view has no physical table: it is registered with a DDL template, like a routine.
-            if not full_refresh and env_map.get(fp_obj.name) == fp_obj.fingerprint:
+            if active and not full_refresh and not partial:
                 action = "REUSE"
                 reason = "View fingerprint already active in target environment"
             else:
                 action = "VIEW_DEPLOY"
-                reason = (
-                    "View SQL or upstream changed" if base_fp else "New virtualized view"
-                )
+                reason = "View SQL or upstream changed" if base_fp else "New virtualized view"
+                if partial:
+                    reason = "View built over a date window; deployed again without one"
         elif mat in ROUTINE_TYPES:
-            if not full_refresh and env_map.get(fp_obj.name) == fp_obj.fingerprint:
+            if active and not full_refresh and not partial:
                 action = "REUSE"
                 reason = "Routine fingerprint already active in target environment"
             else:
@@ -228,6 +234,8 @@ def classify_plan_actions(
                     if base_fp
                     else "New virtualized routine"
                 )
+                if partial:
+                    reason = "Routine built over a date window; deployed again without one"
         elif not full_refresh and fp_obj.physical_identifier in phys_tables:
             action = "REUSE"
             reason = f"Physical table {fp_obj.physical_identifier} already exists in warehouse (0 compute)"

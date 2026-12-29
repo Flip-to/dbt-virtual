@@ -350,6 +350,7 @@
     {%- do payload['existing_physical_tables'].extend(part['existing_physical_tables']) -%}
     {%- do payload['registered_physical_tables'].extend(part['registered_physical_tables']) -%}
     {%- do payload['physical_schemas'].extend(part['physical_schemas']) -%}
+    {%- do payload['partial_objects'].extend(part['partial_objects']) -%}
     {%- if 'partial_physical_tables' in part -%}
       {%- do payload['partial_physical_tables'].extend(part['partial_physical_tables']) -%}
     {%- endif -%}
@@ -363,7 +364,7 @@
   {#- The state of one registry (see `virtual_export_state`). -#}
 
   {%- set env_query -%}
-    SELECT environment, model_name, fingerprint
+    SELECT environment, model_name, fingerprint, resource_type, build_quality
     FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments') }}
     WHERE environment IN ('{{ env }}', '{{ base_env }}')
   {%- endset -%}
@@ -380,10 +381,15 @@
 
   {%- set env_state = {} -%}
   {%- set base_env_state = {} -%}
+  {#- Views and routines built over a window: the planner deploys them again in a run without one. -#}
+  {%- set partial_objects = [] -%}
   {%- if env_rows -%}
     {%- for r in env_rows.rows -%}
       {%- if r[0] == env -%}
         {%- do env_state.update({r[1]: r[2]}) -%}
+        {%- if r | length > 4 and r[3] != 'model' and r[4] == 'partial' -%}
+          {%- do partial_objects.append(r[1]) -%}
+        {%- endif -%}
       {%- endif -%}
       {%- if r[0] == base_env -%}
         {%- do base_env_state.update({r[1]: r[2]}) -%}
@@ -430,6 +436,7 @@
     {%- endif -%}
   {%- endif -%}
   {%- set payload = {
+    'partial_objects': partial_objects,
     'base_physical_tables': base_tables,
     'partial_physical_tables': partial_tables | sort,
     'registered_physical_tables': registered_tables | unique | list | sort,
@@ -1692,6 +1699,13 @@
       {%- do env_ptrs.update({row[0]: {'resource_type': row[1], 'fingerprint': row[2], 'physical_identifier': row[3], 'schema_key': dbt_virtual.row_value(row, 4), 'build_quality': dbt_virtual.row_value(row, 5) or 'full'}}) -%}
     {%- endfor -%}
   {%- endif -%}
+
+  {#- The pointers of one table can disagree: another environment may have rebuilt it over a window since. -#}
+  {%- set table_quality = dbt_virtual.physical_table_quality(phys_schema) -%}
+  {%- for ptr in env_ptrs.values() if ptr['resource_type'] == 'model'
+        and table_quality.get(ptr['physical_identifier'].split('.')[-1]) == 'partial' -%}
+    {%- do ptr.update({'build_quality': 'partial'}) -%}
+  {%- endfor -%}
 
   {%- set template_query -%}
     SELECT model_name, fingerprint, routine_ddl_template

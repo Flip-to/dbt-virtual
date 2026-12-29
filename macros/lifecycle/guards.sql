@@ -1,8 +1,7 @@
 {#-
   Promotion guards: an incomplete table must never reach a target environment.
 
-  - `build_quality()`        'partial' for a windowed / `--empty` build, else 'full'.
-  - `set_build_quality_sql`  marks the pointer and release rows a build just wrote.
+  - `object_build_quality`   'partial' for an object that a windowed / `--empty` build made, else 'full'.
   - `seal_release_sql`       marks a release sealed once `dbt build` finished for all of it.
   - `promotion_guard_problems` fingerprint / partial / sealed checks used by `virtual_promote`.
   - `partition_coverage_sql` BigQuery partition comparison used by `virtual_audit`.
@@ -28,24 +27,258 @@
 {%- endmacro %}
 
 
-{% macro build_quality() -%}
-  {#- Of the tables this invocation builds; a REUSE pointer keeps its table's (`virtual_sync_reused_views`).
-      TECH_DEBT(partial_run_can_overwrite_a_full_table): written only after the table is. -#}
-  {{ return('partial' if (dbt_virtual.build_partial_reasons() | length) > 0 else 'full') }}
+{% macro looks_like_date(value) -%}
+  {#- `YYYY-MM-DD` with or without a time, or `YYYYMMDD`. -#}
+  {%- set s = (value | string | trim) -%}
+  {%- if s | length >= 10 and s[4] == '-' and s[7] == '-' and s[:4].isdigit() and s[5:7].isdigit()
+        and s[8:10].isdigit() and (s | length == 10 or s[10] in [' ', 'T']) -%}
+    {{ return(true) }}
+  {%- endif -%}
+  {{ return(s | length == 8 and s.isdigit() and s[:2] in ['19', '20']
+      and 1 <= (s[4:6] | int) <= 12 and 1 <= (s[6:8] | int) <= 31) }}
 {%- endmacro %}
 
 
-{% macro set_build_quality_sql(physical_schema, env_name, model_name, release_id, quality) -%}
-  {#- Statements stamping `build_quality` on the rows the surrounding post-hook just wrote.
-      Always written, so a full rebuild clears an earlier 'partial' on the same pointer row. -#}
-  UPDATE {{ dbt_virtual.registry_relation(physical_schema, '_environments') }}
-  SET build_quality = '{{ quality }}'
-  WHERE environment = '{{ env_name }}' AND model_name = '{{ model_name }}';
-  {%- if release_id != '' %}
-  UPDATE {{ dbt_virtual.registry_relation(physical_schema, '_releases') }}
-  SET build_quality = '{{ quality }}'
-  WHERE release_id = '{{ release_id }}' AND model_name = '{{ model_name }}';
-  {%- endif %}
+{% macro date_window_vars() -%}
+  {#-
+    Names of the `--vars` whose value holds a date: the package cannot know which vars are windows, so any date
+    counts unless the var is listed in `complete_build_vars`. The `_dbt_virtual_*` vars are the package's own
+    (a release id can look like a date). dbt's `--event-time-start` / `--event-time-end` and `--sample` count too.
+    DECISION(dates_in_vars_make_new_objects_partial).
+  -#}
+  {%- set found = [] -%}
+  {%- set args = invocation_args_dict if invocation_args_dict is defined else {} -%}
+  {#- Not in the Jinja `flags` (dbt-core 1.12). -#}
+  {%- if args.get('event_time_start') or args.get('event_time_end') -%}
+    {%- do found.append('--event-time-start / --event-time-end') -%}
+  {%- endif -%}
+  {%- if args.get('sample') -%}
+    {%- do found.append('--sample') -%}
+  {%- endif -%}
+  {%- set given = args.get('vars') -%}
+  {%- if given is string -%}
+    {%- set given = fromyaml(given) -%}
+  {%- endif -%}
+  {%- if given is not mapping -%}
+    {{ return(found) }}
+  {%- endif -%}
+  {%- set complete = dbt_virtual.get_config().get('complete_build_vars') or [] -%}
+  {%- for name, value in given.items() -%}
+    {%- if not (name | string).startswith('_dbt_virtual_') and name != 'dbt_virtual' and name not in complete -%}
+      {#- A work list: the value may be a list or a mapping. -#}
+      {%- set todo = [value] -%}
+      {%- for _ in range(1000) if todo -%}
+        {%- set item = todo.pop() -%}
+        {%- if item is mapping -%}
+          {%- do todo.extend(item.values() | list) -%}
+        {%- elif item is not string and item is iterable -%}
+          {%- do todo.extend(item | list) -%}
+        {%- elif item is not none and dbt_virtual.looks_like_date(item) and name not in found -%}
+          {%- do found.append(name) -%}
+        {%- endif -%}
+      {%- endfor -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {{ return(found) }}
+{%- endmacro %}
+
+
+{% macro build_has_window() -%}
+  {#- True when this run may load only part of the data: a partial reason, a date in `--vars`, or the CLI's
+      `--start` / `--end`. -#}
+  {{ return((dbt_virtual.build_partial_reasons() | length) > 0 or (dbt_virtual.date_window_vars() | length) > 0
+      or var('_dbt_virtual_start', none) is not none or var('_dbt_virtual_end', none) is not none) }}
+{%- endmacro %}
+
+
+{% macro mark_table_partial(phys_schema, table) -%}
+  {#- Before a run over a window creates again a registered table that is gone. Written first, so it holds when the
+      model fails, when only some microbatch batches succeed, and in a `dbt retry`. -#}
+  {%- for registry_table in ['_environments', '_releases'] -%}
+    {%- do dbt_virtual.exec_sql_statement(
+      "UPDATE " ~ dbt_virtual.registry_relation(phys_schema, registry_table) ~ " SET build_quality = 'partial'"
+      ~ " WHERE resource_type = 'model' AND physical_identifier = " ~ dbt_virtual.sql_string_literal(phys_schema ~ '.' ~ table)
+    ) -%}
+  {%- endfor -%}
+{%- endmacro %}
+
+
+{% macro mark_gone_tables_partial(nodes) -%}
+  {#- `mark_table_partial` for a `--full-refresh`, which seeds nothing: every registered table of `nodes` that is gone. -#}
+  {%- set registered = {} -%}
+  {%- for node in nodes -%}
+    {%- set phys_schema = dbt_virtual.physical_schema_for_node(node) -%}
+    {%- if phys_schema not in registered -%}
+      {%- do dbt_virtual.ensure_registry(dbt_virtual.node_location(node)) -%}
+      {%- do registered.update({phys_schema: dbt_virtual.physical_table_quality(phys_schema)}) -%}
+    {%- endif -%}
+    {%- set table_rel = dbt_virtual.incremental_table_relation(node, phys_schema) -%}
+    {%- if registered[phys_schema].get(table_rel.identifier, 'partial') != 'partial'
+          and dbt_virtual.find_physical_table(table_rel, true) is none -%}
+      {%- do dbt_virtual.mark_table_partial(phys_schema, table_rel.identifier) -%}
+    {%- endif -%}
+  {%- endfor -%}
+{%- endmacro %}
+
+
+{% macro note_created_tables(phys_schema, tables) -%}
+  {#- Notes in `_locks` the `partial` tables that were gone and that this run, without a window, builds again: only
+      this run may register them as `full`. `registry_before_write` reads the notes. -#}
+  {%- set locks_rel = dbt_virtual.registry_relation(phys_schema, '_locks') -%}
+  {%- set keys = [] -%}
+  {%- set literals = [] -%}
+  {%- for table in tables -%}
+    {%- do keys.append('created:' ~ table) -%}
+    {%- do literals.append(dbt_virtual.sql_string_literal('created:' ~ table)) -%}
+  {%- endfor -%}
+  {%- do dbt_virtual.ensure_locks_unique_key(phys_schema, locks_rel) -%}
+  {%- if adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_locks') is none -%}
+    {%- do adapter.cache_added(api.Relation.create(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_locks', type='table')) -%}
+  {%- endif -%}
+  {%- do dbt_virtual.exec_sql_statement("DELETE FROM " ~ locks_rel ~ " WHERE environment IN (" ~ (literals | join(', ')) ~ ")") -%}
+  {%- do dbt_virtual.exec_sql_statement(dbt_virtual.lock_upsert_sql(locks_rel, keys, invocation_id, 1440)) -%}
+{%- endmacro %}
+
+
+{% macro tables_created_by_this_run(phys_schema) -%}
+  {%- set found = [] -%}
+  {%- if adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_locks') is not none -%}
+    {%- set rows = run_query(
+      "SELECT environment FROM " ~ dbt_virtual.registry_relation(phys_schema, '_locks')
+      ~ " WHERE environment LIKE 'created:%' AND owner = " ~ dbt_virtual.sql_string_literal(invocation_id)
+    ) -%}
+    {%- for row in (rows.rows if rows else []) -%}
+      {%- do found.append(row[0].split(':', 1)[1]) -%}
+    {%- endfor -%}
+  {%- endif -%}
+  {{ return(found) }}
+{%- endmacro %}
+
+
+{% macro drop_unfinished_tables(incrementals, results) -%}
+  {#- on-run-end, while the leases are held: a table of `note_created_tables` whose model did not finish is dropped,
+      so the next run finds it gone again and builds it; it would stop at a `partial` table that exists. Without
+      leases another build may be using the table: it stays, `partial`. So does the table of a partly successful
+      microbatch model, for `dbt retry`. -#}
+  {%- if dbt_virtual.build_lease_minutes() == 0 -%}
+    {{ return('') }}
+  {%- endif -%}
+  {%- set finished = [] -%}
+  {%- for r in results if (r.status | string | lower).split('.')[-1] in ['success', 'pass', 'partial success', 'partialsuccess'] -%}
+    {%- do finished.append(dbt_virtual.node_attr(r.node, 'unique_id', '')) -%}
+  {%- endfor -%}
+  {%- set unfinished = {} -%}
+  {%- for node in incrementals if dbt_virtual.node_attr(node, 'unique_id', '') not in finished -%}
+    {%- do unfinished.setdefault(dbt_virtual.physical_schema_for_node(node), []).append(node) -%}
+  {%- endfor -%}
+  {%- for phys_schema, nodes in unfinished.items() -%}
+    {%- set created = dbt_virtual.tables_created_by_this_run(phys_schema) -%}
+    {%- for node in nodes -%}
+      {%- set table_rel = dbt_virtual.incremental_table_relation(node, phys_schema) -%}
+      {%- if table_rel.identifier in created -%}
+        {{ log("dbt-virtual: dropping " ~ table_rel ~ ": this run created it and its model did not finish.", info=True) }}
+        {%- do dbt_virtual.exec_sql_statement(dbt_virtual.drop_object_if_exists_sql(table_rel, 'table')) -%}
+      {%- endif -%}
+    {%- endfor -%}
+  {%- endfor -%}
+{%- endmacro %}
+
+
+{% macro appends_to_table(node) -%}
+  {#- An incremental model that is not full-refreshed keeps what its table already holds, and misses. -#}
+  {%- set node_cfg = dbt_virtual.node_attr(node, 'config', {}) -%}
+  {%- set full_refresh = dbt_virtual.node_attr(node_cfg, 'full_refresh', none) -%}
+  {%- if full_refresh is none -%}
+    {%- set full_refresh = flags.FULL_REFRESH -%}
+  {%- endif -%}
+  {{ return(dbt_virtual.node_attr(node_cfg, 'materialized', '') == 'incremental' and not full_refresh) }}
+{%- endmacro %}
+
+
+{% macro registry_before_write(phys_schema, nodes) -%}
+  {#-
+    What the registry says about `nodes` before this run writes, for `object_build_quality`. Each read is a job on
+    BigQuery, so each is made only when its answer is used: `pointers` (environment rows) with a date in `--vars`,
+    and `tables` ({physical table: latest quality}) when a node appends to its table. A table of
+    `note_created_tables` is left out of `tables`: its rows describe the one that was gone.
+  -#}
+  {%- set found = {'pointers': [], 'tables': {}} -%}
+  {%- if (dbt_virtual.build_partial_reasons() | length) > 0 -%}
+    {{ return(found) }}
+  {%- endif -%}
+  {%- set names = [] -%}
+  {%- set appended = [] -%}
+  {%- for node in nodes -%}
+    {%- set name = dbt_virtual.node_attr(node, 'name', '') -%}
+    {%- if dbt_virtual.appends_to_table(node) -%}
+      {%- do appended.append(dbt_virtual.node_attr(node, 'alias', name) or name) -%}
+    {%- endif -%}
+    {%- if dbt_virtual.node_attr(dbt_virtual.node_attr(node, 'config', {}), 'materialized', '') != 'table' -%}
+      {%- do names.append(dbt_virtual.sql_string_literal(name)) -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {%- if (names | length) > 0 and (dbt_virtual.date_window_vars() | length) > 0 -%}
+    {%- set rows = run_query(
+      "SELECT model_name, resource_type, fingerprint, physical_identifier, build_quality FROM "
+      ~ dbt_virtual.registry_relation(phys_schema, '_environments')
+      ~ " WHERE model_name IN (" ~ (names | unique | join(', ')) ~ ")"
+    ) -%}
+    {%- do found['pointers'].extend(rows.rows if rows else []) -%}
+  {%- endif -%}
+  {%- if (appended | length) > 0 -%}
+    {%- do found['tables'].update(dbt_virtual.physical_table_quality(phys_schema)) -%}
+    {%- set partial = [] -%}
+    {%- for table in appended if found['tables'].get(table) == 'partial' -%}
+      {%- do partial.append(table) -%}
+    {%- endfor -%}
+    {%- if (partial | length) > 0 and not dbt_virtual.build_has_window() -%}
+      {%- for table in dbt_virtual.tables_created_by_this_run(phys_schema) -%}
+        {%- do found['tables'].pop(table, none) -%}
+      {%- endfor -%}
+    {%- endif -%}
+  {%- endif -%}
+  {{ return(found) }}
+{%- endmacro %}
+
+
+{% macro object_build_quality(registry, node, resource_type, fingerprint, physical_identifier) -%}
+  {#-
+    `build_quality` of one object this run wrote.
+    TECH_DEBT(partial_run_can_overwrite_a_full_table): written only after the table is.
+    An append to a `partial` table leaves it `partial`: only a rebuild of the whole table (`--full-refresh`, a
+    `table` model) makes it `full`.
+    With dates in `--vars`, an object the run creates is `partial`. It stays `full` when the run only added to a
+    complete one: an incremental table that an environment already points at as complete, or a view / routine whose
+    fingerprint an environment already holds as complete. Only pointers prove that an object existed: `gc` keeps
+    every table a pointer names, not every table a release row names.
+  -#}
+  {%- if (dbt_virtual.build_partial_reasons() | length) > 0 -%}
+    {{ return('partial') }}
+  {%- endif -%}
+  {%- set appends = resource_type == 'model' and dbt_virtual.appends_to_table(node) -%}
+  {%- if appends and registry['tables'].get(physical_identifier.split('.')[-1]) == 'partial' -%}
+    {{ return('partial') }}
+  {%- endif -%}
+  {%- if (dbt_virtual.date_window_vars() | length) == 0 -%}
+    {{ return('full') }}
+  {%- endif -%}
+  {%- if resource_type == 'model' and not appends -%}
+    {{ return('partial') }}
+  {%- endif -%}
+  {%- set name = dbt_virtual.node_attr(node, 'name', '') -%}
+  {%- set seen = namespace(full=false, partial=false) -%}
+  {%- for row in registry['pointers'] -%}
+    {%- if (row[3] == physical_identifier if resource_type == 'model'
+          else (row[0] == name and row[1] == resource_type and row[2] == fingerprint)) -%}
+      {%- if row[4] == 'partial' -%}
+        {%- set seen.partial = true -%}
+      {%- else -%}
+        {%- set seen.full = true -%}
+      {%- endif -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {#- The pointers of one table can disagree; `tables` has the latest word, checked above. -#}
+  {{ return('full' if seen.full and (appends or not seen.partial) else 'partial') }}
 {%- endmacro %}
 
 

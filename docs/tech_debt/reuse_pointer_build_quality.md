@@ -10,8 +10,8 @@ effort: s
 
 ## What
 
-`TECH_DEBT(reuse_pointer_build_quality)` in `macros/lifecycle/guards.sql`. `build_quality()` is
-computed per dbt invocation (`flags.EMPTY`, `partial_build_vars`, `_dbt_virtual_partial`). A pilot
+`TECH_DEBT(reuse_pointer_build_quality)` in `macros/lifecycle/guards.sql`. `build_quality()` (since replaced by
+`object_build_quality`) was computed per dbt invocation (`flags.EMPTY`, `partial_build_vars`, `_dbt_virtual_partial`). A pilot
 reported that in a `--empty` run the REUSE tables (zero-compute pointers to an existing full build)
 were also recorded as `build_quality = 'partial'`, so promote refuses them.
 

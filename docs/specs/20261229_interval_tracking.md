@@ -216,8 +216,9 @@ in a new `complete_build_vars`. What it does to a table depends on the result:
 - any run that only adds to an existing table keeps its quality. `full` stays `full`, or PRs would stop cloning
   production's tables after a scheduled run with dates. `partial` stays `partial`, also after a run without a window:
   today that run makes it `full` without its history;
-- so a build without a window replaces a `partial` table instead of adding to it (a tracked `interval` table is filled
-  instead);
+- so a build without a window does not add to a `partial` table: it stops and asks for `--full-refresh`, which
+  rebuilds it (a tracked `interval` table is filled instead). The owner chose asking over replacing it by itself on
+  2026-12-29;
 - virtual views and routines get a `build_quality` too. Today views have none, and the guard reads none as full. One
   marked `partial` is deployed again by the next build without a window, although its fingerprint did not change;
 - the package's own vars (`_dbt_virtual_*`) are exempt: a release id can look like a date.
@@ -389,7 +390,7 @@ tested on the emulator.
 | PR | Test | Expected |
 |---|---|---|
 | 1 | The two promotions of 3 of 10 days in Problem, and one of a virtual view that renders the dates | all refused, production unchanged |
-| 1 | A scheduled run adds days to a complete table with dates in `--vars`; a second windowed push to a partial one; a dated run of a `table` model; a build without a window over a partial table and a partial view | `full` and still cloned by PRs; `partial`; `partial`; replaced, then `full` |
+| 1 | A scheduled run adds days to a complete table with dates in `--vars`; a second windowed push to a partial one; a dated run of a `table` model; a build without a window over a partial table and a partial view | `full` and still cloned by PRs; `partial`; `partial`; the table: stops until `--full-refresh`; the view: replaced, then `full` |
 | 2 | Declare `interval` on a merge model, on one that reads itself, and on one with expiring partitions | all refused, with the reason |
 | 3 | Two environments write the same table, one with `--full-refresh`; two runs of one environment; a build during `promote` | the second stops before it writes; the first stops and records nothing; the build stops |
 | 4 | Kill a build between the write and the registration, then retry; let a lease expire; a windowed `--full-refresh` over 10 recorded days; a child built from a windowed parent; an `--empty` build | no day recorded that the table lacks, or that was read from an incomplete parent |

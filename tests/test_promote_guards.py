@@ -95,25 +95,35 @@ def _sync_sql(harness: MacroTestHarness, **vars_) -> str:
     return harness.call_macro("sync_env_view")
 
 
+def _qualities(sql: str) -> tuple[int, int]:
+    """How often the environment row and the release row say `full` and `partial`: one statement each, no UPDATE."""
+    assert "SET build_quality =" not in sql.split("WHEN MATCHED")[0]
+    return sql.count("'full'"), sql.count("'partial'")
+
+
 def test_sync_env_view_marks_full_builds_full() -> None:
-    sql = _sync_sql(_harness())
-    assert "SET build_quality = 'full'" in sql
-    assert "WHERE environment = 'staging' AND model_name = 'orders'" in sql
-    assert "WHERE release_id = 'r1' AND model_name = 'orders'" in sql
+    assert _qualities(_sync_sql(_harness())) == (2, 0)
 
 
 def test_sync_env_view_marks_windowed_builds_partial() -> None:
     harness = _harness(partial_build_vars=["backfill_start", "ci_core_window_start"])
-    assert "build_quality = 'partial'" in _sync_sql(harness, ci_core_window_start="2026-11-01")
+    assert _qualities(_sync_sql(harness, ci_core_window_start="2026-11-01")) == (0, 2)
     # a declared var that is not set is a full build
-    assert "build_quality = 'full'" in _sync_sql(_harness(partial_build_vars=["backfill_start"]))
+    assert _qualities(_sync_sql(_harness(partial_build_vars=["backfill_start"]))) == (2, 0)
 
 
 def test_sync_env_view_marks_empty_and_explicit_partial_builds() -> None:
     harness = _harness()
     harness.flags = type("Flags", (), {"FULL_REFRESH": False, "EMPTY": True})()
-    assert "build_quality = 'partial'" in _sync_sql(harness)
-    assert "build_quality = 'partial'" in _sync_sql(_harness(), _dbt_virtual_partial=True)
+    assert _qualities(_sync_sql(harness)) == (0, 2)
+    assert _qualities(_sync_sql(_harness(), _dbt_virtual_partial=True)) == (0, 2)
+
+
+@pytest.mark.parametrize("args", [{"event_time_start": "2026-11-01"}, {"event_time_end": "2026-11-01"}, {"sample": "3 days"}])
+def test_event_time_flags_and_sample_are_a_window(args) -> None:
+    harness = _harness()
+    harness.context_extras["invocation_args_dict"] = args
+    assert _qualities(_sync_sql(harness)) == (0, 2)
 
 
 def test_promote_refuses_partial_rows() -> None:

@@ -77,19 +77,22 @@
 
 
 {% macro delete_build_leases(phys_schema, env_name) -%}
-  {#- Deletes every table lease of `env_name` in `phys_schema`; no-op without a `_locks` table. -#}
+  {#- Deletes every table lease of `env_name` in `phys_schema`, and the `created:` notes of this invocation
+      (`note_created_tables`); no-op without a `_locks` table. -#}
   {%- if adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_locks') is not none -%}
     {%- do dbt_virtual.exec_sql_statement(
       "DELETE FROM " ~ dbt_virtual.registry_relation(phys_schema, '_locks')
-      ~ " WHERE owner = " ~ dbt_virtual.sql_string_literal(dbt_virtual.build_lease_owner(env_name))
-      ~ " AND environment LIKE 'table:%'"
+      ~ " WHERE (owner = " ~ dbt_virtual.sql_string_literal(dbt_virtual.build_lease_owner(env_name))
+      ~ " AND environment LIKE 'table:%')"
+      ~ " OR owner = " ~ dbt_virtual.sql_string_literal(invocation_id)
     ) -%}
   {%- endif -%}
 {%- endmacro %}
 
 
 {% macro release_leases_in(phys_schemas) -%}
-  {%- if dbt_virtual.build_lease_minutes() > 0 -%}
+  {#- Without leases, a run without a window may still have written notes (`note_created_tables`). -#}
+  {%- if dbt_virtual.build_lease_minutes() > 0 or not dbt_virtual.build_has_window() -%}
     {%- for phys_schema in phys_schemas | unique -%}
       {%- do dbt_virtual.delete_build_leases(phys_schema, dbt_virtual.get_current_env()) -%}
     {%- endfor -%}

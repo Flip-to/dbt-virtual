@@ -54,7 +54,7 @@ Always set the keys you rely on: `vars` are not deep-merged, so a `vars.dbt_virt
   2. **State registry tables** are stored:
      - `analytics_physical._environments` (active model/routine pointers per environment, with the object's custom schema in `schema_key`)
      - `analytics_physical._releases` (immutable release history and routine DDL templates for promotion & rollback)
-     - `analytics_physical._locks` (TTL-based concurrency leases: one row per environment being promoted, and one `table:<physical table>` row per incremental table a build is creating)
+     - `analytics_physical._locks` (TTL-based concurrency leases: one row per environment being promoted, one `table:<physical table>` row per incremental table a build is creating, and one `created:<physical table>` row per `partial` table that had disappeared and that a run without a window is building again; the run deletes its own rows when it ends)
      - `analytics_physical._intervals` (processed `[start_ts, end_ts]` backfill intervals per fingerprint)
   The registry is created the first time it is needed. A registry created before `schema_key` existed gets the column added (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS schema_key`) on the next run; rows without it mean "the environment's default schema".
 - **Best Practice**:
@@ -232,6 +232,18 @@ The same layout, run on DuckDB, is covered by `tests/test_dbt_duckdb_multi_schem
 - **Default**: `[]`
 - **What it does**:
   Names of dbt vars whose presence means a windowed build (e.g. `["backfill_start", "ci_core_window_start"]`). When one is set, `sync_env_view` registers the table as `build_quality = 'partial'` and `virtual_promote` refuses it. dbt `--empty` and `_dbt_virtual_partial: true` mark a build partial without being listed. In a PR environment, `plan`, `build` and `run` make the values given in `--vars` (with them, also `--start` / `--end`) part of the physical table's name, so only builds with exactly the same window share a table; the base environment and the ones in `env_schemas` never reuse one. Do not give these vars a default in `dbt_project.yml` unless every run is a windowed one: a set var counts as partial.
+
+---
+
+### `complete_build_vars`
+- **Type**: list of var names
+- **Default**: `[]`
+- **What it does**:
+  A build whose `--vars` hold a value that looks like a date (`YYYY-MM-DD`, with or without a time, or `YYYYMMDD`; also inside a list or mapping) registers what it **creates** as `build_quality = 'partial'`: `table` models, new or full-refreshed incremental tables, and views and routines with a new fingerprint. A run that only adds to an incremental table an environment already points at as complete leaves it `full`, and one that only adds to a `partial` table leaves it `partial`. dbt's `--event-time-start` / `--event-time-end` and `--sample` count as dates. `dbt-virtual build --start` / `--end` do not mark anything `partial`.
+
+  A run **without** a window stops at a `partial` incremental table before it touches anything, because it would only add to it: run it again with `--full-refresh --select <the models in the message>`. It does not stop, and the table stays `partial`, for a model with `full_refresh: false`, in a project with `companion_state`, when the project has no `on-run-start` hook of the package, or when `--start` / `--end` are passed.
+
+  List here the vars that hold a date and are not a window (for example a run date written into an audit column). Not detected: a window given as a number (`days: 3`), by an environment variable or in `dbt_project.yml`; use `partial_build_vars` for those ([decision](../decisions/20261229_dates_in_vars_make_new_objects_partial.md)).
 
 ---
 
