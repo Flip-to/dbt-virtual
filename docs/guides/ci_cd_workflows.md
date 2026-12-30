@@ -110,7 +110,7 @@ A table below a dbt model or snapshot that is not virtual is not shared: `build`
 says which window it holds. Set `virtual_env: true` on the model to share the tables below it.
 A snapshot cannot be virtual, so tables below one are never shared.
 
-A date in `--vars` marks new objects `partial` also without `partial_build_vars`, but only the listed vars put the
+A date in `--vars`, or `--start` / `--end`, marks new objects `partial` also without `partial_build_vars`, but only the listed vars put the
 window into the table's name. So list them: without that, a PR environment cannot reuse its own windowed tables.
 
 A model without an end date in its SQL still reads the source data of the day it was built. These tables are marked
@@ -126,10 +126,11 @@ PR environments can start from staging instead of prod: set `base_environment: s
 `env_schemas`. `init-env` and `status` then read staging by default, and prod keeps its guards because it is
 listed (`drop-env` and `init-env` refuse it, `dbt-virtual promote` audits it).
 
-The base must be built in full. A staging built over a date window (`partial_build_vars`, or any date in `--vars`
-that is not listed in `complete_build_vars`) or with `--empty` cannot be
+The base must be built in full. A staging built over a date window (`partial_build_vars`, `--start` / `--end`, or any
+date in `--vars` that is not listed in `complete_build_vars`) or with `--empty` cannot be
 one: its tables are marked `partial`, `init-env` refuses to start from it, and the PR builds
-every table model, also the unchanged ones, unless another PR environment built them over exactly the same window.
+every table model, also the unchanged ones, unless another PR environment built them over exactly the same window
+(which needs `partial_build_vars`: `--start` / `--end` alone are not part of the table's name).
 
 ---
 
