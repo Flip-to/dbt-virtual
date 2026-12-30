@@ -107,6 +107,7 @@ def test_promote_still_skips_an_unchanged_model_whose_env_path_is_a_view() -> No
     harness.query_responses.append(
         FakeResult([("orders", "model", "fp1", "analytics_physical.orders__fp1", None, 2)])
     )
+    harness.query_responses.append(FakeResult([]))  # latest quality of each table
     harness.query_responses.append(FakeResult([("orders", "model", "fp1", "analytics_physical.orders__fp1")]))
     harness.call_macro("virtual_promote", from_env="staging", to_env="prod", release_id="v1")
     assert not any("CREATE OR REPLACE VIEW" in q for q in harness.executed_queries)

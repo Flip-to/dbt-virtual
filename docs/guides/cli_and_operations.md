@@ -39,9 +39,7 @@ Computes fingerprints, syncs views for `REUSE` models in **zero compute**, seeds
 dbt-virtual build \
   --env staging \
   --state-file state.json \
-  --release v2026.10.27 \
-  --start 2026-10-01 \
-  --end 2026-10-27
+  --release v2026.10.27
 ```
 
 What it runs, in order. Every dbt call gets `--target <env>` and the same `--vars` (`_dbt_virtual_fps`, `_dbt_virtual_env`, `_dbt_virtual_release`, and `_dbt_virtual_start` / `_dbt_virtual_end` when set), so node schemas and aliases match what dbt builds:
@@ -66,8 +64,8 @@ If nothing needs building, there is no `dbt build`: `dbt run-operation virtual_f
 | `--indirect-selection` | dbt's default | Passed to `dbt build`. |
 | `--fail-fast` | `False` | Passed to `dbt build`. |
 | `--full-refresh` | `False` | Plan every table/incremental model as `FULL_BUILD` and pass `--full-refresh` to dbt. |
-| `--start` | `None` | Optional interval start timestamp/date recorded in `_intervals`. |
-| `--end` | `None` | Optional interval end timestamp/date recorded in `_intervals`. |
+| `--start` | `None` | Optional interval start timestamp/date recorded in `_intervals`. The tables, views and routines the run creates are `partial`, so `promote` refuses them (see [`complete_build_vars`](configuration_reference.md#complete_build_vars)). |
+| `--end` | `None` | Optional interval end timestamp/date recorded in `_intervals`. Same effect as `--start`. |
 | `--skip-compile` | `False` | Reuse the existing `target/manifest.json`. |
 | `--known-schema` | none | Same as on `plan`. |
 
@@ -164,7 +162,7 @@ Executes zero-rebuild promotion from `--from` (`staging`) to `--to` (`prod`):
 3. **Refuses, before changing anything**, a release that is partial, unsealed or built from other code (guards below).
 4. Runs `virtual_audit` (row counts and, on BigQuery, partition coverage) when `--audit` is on; it is on by default when `--to` is the base environment or is listed in `env_schemas`.
 5. Verifies all physical tables of the release exist in `physical_schema`.
-6. Skips objects whose fingerprint is already active in `--to` (partial promotion).
+6. Skips objects whose fingerprint is already active in `--to` (partial promotion), except a view or routine that `--to` holds as `partial`.
 7. Deploys **environment views first**, then **routines in DAG order** (each after the views and routines it reads; at equal depth UDFs, then table functions, then procedures), each into the target environment's schema for its custom schema.
 8. **Demotes** (`DROP VIEW` / `DROP FUNCTION` / ...) objects active in `--to` that are not in the release **and** are no longer virtual nodes in the project.
 
@@ -173,7 +171,7 @@ With `physical_schemas_by_location`, every location is locked first, then steps 
 **Promotion guards** (an incomplete table never reaches `--to`):
 
 - **Fingerprint**: every release row must have the fingerprint of the code compiled for `--to` (a windowed build renders other SQL, so it and its descendants differ). Macro argument `expected_fps_json`, always set by the CLI.
-- **Partial**: `sync_env_view` marks rows `build_quality = 'partial'` when dbt runs with `--empty`, when a var listed in `vars.dbt_virtual.partial_build_vars` is set, or when `_dbt_virtual_partial: true`. A build with a date in `--vars` also marks the objects it creates ([`complete_build_vars`](configuration_reference.md#complete_build_vars)). A later build without a window deploys such views and routines again and stops at such incremental tables until `--full-refresh`. Partial rows are refused, and `plan` / `build` never clone a partial table. They reuse one only in a PR environment and for exactly the same window, which is part of the table's name there (`status --output` exports `partial_physical_tables`).
+- **Partial**: `sync_env_view` marks rows `build_quality = 'partial'` when dbt runs with `--empty`, when a var listed in `vars.dbt_virtual.partial_build_vars` is set, or when `_dbt_virtual_partial: true`. A build with a date in `--vars`, or with `--start` / `--end`, also marks the objects it creates ([`complete_build_vars`](configuration_reference.md#complete_build_vars)). A later build without a window deploys such views and routines again and stops at such incremental tables until `--full-refresh`. Partial rows are refused, and so is a complete release when a later run rebuilt one of its tables over a window (for example `run --start` on a `table` model; run that model again without the window). `plan` / `build` never clone a partial table. They reuse one only in a PR environment and for exactly the same window, which is part of the table's name there when `partial_build_vars` names its vars (`status --output` exports `partial_physical_tables`).
 - **Sealed**: `dbt-virtual build --release` seals the release (`_releases.sealed_at`) only after `dbt build` succeeded. An unsealed release is refused unless `--allow-unsealed`. A release created before sealing existed has no seal; it is refused while `--require-sealed` is on (default). After checking its tables, seal it with `dbt run-operation virtual_seal_release --args '{release_id: v1}'` or pass `--no-require-sealed`.
 - **Coverage** (BigQuery, part of `--audit`): the candidate must have every partition the current target table has, except `__NULL__`, `__UNPARTITIONED__` and partitions older than `--coverage-ignore-before` (or `vars.dbt_virtual.coverage_ignore_before`). Missing ranges are reported. Other adapters skip it; `--no-coverage-check` disables it.
 

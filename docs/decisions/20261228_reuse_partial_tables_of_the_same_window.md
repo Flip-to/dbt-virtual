@@ -40,7 +40,8 @@ This amends item 2 of `docs/decisions/20261104_promotion_guards.md`, which never
   a deferred `ref()`.
 - The pointer of a reused table takes the `build_quality` the table was built with, in the statement that writes the
   pointer, and `partial` when the table is no longer registered. A rollback writes `partial` when the release row or
-  the table's latest registration says so.
+  the table's latest registration says so (since 2026-12-29 the latest registration alone decides:
+  `docs/decisions/20261229_dates_in_vars_make_new_objects_partial.md`).
 
 ## Why
 

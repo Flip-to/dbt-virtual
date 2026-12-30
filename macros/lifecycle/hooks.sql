@@ -264,7 +264,7 @@
   {%- set env_name = dbt_virtual.get_current_env() -%}
   {%- set tracked = dbt_virtual.companion_entries() | length > 0 -%}
   {%- set full_builds = [] -%}
-  {%- set loads_part = (dbt_virtual.build_partial_reasons() | length) > 0 or (dbt_virtual.date_window_vars() | length) > 0 -%}
+  {%- set has_window = dbt_virtual.build_has_window() -%}
   {%- if flags.FULL_REFRESH -%}
     {#- `--full-refresh` rebuilds every selected incremental from scratch (unless the model sets
         `full_refresh: false`): nothing is seeded, but companion state must still be checked. -#}
@@ -281,14 +281,13 @@
         {%- do dbt_virtual.raise_companion_full_build(full_builds, env_name) -%}
       {%- endif -%}
     {%- endif -%}
-    {%- if loads_part -%}
+    {%- if has_window -%}
       {%- do dbt_virtual.mark_gone_tables_partial(candidates) -%}
     {%- endif -%}
     {{ return('') }}
   {%- endif -%}
   {#- One registry per location: the base tables and the registered tables of a node are read
       from the registry of its own location. -#}
-  {%- set has_window = dbt_virtual.build_has_window() -%}
   {#- `acquire_run_leases()` above leased the `interval` tables. A run-operation (`model_names`) has no such lease. -#}
   {%- set run_leased = model_names is none and dbt_virtual.build_lease_minutes() > 0 -%}
   {%- set seed_info = {} -%}
@@ -375,8 +374,8 @@
     {%- if existing_target is none and target_rel.identifier in registered -%}
       {%- if registered[target_rel.identifier] == 'partial' and not has_window -%}
         {%- do created.setdefault(phys_schema, []).append(target_rel.identifier) -%}
-      {%- elif registered[target_rel.identifier] != 'partial' and loads_part -%}
-        {%- do dbt_virtual.mark_table_partial(phys_schema, target_rel.identifier) -%}
+      {%- elif registered[target_rel.identifier] != 'partial' and has_window -%}
+        {%- do dbt_virtual.mark_tables_partial(phys_schema, [target_rel.identifier]) -%}
       {%- endif -%}
     {%- endif -%}
     {%- set cloned = false -%}
@@ -608,6 +607,9 @@
     {{ drop_legacy_tbl_stmt }}{{ dbt_virtual.create_or_replace_view_sql(view_rel, this, model) }}{% if not batched %};{% endif %}
     {%- endif %}
     {%- if not batched %}
+    {%- if quality == 'partial' and not dbt_virtual.appends_to_table(model) %}
+    {{ dbt_virtual.mark_tables_partial_sql(phys_schema, [this.identifier]) | join(';\n') }};
+    {%- endif %}
 
     {{ dbt_virtual.upsert_environment_pointers_sql(phys_schema, env_name, [{
       'name': model.name, 'resource_type': 'model', 'fingerprint': fp,
@@ -928,17 +930,18 @@
 {%- endmacro %}
 
 
-{% macro physical_table_quality(phys_schema) -%}
+{% macro physical_table_quality(phys_schema, database=none) -%}
   {#- {physical table: `build_quality` of its latest registration}, for every table an environment or release
-      points at. The value is none in rows older than the column, and when the registry lacks it. -#}
-  {%- set quality = 'build_quality' if dbt_virtual.registry_has_build_quality(phys_schema, dbt_virtual.active_database()) else 'NULL AS build_quality' -%}
+      points at. A row without a quality (`adopt` writes none, and rows can be older than the column) says nothing
+      about the table, so it never wins over one that has it; the value is none when no row has it. -#}
+  {%- set quality = 'build_quality' if dbt_virtual.registry_has_build_quality(phys_schema, database or dbt_virtual.active_database()) else 'NULL AS build_quality' -%}
   {#- One row per table comes back: `_releases` keeps every release ever built. -#}
   {%- set quality_query -%}
     SELECT physical_identifier, build_quality FROM (
-      SELECT physical_identifier, build_quality, ROW_NUMBER() OVER (PARTITION BY physical_identifier ORDER BY ts DESC) AS rn FROM (
-      SELECT physical_identifier, {{ quality }}, updated_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments') }} WHERE resource_type = 'model'
+      SELECT physical_identifier, build_quality, ROW_NUMBER() OVER (PARTITION BY physical_identifier ORDER BY CASE WHEN build_quality IS NULL THEN 1 ELSE 0 END, ts DESC) AS rn FROM (
+      SELECT physical_identifier, {{ quality }}, updated_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments', database) }} WHERE resource_type = 'model'
       UNION ALL
-      SELECT physical_identifier, {{ quality }}, created_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_releases') }} WHERE resource_type = 'model'
+      SELECT physical_identifier, {{ quality }}, created_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_releases', database) }} WHERE resource_type = 'model'
       ) AS q
     ) AS ranked
     WHERE rn = 1

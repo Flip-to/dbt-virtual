@@ -111,7 +111,7 @@ def test_promote_runs_once_per_location_and_skips_a_location_without_the_release
     # EU registry: the release is not there. US registry: it is. Read once to check, once to promote.
     us_row = ("us_model", "model", "fpus", "rt_virtual_physical_us.us_model__fpus", None, 2, "us")
     for _ in range(2):
-        harness.query_responses += [FakeResult([]), FakeResult([us_row])]
+        harness.query_responses += [FakeResult([]), FakeResult([us_row]), FakeResult([])]  # the last: table quality
     harness.query_responses.append(FakeResult([]))
     harness.call_macro("virtual_promote", from_env="staging", to_env="prod", release_id="r1")
     joined = "\n".join(harness.executed_queries)
@@ -147,6 +147,7 @@ def test_a_refusal_in_one_location_changes_no_location(kwargs: dict, message: st
     harness.query_responses.append(
         FakeResult([("eu_model", "model", "fpeu", "rt_virtual_physical.eu_model__fpeu", None, 2, None, "full", "2026-01-01")])
     )
+    harness.query_responses.append(FakeResult([]))  # latest quality of each EU table
     harness.query_responses.append(
         FakeResult([("us_model", "model", "fpus", "rt_virtual_physical_us.us_model__fpus", None, 2, "us", None, None)])
     )
@@ -173,7 +174,7 @@ def test_the_locks_of_every_location_are_released_at_the_end(released: bool) -> 
     if released:
         us_row = ("us_model", "model", "fpus", "rt_virtual_physical_us.us_model__fpus", None, 2, "us")
         for _ in range(2):
-            harness.query_responses += [FakeResult([]), FakeResult([us_row])]
+            harness.query_responses += [FakeResult([]), FakeResult([us_row]), FakeResult([])]  # the last: table quality
         harness.query_responses.append(FakeResult([]))
         harness.call_macro("virtual_promote", from_env="staging", to_env="prod", release_id="r1", lock=True)
     else:
