@@ -715,6 +715,24 @@
       {{ dbt_virtual.fail_releasing_lock(lock, to_env, owner, lock_location, "dbt-virtual promote: '" ~ from_env ~ "' changed while promote was taking its leases (nothing was changed). Run it again.") }}
     {%- endif -%}
   {%- endif -%}
+  {#- A tracked `interval` table is judged by its days, not by `build_quality`
+      (DECISION(promote_refuses_missing_days)). -#}
+  {%- set days = dbt_virtual.promotion_days(release_rows, to_env, phys_schema, src_schema if cross else phys_schema, src_db if cross else none) -%}
+  {%- if days['problems'] -%}
+    {{ dbt_virtual.fail_releasing_lock(lock, to_env, owner, lock_location, "dbt-virtual promote refused (nothing was changed): "
+      ~ (days['problems'] | join(' | ')) ~ ". Build the missing days in " ~ from_env ~ " and promote again.") }}
+  {%- endif -%}
+  {%- if days['tracked'] -%}
+    {%- set judged = [] -%}
+    {%- for row in release_rows -%}
+      {%- set values = row.values() | list if row.values is defined else row | list -%}
+      {%- if values[0] in days['tracked'] -%}
+        {%- set values = values[:7] + ['full'] + values[8:] -%}
+      {%- endif -%}
+      {%- do judged.append(values) -%}
+    {%- endfor -%}
+    {%- set release_rows = judged -%}
+  {%- endif -%}
 
   {%- if audit -%}
     {%- do dbt_virtual.virtual_audit(from_env=from_env, to_env=to_env, release_id=release_id, allow_empty=false, max_row_drop_pct=max_row_drop_pct, location=location, check_coverage=check_coverage, coverage_ignore_before=coverage_ignore_before, source_database=source_database, source_schema=source_schema) -%}
@@ -727,6 +745,12 @@
 
   {#- A run without a release can have rebuilt a table of this one over a window since. -#}
   {%- set table_quality = dbt_virtual.physical_table_quality(src_schema, src_db) if release_rows | selectattr(1, 'equalto', 'model') | list | length > 0 else {} -%}
+  {#- The latest registration of a tracked table can say `partial` as well; its days were checked above. -#}
+  {%- set tracked_tables = [] -%}
+  {%- for row in release_rows if row[0] in days['tracked'] and row[1] == 'model' -%}
+    {%- do tracked_tables.append(row[3].split('.')[-1]) -%}
+    {%- do table_quality.update({row[3].split('.')[-1]: 'full'}) -%}
+  {%- endfor -%}
   {#- Nothing left to deploy is not an unsealed or stale release. -#}
   {%- set guard_problems = dbt_virtual.promotion_guard_problems(
     release_rows, to_env, release_id, expected_fps_json, allow_unsealed, require_sealed, 7, 8 if release_id != '' else none, table_quality
@@ -735,7 +759,8 @@
     {#- `clone_into_location` keeps a table the target already has, so that copy must be complete too. -#}
     {%- set target_quality = dbt_virtual.physical_table_quality(phys_schema) -%}
     {%- set cut_copies = [] -%}
-    {%- for row in release_rows if row[1] == 'model' and target_quality.get(row[3].split('.')[-1]) == 'partial'
+    {%- for row in release_rows if row[1] == 'model' and row[3].split('.')[-1] not in tracked_tables
+          and target_quality.get(row[3].split('.')[-1]) == 'partial'
           and adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier=row[3].split('.')[-1]) is not none -%}
       {%- do cut_copies.append(row[3].split('.')[-1]) -%}
     {%- endfor -%}
@@ -853,6 +878,9 @@
         {%- set phys_rel = api.Relation.create(database=dbt_virtual.active_database(), schema=phys_schema, identifier=phys_table, type='table') -%}
         {%- if cross -%}
           {%- do dbt_virtual.clone_into_location(src_db, src_schema, phys_rel) -%}
+          {%- if dbt_virtual.interval_var_names() is not none -%}
+            {%- do dbt_virtual.copy_intervals(phys_schema, phys_ident, target_phys_ident, src_schema, src_db) -%}
+          {%- endif -%}
         {%- endif -%}
 
         {{ log("dbt-virtual promote [" ~ to_env ~ "]: " ~ view_rel ~ " -> " ~ phys_rel, info=True) }}

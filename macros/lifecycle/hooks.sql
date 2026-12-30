@@ -332,7 +332,7 @@
       false` and companion state keep appending. A partial table that is gone is simply built again. -#}
   {%- if not has_window and not tracked -%}
     {%- set partial_models = [] -%}
-    {%- for node in candidates if dbt_virtual.appends_to_table(node)
+    {%- for node in candidates if dbt_virtual.appends_to_table(node) and not dbt_virtual.tracks_table(node)
           and dbt_virtual.node_attr(dbt_virtual.node_attr(node, 'config', {}), 'full_refresh', none) != false -%}
       {%- set phys_schema = dbt_virtual.physical_schema_for_node(node) -%}
       {%- set table_rel = dbt_virtual.incremental_table_relation(node, phys_schema) -%}

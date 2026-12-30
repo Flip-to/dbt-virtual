@@ -82,6 +82,18 @@
 {%- endmacro %}
 
 
+{% macro tracks_table(node) -%}
+  {#- True when the table this run writes for `node` has its days recorded. Its days, not `build_quality`,
+      say what it holds. -#}
+  {%- if not dbt_virtual.records_days(node) -%}
+    {{ return(false) }}
+  {%- endif -%}
+  {%- set identifier = dbt_virtual.interval_table_of(node)[1] -%}
+  {%- set rows = dbt_virtual.interval_rows(dbt_virtual.physical_schema_for_node(node), [identifier]).get(identifier, []) -%}
+  {{ return(rows | selectattr('origin', 'equalto', 'tracked') | list | length > 0) }}
+{%- endmacro %}
+
+
 {% macro parse_day(value, round_up) -%}
   {#- `YYYY-MM-DD` of a window bound. A time of day is not a whole day: the start moves to the next day,
       the end drops it. -#}
@@ -182,7 +194,7 @@
     {{ return(found) }}
   {%- endif -%}
   {%- set rows = run_query(
-    "SELECT physical_identifier, origin, start_ts, end_ts, CAST(recorded_at AS " ~ ('STRING' if target.type in ['bigquery', 'databricks'] else 'VARCHAR') ~ "), model_name, fingerprint, run_id FROM "
+    "SELECT physical_identifier, origin, start_ts, end_ts, CAST(recorded_at AS " ~ ('STRING' if target.type in ['bigquery', 'databricks'] else 'VARCHAR') ~ "), model_name, fingerprint, run_id, table_created_at FROM "
     ~ dbt_virtual.registry_relation(phys_schema, '_intervals', database)
     ~ " WHERE origin IS NOT NULL AND physical_identifier IN (" ~ (literals | join(', ')) ~ ")"
     ~ " ORDER BY physical_identifier, start_ts") -%}
@@ -190,7 +202,7 @@
     {%- if r[0] not in found -%}
       {%- do found.update({r[0]: []}) -%}
     {%- endif -%}
-    {%- do found[r[0]].append({'origin': r[1], 'start': r[2], 'end': r[3], 'recorded_at': r[4], 'model': r[5], 'fingerprint': r[6], 'run_id': r[7]}) -%}
+    {%- do found[r[0]].append({'origin': r[1], 'start': r[2], 'end': r[3], 'recorded_at': r[4], 'model': r[5], 'fingerprint': r[6], 'run_id': r[7], 'created_at': r[8]}) -%}
   {%- endfor -%}
   {{ return(found) }}
 {%- endmacro %}
@@ -503,7 +515,7 @@
       {%- set last = (modified.rows[0][0] | string)[:10] -%}
       {%- if start < last -%}
         {%- do values.append(dbt_virtual.interval_value_sql(name, fp, table[1],
-          {'origin': 'inherited', 'start': start, 'end': last, 'created_at': created_at})) -%}
+          {'origin': 'inherited', 'start': start, 'end': last, 'recorded_at': modified.rows[0][0] | string, 'created_at': created_at})) -%}
       {%- endif -%}
     {%- endif -%}
   {%- endif -%}
@@ -554,4 +566,142 @@
 
 {% macro default__table_modified_at_sql(relation) -%}
   {{ return('') }}
+{%- endmacro %}
+
+
+{% macro add_days(day, count) -%}
+  {{ return((modules.datetime.date.fromisoformat(day) + modules.datetime.timedelta(days=count)).isoformat()) }}
+{%- endmacro %}
+
+
+{% macro subtract_all(ranges, start, end) -%}
+  {%- set rest = [] -%}
+  {%- for r in ranges -%}
+    {%- do rest.extend(dbt_virtual.subtract_days(r, start, end)) -%}
+  {%- endfor -%}
+  {{ return(rest) }}
+{%- endmacro %}
+
+
+{% macro days_that_count(rows, parent_rows, lookback, today, created_at=none) -%}
+  {#- The days of a table that still count (spec, section 2). `rows` are its rows of `_intervals`,
+      `parent_rows` the `built` rows of its `interval` parents.
+      - A row of a table that was created again since is ignored.
+      - A day stops counting when a parent builds it, or a day it looks back to, after it was built.
+      - A day that left the lookback counts only if it was built at least `lookback` days after it. -#}
+  {%- set counted = [] -%}
+  {%- set recent = dbt_virtual.add_days(today, -lookback) -%}
+  {%- for row in rows if row['origin'] in ['built', 'inherited']
+        and not (created_at and row['created_at'] and row['created_at'] != created_at) -%}
+    {%- set held = namespace(ranges=[[row['start'], row['end']]]) -%}
+    {%- for parent in parent_rows if parent['recorded_at'] > row['recorded_at'] -%}
+      {%- set held.ranges = dbt_virtual.subtract_all(held.ranges, parent['start'], dbt_virtual.add_days(parent['end'], lookback)) -%}
+    {%- endfor -%}
+    {%- set settled = dbt_virtual.add_days(row['recorded_at'][:10], 1 - lookback) -%}
+    {%- for r in held.ranges -%}
+      {%- if r[0] < ([r[1], settled] | min) -%}{%- do counted.append([r[0], [r[1], settled] | min]) -%}{%- endif -%}
+      {%- if ([r[0], recent] | max) < r[1] -%}{%- do counted.append([[r[0], recent] | max, r[1]]) -%}{%- endif -%}
+    {%- endfor -%}
+  {%- endfor -%}
+  {{ return(dbt_virtual.merge_days(counted)) }}
+{%- endmacro %}
+
+
+{% macro missing_days(start, today, counted) -%}
+  {%- set missing = namespace(ranges=[[start, today]] if start < today else []) -%}
+  {%- for r in counted -%}
+    {%- set missing.ranges = dbt_virtual.subtract_all(missing.ranges, r[0], r[1]) -%}
+  {%- endfor -%}
+  {{ return(missing.ranges) }}
+{%- endmacro %}
+
+
+{% macro describe_days(ranges) -%}
+  {%- set parts = [] -%}
+  {%- set total = namespace(days=0) -%}
+  {%- for r in ranges -%}
+    {%- set count = (modules.datetime.date.fromisoformat(r[1]) - modules.datetime.date.fromisoformat(r[0])).days -%}
+    {%- set total.days = total.days + count -%}
+    {%- do parts.append(r[0] if count == 1 else r[0] ~ '..' ~ dbt_virtual.add_days(r[1], -1)) -%}
+  {%- endfor -%}
+  {{ return((parts | join(', ')) ~ ' (' ~ total.days ~ ' day(s))') }}
+{%- endmacro %}
+
+
+{% macro promotion_days(rows, to_env, phys_schema, source_schema, source_database=none) -%}
+  {#- For the release `rows` (`model_name, resource_type, fingerprint, physical_identifier, ...`): which tables
+      are tracked, so promotion judges them by their days and not by `build_quality`, and which of those, about to
+      become `to_env`'s table, miss days. One that `to_env` already uses is only reported. -#}
+  {%- set result = {'tracked': [], 'problems': []} -%}
+  {%- if dbt_virtual.interval_var_names() is none -%}
+    {{ return(result) }}
+  {%- endif -%}
+  {%- set identifiers = {} -%}
+  {%- for row in rows if row[1] == 'model' -%}
+    {%- do identifiers.update({row[0]: row[3]}) -%}
+  {%- endfor -%}
+  {%- set interval_nodes = [] -%}
+  {%- for node in graph.nodes.values() if dbt_virtual.records_days(node) and dbt_virtual.node_attr(node, 'name', '') in identifiers -%}
+    {%- do interval_nodes.append(node) -%}
+  {%- endfor -%}
+  {%- set registry_rel = adapter.get_relation(database=source_database or dbt_virtual.active_database(), schema=source_schema, identifier='_intervals') -%}
+  {%- if not interval_nodes or registry_rel is none
+        or 'origin' not in (adapter.get_columns_in_relation(registry_rel) | map(attribute='name') | map('lower') | list) -%}
+    {{ return(result) }}
+  {%- endif -%}
+  {%- set recorded = dbt_virtual.interval_rows(source_schema, identifiers.values() | list, source_database) -%}
+  {%- set target_rows = run_query("SELECT model_name, physical_identifier FROM "
+    ~ dbt_virtual.registry_relation(phys_schema, '_environments') ~ " WHERE environment = " ~ dbt_virtual.sql_string_literal(to_env)) -%}
+  {%- set in_target = {} -%}
+  {%- for r in (target_rows.rows if target_rows else []) -%}
+    {%- do in_target.update({r[0]: r[1].split('.')[-1]}) -%}
+  {%- endfor -%}
+  {%- set today = run_started_at.strftime('%Y-%m-%d') -%}
+
+  {%- for node in interval_nodes -%}
+    {%- set name = dbt_virtual.node_attr(node, 'name', '') -%}
+    {%- set identifier = identifiers[name] -%}
+    {%- set own = recorded.get(identifier, []) -%}
+    {%- if own | selectattr('origin', 'equalto', 'tracked') | list -%}
+      {%- do result['tracked'].append(name) -%}
+      {%- set declared = dbt_virtual.interval_declaration(node) -%}
+      {%- set parent_rows = [] -%}
+      {%- for parent in dbt_virtual.virtual_ancestors(node)['virtual'] if dbt_virtual.records_days(parent) -%}
+        {%- for row in recorded.get(identifiers.get(dbt_virtual.node_attr(parent, 'name', '')), []) if row['origin'] == 'built' -%}
+          {%- do parent_rows.append(row) -%}
+        {%- endfor -%}
+      {%- endfor -%}
+      {%- set table = api.Relation.create(database=source_database or dbt_virtual.active_database(), schema=source_schema,
+        identifier=identifier.split('.')[-1], type='table') -%}
+      {%- set counted = dbt_virtual.days_that_count(own, parent_rows, declared.get('lookback', 0) | int, today,
+        dbt_virtual.table_created_at(table)) -%}
+      {%- set missing = dbt_virtual.missing_days(dbt_virtual.parse_day(declared['start'], false), today, counted) -%}
+      {%- if missing -%}
+        {%- set text = name ~ ' misses ' ~ dbt_virtual.describe_days(missing) -%}
+        {%- if in_target.get(name) == identifier.split('.')[-1] -%}
+          {{ log("dbt-virtual promote [" ~ to_env ~ "] WARNING: " ~ text ~ "; " ~ to_env ~ " already uses this table.", info=True) }}
+        {%- else -%}
+          {%- do result['problems'].append(text) -%}
+        {%- endif -%}
+      {%- endif -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {{ return(result) }}
+{%- endmacro %}
+
+
+{% macro copy_intervals(phys_schema, source_identifier, target_identifier, source_schema, source_database) -%}
+  {#- A promotion into another location clones the table; its days go with it. -#}
+  {%- set rows = dbt_virtual.interval_rows(source_schema, [source_identifier], source_database).get(source_identifier, []) -%}
+  {%- if rows | selectattr('origin', 'equalto', 'tracked') | list -%}
+    {%- set table = api.Relation.create(database=dbt_virtual.active_database(), schema=phys_schema,
+      identifier=target_identifier.split('.')[-1], type='table') -%}
+    {%- set created_at = dbt_virtual.table_created_at(table) -%}
+    {%- set values = [] -%}
+    {%- for row in rows if row['origin'] != 'pending' -%}
+      {%- do values.append(dbt_virtual.interval_value_sql(row['model'], row['fingerprint'], target_identifier,
+        {'origin': row['origin'], 'start': row['start'], 'end': row['end'], 'recorded_at': row['recorded_at'], 'created_at': created_at})) -%}
+    {%- endfor -%}
+    {%- do dbt_virtual.write_interval_rows(phys_schema, dbt_virtual.identifiers_sql([target_identifier]) ~ " AND origin IS NOT NULL", values) -%}
+  {%- endif -%}
 {%- endmacro %}
