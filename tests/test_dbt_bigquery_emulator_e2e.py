@@ -726,6 +726,33 @@ def test_interval_days_are_recorded_and_inherited(tmp_path: Path) -> None:
         p.drop_everything()
 
 
+def test_promote_fill_rebuilds_a_table_built_over_a_window(tmp_path: Path, capfd: pytest.CaptureFixture) -> None:
+    # The `rebuild` half of `--fill`. The `interval` half needs dynamic `insert_overwrite`, which the emulator
+    # does not run.
+    p = BqProject(tmp_path, {"totals": "{{ config(materialized='table') }}\nselect 1 as id\n"})
+    yml = p.dir / "dbt_project.yml"
+    yml.write_text(
+        yml.read_text("utf-8").replace(
+            "    base_environment:", "    interval_vars: {start: from_day, end: to_day}\n    base_environment:"
+        ),
+        encoding="utf-8",
+    )
+    promote = ["promote", "--from", "staging", "--to", "prod", "--release", "r1", "--no-audit"]
+    promote += ["--compile-target", "staging"]
+    window = json.dumps({"from_day": "2026-01-01", "to_day": "2026-01-03"})
+    try:
+        assert p.cli("build", "--env", "staging", "--release", "r1", "--vars", window) == 0
+        capfd.readouterr()
+        assert p.cli(*promote) != 0
+        assert p.cli(*promote, "--fill", "--dry-run") == 0
+        assert "rebuild whole: totals" in capfd.readouterr().out
+
+        assert p.cli(*promote, "--fill") == 0
+        assert p.query(f"select id from `{PROJECT}.{p.schemas['prod']}.totals`") == [(1,)]
+    finally:
+        p.drop_everything()
+
+
 def test_only_production_writes_the_interval_table_it_uses(tmp_path: Path) -> None:
     # Static partitions and fixed fingerprints, as in the record-of-days test above.
     events = (

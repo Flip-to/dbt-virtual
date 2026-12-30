@@ -8,9 +8,8 @@ created_at: 2026-12-29T00:00:00Z
 updated_at: 2026-12-29T00:00:00Z
 ---
 
-PR 8 of `docs/specs/20261229_interval_tracking.md`. Not done: the spec's windowed `rebuild` table refill, ranges in
-`plan` (they are in `promote --fill --dry-run`), `rollback` listing missing days, and the comparison with a full
-build on a real downstream model in a sandbox.
+PR 8 of `docs/specs/20261229_interval_tracking.md`. The `rebuild` refill, the missing days in `plan` and `rollback`, and an emulator
+test followed in the next PR. Not done: the comparison with a full build on a real downstream model in a sandbox.
 
 ## A2V track
 

@@ -854,6 +854,13 @@ def cmd_plan(ns: argparse.Namespace) -> int:
         ],
     }
 
+    missing_days = []
+    if interval_vars(package_vars) is not None and INTERVAL in kinds.values():
+        # What the tables `--env` uses today miss; a plan must not fail because the registry cannot be read.
+        report = _missing_days(project_dir, {"from_env": ns.env, "to_env": ""}, ns.target or ns.env)
+        missing_days = report["missing"] if report else []
+        plan_summary["missing_days"] = missing_days
+
     if ns.format == "json":
         print(json.dumps(plan_summary, indent=2))
     else:
@@ -867,6 +874,11 @@ def cmd_plan(ns: argparse.Namespace) -> int:
                 + (f" fill={kinds[uid]}" if uid in kinds else "")
                 + (f" (no effect: below {no_effect[uid]}, which is not virtual)" if uid in no_effect else "")
             )
+        for entry in sorted(missing_days, key=lambda e: e["model"]):
+            ranges = merge_ranges(entry["ranges"])
+            days = ", ".join(f"{start}..{end - timedelta(days=1)}" for start, end in ranges)
+            total = sum((end - start).days for start, end in ranges)
+            print(f"  ! {entry['model']} misses {days} ({total} day(s)) in {ns.env}")
     return 0
 
 
@@ -1182,27 +1194,35 @@ def _missing_days(project_dir: Path, op_args: dict[str, object], target: str | N
     return None
 
 
-def _fill_release(ns: argparse.Namespace, project_dir: Path, expected: dict[str, str]) -> int:
-    """`promote --fill`: builds the missing days of the release in the environment that built it.
+def _fill_release(ns: argparse.Namespace, project_dir: Path, manifest: dict, expected: dict[str, str]) -> int:
+    """`promote --fill`: completes the release in the environment that built it.
 
-    DECISION(promote_fill_builds_in_the_releases_environment): there `ref()` reads that environment's parents, so a changed
-    child is built from the new parent, and the target keeps its old version until the promotion. 0 when nothing is
-    missing any more.
+    DECISION(promote_fill_builds_in_the_releases_environment): there `ref()` reads that environment's parents, so a
+    changed child is built from the new parent, and the target keeps its old version until the promotion. Parents
+    first: interval days wait for partial `table` parents, and a `table` for the days of its parents, because what
+    is read from an incomplete parent does not count. 0 when nothing is incomplete any more.
     """
     names = interval_vars(_package_vars(project_dir))
     if names is None:
         raise SystemExit("dbt-virtual promote --fill: needs vars.dbt_virtual.interval_vars.")
     target = ns.fill_target or ns.from_env
     op_args = {"from_env": ns.from_env, "to_env": ns.to_env, "release_id": ns.release}
-    previous: list | None = None
+    nodes = manifest["nodes"]
+    above = {
+        node["name"]: {nodes[parent]["name"] for parent in _ancestors(manifest, uid) if parent in nodes}
+        for uid, node in nodes.items()
+        if node.get("resource_type") == "model"
+    }
+    previous: tuple | None = None
     while True:
         report = _missing_days(project_dir, op_args, target)
         if report is None:
             return 1
-        missing = report["missing"]
-        if not missing:
+        missing, partial = report["missing"], report["partial"]
+        if not missing and not partial:
             return 0
-        changed = sorted(n for n, fp in report["fingerprints"].items() if n in expected and expected[n] != fp)
+        pending = {entry["model"] for entry in missing} | set(partial)
+        changed = sorted(n for n in pending if n in expected and expected[n] != report["fingerprints"][n])
         if changed:
             print(
                 f"dbt-virtual promote --fill: {', '.join(changed)} changed since release '{ns.release}' was built, "
@@ -1212,40 +1232,53 @@ def _fill_release(ns: argparse.Namespace, project_dir: Path, expected: dict[str,
             return 1
         ranges = merge_ranges([r for entry in missing for r in entry["ranges"]])
         total = sum((end - start).days for start, end in ranges)
-        for start, end in ranges:
-            print(f"dbt-virtual promote --fill: {start}..{end - timedelta(days=1)} ({(end - start).days} day(s))")
-        if ns.max_fill_days is not None and total > ns.max_fill_days:
-            print(
-                f"dbt-virtual promote --fill: {total} day(s) to fill, more than --max-fill-days {ns.max_fill_days}. "
-                "Nothing was built.",
-                file=sys.stderr,
-            )
+        if previous is None:
+            for start, end in ranges:
+                print(
+                    f"dbt-virtual promote --fill: {start}..{end - timedelta(days=1)} ({(end - start).days} day(s))"
+                )
+            if partial:
+                print(f"dbt-virtual promote --fill: rebuild whole: {', '.join(partial)}")
+            if ns.max_fill_days is not None and total > ns.max_fill_days:
+                print(
+                    f"dbt-virtual promote --fill: {total} day(s) to fill, more than --max-fill-days "
+                    f"{ns.max_fill_days}. Nothing was built.",
+                    file=sys.stderr,
+                )
+                return 1
+            if ns.dry_run:
+                return 0
+        if (missing, partial) == previous:
+            print("dbt-virtual promote --fill: the build did not complete the release. Stopped.", file=sys.stderr)
             return 1
-        if ns.dry_run:
-            return 0
-        if missing == previous:
-            print("dbt-virtual promote --fill: the build did not add the missing days. Stopped.", file=sys.stderr)
-            return 1
-        previous = missing
-        for start, end in ranges:
-            models = sorted(
-                entry["model"]
-                for entry in missing
-                if any(date.fromisoformat(a) < end and date.fromisoformat(b) > start for a, b in entry["ranges"])
-            )
-            dbt_vars = {
-                "_dbt_virtual_env": ns.from_env,
-                "_dbt_virtual_fps": report["fingerprints"],
-                names[0]: start.isoformat(),
-                names[1]: end.isoformat(),
-            }
-            rc = _run_build(
-                ["build", "--target", target, "--select", *models, "--vars", json.dumps(dbt_vars)],
-                project_dir,
-                target=target,
-                env=ns.from_env,
-                dbt_vars=dbt_vars,
-            )
+        previous = (missing, partial)
+
+        def build(
+            models: list[str], *flags: str, window: dict[str, str] | None = None, fps: dict = report["fingerprints"]
+        ) -> int:
+            dbt_vars = {"_dbt_virtual_env": ns.from_env, "_dbt_virtual_fps": fps, **(window or {})}
+            argv = ["build", "--target", target, *flags, "--select", *models, "--vars", json.dumps(dbt_vars)]
+            return _run_build(argv, project_dir, target=target, env=ns.from_env, dbt_vars=dbt_vars)
+
+        ready = [e for e in missing if not above.get(e["model"], set()) & set(partial)]
+        if ready:
+            for start, end in merge_ranges([r for entry in ready for r in entry["ranges"]]):
+                models = sorted(
+                    entry["model"]
+                    for entry in ready
+                    if any(date.fromisoformat(a) < end and date.fromisoformat(b) > start for a, b in entry["ranges"])
+                )
+                rc = build(models, window={names[0]: start.isoformat(), names[1]: end.isoformat()})
+                if rc != 0:
+                    return rc
+        else:
+            waiting = {entry["model"] for entry in missing}
+            tables = [name for name in partial if not above.get(name, set()) & waiting]
+            rc = build(tables, "--full-refresh")
+            if rc != 0:
+                return rc
+            args = json.dumps({"from_env": ns.from_env, "release_id": ns.release, "models": tables})
+            rc = _run_dbt(["run-operation", "virtual_mark_rebuilt", "--args", args, "--target", target], project_dir)
             if rc != 0:
                 return rc
 
@@ -1305,7 +1338,7 @@ def cmd_promote(ns: argparse.Namespace) -> int:
         fps = compute_manifest_fingerprints(manifest, known_schemas=ns.known_schemas)
         op_args["expected_fps_json"] = json.dumps({fp.name: fp.fingerprint for fp in fps.values()})
         if ns.fill:
-            rc = _fill_release(ns, project_dir, {fp.name: fp.fingerprint for fp in fps.values()})
+            rc = _fill_release(ns, project_dir, manifest, {fp.name: fp.fingerprint for fp in fps.values()})
             if rc != 0 or ns.dry_run:
                 return rc
     return _run_locked_operation(

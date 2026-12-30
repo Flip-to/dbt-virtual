@@ -12,7 +12,7 @@ Every subcommand accepts the global flag `--project-dir <path>` (default: curren
 ## 1. CLI Subcommands (`dbt-virtual`)
 
 ### `dbt-virtual plan`
-Runs `dbt compile --target <env>` (unless `--skip-compile`), computes Merkle-DAG fingerprints from `target/manifest.json`, writes `.dbt_virtual/fingerprints.json`, and classifies each virtualized node (`REUSE`, `SEED_INCREMENTAL`, `FULL_BUILD`, `ROUTINE_DEPLOY`).
+Runs `dbt compile --target <env>` (unless `--skip-compile`), computes Merkle-DAG fingerprints from `target/manifest.json`, writes `.dbt_virtual/fingerprints.json`, and classifies each virtualized node (`REUSE`, `SEED_INCREMENTAL`, `FULL_BUILD`, `ROUTINE_DEPLOY`). With `interval_vars` it also lists the days that the `interval` tables `--env` uses today are missing (`missing_days` in `--format json`); this reads the registry through dbt.
 
 ```bash
 dbt-virtual status --env staging --base-env prod --output state.json
@@ -188,7 +188,7 @@ dbt-virtual promote \
 |---|---|---|
 | `--from` / `--to` | `staging` / `prod` | Source and target environments. |
 | `--release` | required | Release to promote. |
-| `--fill` | `False` | First build, in the `--from` environment, the days that tracked `interval` tables of the release miss, then promote. One `dbt build` per continuous range, which can build again some days that exist. The target keeps its old version until the promotion. It needs `interval_vars`, the code must be the release's, and it cannot be used with `--skip-fingerprint-check` or `--source-location`. It does not rebuild a partial `table` or `preview_only` table: those are still refused. |
+| `--fill` | `False` | First build, in the `--from` environment, the days that tracked `interval` tables of the release miss, then promote. One `dbt build` per continuous range, which can build again some days that exist. The target keeps its old version until the promotion. It needs `interval_vars`, the code must be the release's, and it cannot be used with `--skip-fingerprint-check` or `--source-location`. It also rebuilds, whole and with `--full-refresh`, a `table` model that the release holds as `partial`, after the days above it are filled. A `preview_only` table is always refused. |
 | `--dry-run` | `False` | With `--fill`: show the day ranges and stop. |
 | `--max-fill-days` | unlimited | With `--fill`: refuse to build more days than this. |
 | `--fill-target` | `--from` | With `--fill`: the dbt `--target` of the builds. |
@@ -207,7 +207,7 @@ dbt-virtual promote \
 ---
 
 ### `dbt-virtual rollback`
-Instantly repoints all views and redeploys all routines in `--env` (`prod`) to the target release (or the previous promoted release if `--to-release` is omitted). It takes the same lease lock as `promote` (`--no-lock`, `--lock-owner`) and first checks that every physical table of the target release still exists, failing before any change if `gc` dropped one. A legacy table left at the environment path by `adopt --keep-existing-table` is replaced by the view; the lock is released if the rollback fails. Undone releases are marked `rolled_back`, so running it again goes one more release back:
+Instantly repoints all views and redeploys all routines in `--env` (`prod`) to the target release (or the previous promoted release if `--to-release` is omitted). It takes the same lease lock as `promote` (`--no-lock`, `--lock-owner`) and first checks that every physical table of the target release still exists, failing before any change if `gc` dropped one. A legacy table left at the environment path by `adopt --keep-existing-table` is replaced by the view; the lock is released if the rollback fails. Undone releases are marked `rolled_back`, so running it again goes one more release back. A tracked `interval` table of the target release that misses days is rolled back all the same, with a warning that lists them:
 
 ```bash
 # Roll back prod to the immediately preceding release
