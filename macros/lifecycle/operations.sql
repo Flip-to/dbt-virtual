@@ -745,6 +745,12 @@
 
   {#- A run without a release can have rebuilt a table of this one over a window since. -#}
   {%- set table_quality = dbt_virtual.physical_table_quality(src_schema, src_db) if release_rows | selectattr(1, 'equalto', 'model') | list | length > 0 else {} -%}
+  {#- The latest registration of a tracked table can say `partial` as well; its days were checked above. -#}
+  {%- set tracked_tables = [] -%}
+  {%- for row in release_rows if row[0] in days['tracked'] and row[1] == 'model' -%}
+    {%- do tracked_tables.append(row[3].split('.')[-1]) -%}
+    {%- do table_quality.update({row[3].split('.')[-1]: 'full'}) -%}
+  {%- endfor -%}
   {#- Nothing left to deploy is not an unsealed or stale release. -#}
   {%- set guard_problems = dbt_virtual.promotion_guard_problems(
     release_rows, to_env, release_id, expected_fps_json, allow_unsealed, require_sealed, 7, 8 if release_id != '' else none, table_quality
@@ -753,7 +759,8 @@
     {#- `clone_into_location` keeps a table the target already has, so that copy must be complete too. -#}
     {%- set target_quality = dbt_virtual.physical_table_quality(phys_schema) -%}
     {%- set cut_copies = [] -%}
-    {%- for row in release_rows if row[1] == 'model' and target_quality.get(row[3].split('.')[-1]) == 'partial'
+    {%- for row in release_rows if row[1] == 'model' and row[3].split('.')[-1] not in tracked_tables
+          and target_quality.get(row[3].split('.')[-1]) == 'partial'
           and adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier=row[3].split('.')[-1]) is not none -%}
       {%- do cut_copies.append(row[3].split('.')[-1]) -%}
     {%- endfor -%}
