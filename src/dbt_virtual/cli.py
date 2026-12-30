@@ -12,6 +12,7 @@ import subprocess
 import sys
 import uuid
 from collections.abc import Sequence
+from datetime import date, timedelta
 from pathlib import Path
 from typing import ClassVar
 
@@ -32,6 +33,7 @@ from dbt_virtual.intervals import (
     fill_kinds,
     interval_vars,
     interval_writers,
+    merge_ranges,
 )
 from dbt_virtual.planner import (
     NodePlanAction,
@@ -1169,6 +1171,85 @@ def cmd_run(ns: argparse.Namespace) -> int:
     )
 
 
+def _missing_days(project_dir: Path, op_args: dict[str, object], target: str | None) -> dict | None:
+    """What `virtual_missing_days` reports; None when it failed (its output was printed)."""
+    result = _run_operation(project_dir, "virtual_missing_days", op_args, target)
+    for line in result.stdout.splitlines():
+        if result.returncode == 0 and "DBT_VIRTUAL_MISSING_JSON:" in line:
+            return json.loads(line.split("DBT_VIRTUAL_MISSING_JSON:", 1)[1].strip())
+    print(result.stdout, end="")
+    print(result.stderr, file=sys.stderr, end="")
+    return None
+
+
+def _fill_release(ns: argparse.Namespace, project_dir: Path, expected: dict[str, str]) -> int:
+    """`promote --fill`: builds the missing days of the release in the environment that built it.
+
+    DECISION(promote_fill_builds_in_the_releases_environment): there `ref()` reads that environment's parents, so a changed
+    child is built from the new parent, and the target keeps its old version until the promotion. 0 when nothing is
+    missing any more.
+    """
+    names = interval_vars(_package_vars(project_dir))
+    if names is None:
+        raise SystemExit("dbt-virtual promote --fill: needs vars.dbt_virtual.interval_vars.")
+    target = ns.fill_target or ns.from_env
+    op_args = {"from_env": ns.from_env, "to_env": ns.to_env, "release_id": ns.release}
+    previous: list | None = None
+    while True:
+        report = _missing_days(project_dir, op_args, target)
+        if report is None:
+            return 1
+        missing = report["missing"]
+        if not missing:
+            return 0
+        changed = sorted(n for n, fp in report["fingerprints"].items() if n in expected and expected[n] != fp)
+        if changed:
+            print(
+                f"dbt-virtual promote --fill: {', '.join(changed)} changed since release '{ns.release}' was built, "
+                "so filling would write other code into its tables. Build a new release.",
+                file=sys.stderr,
+            )
+            return 1
+        ranges = merge_ranges([r for entry in missing for r in entry["ranges"]])
+        total = sum((end - start).days for start, end in ranges)
+        for start, end in ranges:
+            print(f"dbt-virtual promote --fill: {start}..{end - timedelta(days=1)} ({(end - start).days} day(s))")
+        if ns.max_fill_days is not None and total > ns.max_fill_days:
+            print(
+                f"dbt-virtual promote --fill: {total} day(s) to fill, more than --max-fill-days {ns.max_fill_days}. "
+                "Nothing was built.",
+                file=sys.stderr,
+            )
+            return 1
+        if ns.dry_run:
+            return 0
+        if missing == previous:
+            print("dbt-virtual promote --fill: the build did not add the missing days. Stopped.", file=sys.stderr)
+            return 1
+        previous = missing
+        for start, end in ranges:
+            models = sorted(
+                entry["model"]
+                for entry in missing
+                if any(date.fromisoformat(a) < end and date.fromisoformat(b) > start for a, b in entry["ranges"])
+            )
+            dbt_vars = {
+                "_dbt_virtual_env": ns.from_env,
+                "_dbt_virtual_fps": report["fingerprints"],
+                names[0]: start.isoformat(),
+                names[1]: end.isoformat(),
+            }
+            rc = _run_build(
+                ["build", "--target", target, "--select", *models, "--vars", json.dumps(dbt_vars)],
+                project_dir,
+                target=target,
+                env=ns.from_env,
+                dbt_vars=dbt_vars,
+            )
+            if rc != 0:
+                return rc
+
+
 def cmd_promote(ns: argparse.Namespace) -> int:
     project_dir = Path(ns.project_dir).resolve()
     # DECISION(listed_envs_are_persistent): auditing is on by default when promoting into the base
@@ -1202,6 +1283,10 @@ def cmd_promote(ns: argparse.Namespace) -> int:
         "data_diff_max_mismatch_pct": getattr(ns, "max_mismatch_pct", None),
         **_source_location_args(ns.source_location),
     }
+    if ns.fill and (ns.skip_fingerprint_check or ns.source_location):
+        raise SystemExit("dbt-virtual promote --fill: not with --skip-fingerprint-check or --source-location.")
+    if ns.dry_run and not ns.fill:
+        raise SystemExit("dbt-virtual promote: --dry-run needs --fill.")
     if ns.skip_fingerprint_check:
         print(
             "dbt-virtual promote: WARNING fingerprint check skipped (--skip-fingerprint-check); a table "
@@ -1219,6 +1304,10 @@ def cmd_promote(ns: argparse.Namespace) -> int:
         manifest, _ = _without_interval_dates(manifest, project_dir, ["compile", "--target", compile_target], {})
         fps = compute_manifest_fingerprints(manifest, known_schemas=ns.known_schemas)
         op_args["expected_fps_json"] = json.dumps({fp.name: fp.fingerprint for fp in fps.values()})
+        if ns.fill:
+            rc = _fill_release(ns, project_dir, {fp.name: fp.fingerprint for fp in fps.values()})
+            if rc != 0 or ns.dry_run:
+                return rc
     return _run_locked_operation(
         ["run-operation", "virtual_promote", "--args", json.dumps(op_args)],
         project_dir,
@@ -1653,6 +1742,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_promote.add_argument("--from", dest="from_env", default="staging", help="Source environment.")
     p_promote.add_argument("--to", dest="to_env", default="prod", help="Target environment.")
     p_promote.add_argument("--release", required=True, help="Release ID to promote.")
+    p_promote.add_argument(
+        "--fill",
+        action="store_true",
+        help="First build the days that interval tables of the release miss, in the --from environment.",
+    )
+    p_promote.add_argument("--dry-run", action="store_true", help="With --fill: show the day ranges and stop.")
+    p_promote.add_argument("--max-fill-days", type=int, default=None, help="With --fill: refuse to build more days.")
+    p_promote.add_argument("--fill-target", default=None, help="dbt --target of the fill (default: --from).")
     p_promote.add_argument(
         "--audit",
         action=argparse.BooleanOptionalAction,

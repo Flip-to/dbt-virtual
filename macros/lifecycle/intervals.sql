@@ -700,7 +700,7 @@
   {#- For the release `rows` (`model_name, resource_type, fingerprint, physical_identifier, ...`): which tables
       are tracked, so promotion judges them by their days and not by `build_quality`, and which of those, about to
       become `to_env`'s table, miss days. One that `to_env` already uses is only reported. -#}
-  {%- set result = {'tracked': [], 'problems': []} -%}
+  {%- set result = {'tracked': [], 'problems': [], 'missing': []} -%}
   {%- if dbt_virtual.interval_var_names() is none -%}
     {{ return(result) }}
   {%- endif -%}
@@ -750,11 +750,31 @@
           {{ log("dbt-virtual promote [" ~ to_env ~ "] WARNING: " ~ text ~ "; " ~ to_env ~ " already uses this table.", info=True) }}
         {%- else -%}
           {%- do result['problems'].append(text) -%}
+          {%- do result['missing'].append({'model': name, 'ranges': missing}) -%}
         {%- endif -%}
       {%- endif -%}
     {%- endif -%}
   {%- endfor -%}
   {{ return(result) }}
+{%- endmacro %}
+
+
+{% macro virtual_missing_days(from_env, to_env, release_id, location=none) -%}
+  {#- run-operation for `promote --fill`: the days that `promote` would find missing, and the fingerprints of the
+      release, as one `DBT_VIRTUAL_MISSING_JSON:` line. Changes nothing. -#}
+  {%- set phys_schema = dbt_virtual.physical_schema_for(location) -%}
+  {%- set rows = run_query("SELECT model_name, resource_type, fingerprint, physical_identifier FROM "
+    ~ dbt_virtual.registry_relation(phys_schema, '_releases') ~ " WHERE release_id = " ~ dbt_virtual.sql_string_literal(release_id)
+    ~ " AND source_environment = " ~ dbt_virtual.sql_string_literal(from_env)) -%}
+  {%- if not rows or not rows.rows -%}
+    {{ exceptions.raise_compiler_error("dbt-virtual: release '" ~ release_id ~ "' of environment '" ~ from_env ~ "' is not registered.") }}
+  {%- endif -%}
+  {%- set fingerprints = {} -%}
+  {%- for row in rows.rows -%}
+    {%- do fingerprints.update({row[0]: row[2]}) -%}
+  {%- endfor -%}
+  {%- set days = dbt_virtual.promotion_days(rows.rows, to_env, phys_schema, phys_schema) -%}
+  {{ log("DBT_VIRTUAL_MISSING_JSON:" ~ tojson({'fingerprints': fingerprints, 'missing': days['missing']}), info=True) }}
 {%- endmacro %}
 
 
