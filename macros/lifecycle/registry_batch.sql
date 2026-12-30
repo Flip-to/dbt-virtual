@@ -178,9 +178,7 @@
         'build_quality': qualities[row['name']]
       }) -%}
     {%- endfor -%}
-    {%- for statement_sql in dbt_virtual.mark_tables_partial_sql(phys_schema, rebuilt_partial) -%}
-      {%- do dbt_virtual.exec_sql_statement(statement_sql) -%}
-    {%- endfor -%}
+    {%- do dbt_virtual.mark_tables_partial(phys_schema, rebuilt_partial) -%}
     {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.upsert_environment_pointers_sql(phys_schema, env_name, env_rows)) -%}
 
     {%- if release_id != '' -%}

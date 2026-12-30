@@ -102,6 +102,17 @@ def test_cross_location_promote_refuses_when_the_targets_own_copy_is_partial() -
         assert any("CLONE" in q for q in h.executed_queries) is not exists
 
 
+def test_cross_location_promote_records_the_quality_that_decided() -> None:
+    """The release row still says `partial`, but its table was rebuilt in full since."""
+    h = _harness()
+    h.existing_relations.add(("ci_proj", "phys_ci", "orders__fp1"))
+    rows = [(*RELEASE_ROWS[0][:7], "partial", RELEASE_ROWS[0][8])]
+    h.query_responses.extend([FakeResult(rows), FakeResult([("phys_ci.orders__fp1", "full")])])
+    h.call_macro("virtual_promote", from_env="pr_42", to_env="prod", release_id="pr_42_abc")
+    written = [q for q in h.executed_queries if q.startswith(("MERGE", "INSERT INTO `prod_proj`.`phys_prod`._releases"))]
+    assert len(written) == 2 and all("'full'" in q and "'partial'" not in q for q in written)
+
+
 def test_cross_location_preflight_checks_the_source_tables() -> None:
     h = _harness()  # the CI table does not exist
     h.query_responses.extend([FakeResult(RELEASE_ROWS), FakeResult([])])

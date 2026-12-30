@@ -47,7 +47,7 @@ A rollback records the table's latest registered quality; the release row counts
 registration has no quality (written before the column existed).
 A view or routine is taken from the release's complete row when it has one.
 A run that rebuilds a table over a window marks every registration of that table, so the mark outlives the pointer of the
-environment that ran it (two more statements per run on BigQuery, only when such a table was rebuilt). For a table, `promote`
+environment that ran it (two more statements, only when such a table was rebuilt). For a table, `promote`
 goes by the latest registration: a later complete rebuild clears the mark.
 This replaces "when the release row or the table's latest registration says so" of
 `docs/decisions/20261228_reuse_partial_tables_of_the_same_window.md`.
@@ -88,7 +88,8 @@ costs a rebuild or one line of config.
   `promote` reads each table's latest quality once per location (twice with several locations, or across
   projects: source and target).
   The quality is written in the rows' own statements, with no `UPDATE` after them; a rebuilt partial
-  table costs two `UPDATE`s before them, for its earlier rows.
+  table costs two `UPDATE`s before them, for its earlier rows: per location and 200 objects, or per model with
+  `registry_write_mode: per_model`. `promote` writes the quality with the pointer, one `UPDATE` less per location.
 - Still not seen: windows given as numbers, environment variables or `dbt_project.yml` vars.
 - A table recorded as complete, overwritten over a window by a build that stops before it registers, stays recorded
   as complete (`docs/tech_debt/partial_run_can_overwrite_a_full_table.md`).

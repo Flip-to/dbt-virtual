@@ -172,7 +172,8 @@ def test_promote_deploys_a_view_again_that_the_target_holds_as_partial() -> None
         [FakeResult([(*row, None, 2, None, "full", "2026-11-04")]), FakeResult([(*row, None, "partial")])]
     )
     harness.call_macro("virtual_promote", from_env="staging", to_env="prod", release_id="r1")
-    assert not any("SET build_quality = 'full'" in q for q in harness.executed_queries)
+    pointer = next(q for q in harness.executed_queries if q.lstrip().startswith("MERGE"))
+    assert "'partial'" in pointer and "'full'" not in pointer
 
 
 def test_a_cut_view_without_ddl_in_the_release_stays_partial_on_postgres_and_in_a_rollback() -> None:
@@ -183,7 +184,8 @@ def test_a_cut_view_without_ddl_in_the_release_stays_partial_on_postgres_and_in_
         [FakeResult([(*row, None, 2, None, "full", "2026-11-04")]), FakeResult([(*row, None, "partial")])]
     )
     postgres.call_macro("virtual_promote", from_env="staging", to_env="prod", release_id="r1")
-    assert any("SET build_quality = 'partial'" in q and "'recent'" in q for q in postgres.executed_queries)
+    pointer = next(q for q in postgres.executed_queries if "INSERT INTO" in q and "_environments" in q)
+    assert "'partial'" in pointer and "'full'" not in pointer
 
     harness = _harness()
 
@@ -233,11 +235,12 @@ def test_rollback_records_the_latest_quality_of_a_table() -> None:
         assert f"'{recorded}'" in pointer and f"'{'full' if recorded == 'partial' else 'partial'}'" not in pointer
 
 
-def test_promote_resets_a_stale_partial_flag_of_the_target_pointer() -> None:
+def test_promote_writes_the_quality_with_the_pointer() -> None:
     harness = _harness()
     _promote(harness, _release_rows())
-    reset = [q for q in harness.executed_queries if "SET build_quality = 'full'" in q]
-    assert len(reset) == 1 and "model_name IN ('events', 'orders')" in reset[0]
+    pointers = [q for q in harness.executed_queries if q.lstrip().startswith("MERGE")]
+    assert len(pointers) == 2 and all("'full'" in q for q in pointers)
+    assert not any("SET build_quality =" in q for q in harness.executed_queries)
 
 
 def test_export_state_lists_partial_physical_tables_by_latest_registration() -> None:

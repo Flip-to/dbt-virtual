@@ -764,7 +764,6 @@
   {%- endset -%}
   {%- set existing_env_res = run_query(existing_env_query) -%}
   {%- set cut_objects = [] -%}
-  {%- set not_deployed = [] -%}
   {%- set existing_fp_map = {} -%}
   {%- set existing_ident_map = {} -%}
   {%- set existing_type_map = {} -%}
@@ -793,6 +792,8 @@
     {%- set schema_key = item['schema_key'] -%}
     {%- set to_schema = dbt_virtual.env_schema_for(to_env, schema_key) -%}
     {%- do promoted_names.append(model_name) -%}
+    {#- Everything promoted here passed the guard; only an object that nothing deploys keeps the cut version it had. -#}
+    {%- set new_quality = 'full' -%}
 
     {%- if resource_type == 'model' -%}
       {%- set target_phys_ident = (phys_schema ~ '.' ~ phys_ident.split('.')[-1]) if cross else phys_ident -%}
@@ -849,7 +850,9 @@
         {%- endif -%}
       {%- else -%}
         {{ log("dbt-virtual WARNING: promote [" ~ to_env ~ "]: " ~ resource_type ~ " " ~ model_name ~ " was not deployed: no complete build with `--release` recorded its DDL.", info=True) }}
-        {%- do not_deployed.append(model_name) -%}
+        {%- if model_name in cut_objects -%}
+          {%- set new_quality = 'partial' -%}
+        {%- endif -%}
       {%- endif -%}
     {%- endif -%}
 
@@ -857,16 +860,10 @@
       {#- Save the state the environment holds for the table it is leaving, before it is replaced. -#}
       {%- do dbt_virtual.companion_depart(dbt_virtual.virtual_node_by_name(model_name), to_env, fp) -%}
     {%- endif -%}
-    {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.upsert_environment_pointer_sql(
-      phys_schema,
-      to_env,
-      model_name,
-      resource_type,
-      fp,
-      target_phys_ident,
-      release_id,
-      schema_key
-    )) -%}
+    {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.upsert_environment_pointers_sql(phys_schema, to_env, [{
+      'name': model_name, 'resource_type': resource_type, 'fingerprint': fp, 'physical_identifier': target_phys_ident,
+      'release_id': release_id, 'schema_key': schema_key, 'build_quality': new_quality
+    }])) -%}
     {%- if resource_type == 'model' and not unchanged -%}
       {#- The promoted table and the environment's companion state (e.g. an incremental manifest)
           must describe the same data. A cross-location release is registered in the source
@@ -879,7 +876,7 @@
     {%- endif -%}
     {%- if cross -%}
       {%- do cross_release_values.append(dbt_virtual.promoted_release_values_sql(
-        release_id, from_env, to_env, item, target_phys_ident, src_db
+        release_id, from_env, to_env, dict(item, build_quality=new_quality if item['build_quality'] else none), target_phys_ident, src_db
       )) -%}
     {%- endif -%}
   {%- endfor -%}
@@ -911,23 +908,6 @@
         ~ " WHERE environment = '" ~ to_env ~ "' AND model_name = '" ~ old_name ~ "'"
       ) -%}
     {%- endif -%}
-  {%- endfor -%}
-
-  {#- The pointer upsert keeps the old `build_quality` (MERGE) or clears it (DELETE and INSERT). Everything promoted
-      here passed the guard, but an object that was not deployed keeps the cut version it had. -#}
-  {%- set still_cut = cut_objects | select('in', not_deployed) | list -%}
-  {%- for new_quality, names, stale in [
-    ('full', promoted_names | reject('in', still_cut) | list, "build_quality = 'partial'"),
-    ('partial', still_cut, "build_quality IS NULL")
-  ] if names -%}
-    {%- set literals = [] -%}
-    {%- for name in names -%}
-      {%- do literals.append("'" ~ name ~ "'") -%}
-    {%- endfor -%}
-    {%- do dbt_virtual.exec_ddl_dml(
-      "UPDATE " ~ dbt_virtual.registry_relation(phys_schema, '_environments') ~ " SET build_quality = '" ~ new_quality ~ "'"
-      ~ " WHERE environment = '" ~ to_env ~ "' AND " ~ stale ~ " AND model_name IN (" ~ (literals | join(', ')) ~ ")"
-    ) -%}
   {%- endfor -%}
 
   {%- if cross and release_id != '' -%}
@@ -1365,7 +1345,7 @@
     {%- set routine_ddl = item['routine_ddl'] -%}
     {%- set schema_key = item['schema_key'] -%}
     {%- set env_schema = dbt_virtual.env_schema_for(env, schema_key) -%}
-    {%- set new_quality = (quality.get(phys_ident.split('.')[-1]) if resource_type == 'model' else none) or item['build_quality'] or 'full' -%}
+    {%- set new_quality = dbt_virtual.latest_quality(quality, resource_type, phys_ident, item['build_quality']) -%}
     {%- do rollback_names.append(model_name) -%}
     {%- if env_schema not in ensured_schemas -%}
       {%- do dbt_virtual.ensure_schema_exists(env_schema, location) -%}

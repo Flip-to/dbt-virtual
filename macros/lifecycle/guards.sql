@@ -117,17 +117,17 @@
 {%- endmacro %}
 
 
-{% macro mark_table_partial(phys_schema, table) -%}
-  {#- Before a run over a window creates again a registered table that is gone. Written first, so it holds when the
-      model fails, when only some microbatch batches succeed, and in a `dbt retry`. -#}
-  {%- for statement_sql in dbt_virtual.mark_tables_partial_sql(phys_schema, [table]) -%}
+{% macro mark_tables_partial(phys_schema, tables) -%}
+  {#- Also called before a run over a window creates again a registered table that is gone: written first, it holds when
+      the model fails, when only some microbatch batches succeed, and in a `dbt retry`. -#}
+  {%- for statement_sql in dbt_virtual.mark_tables_partial_sql(phys_schema, tables) -%}
     {%- do dbt_virtual.exec_sql_statement(statement_sql) -%}
   {%- endfor -%}
 {%- endmacro %}
 
 
 {% macro mark_gone_tables_partial(nodes) -%}
-  {#- `mark_table_partial` for a `--full-refresh`, which seeds nothing: every registered table of `nodes` that is gone. -#}
+  {#- `mark_tables_partial` for a `--full-refresh`, which seeds nothing: every registered table of `nodes` that is gone. -#}
   {%- set registered = {} -%}
   {%- for node in nodes -%}
     {%- set phys_schema = dbt_virtual.physical_schema_for_node(node) -%}
@@ -138,7 +138,7 @@
     {%- set table_rel = dbt_virtual.incremental_table_relation(node, phys_schema) -%}
     {%- if registered[phys_schema].get(table_rel.identifier, 'partial') != 'partial'
           and dbt_virtual.find_physical_table(table_rel, true) is none -%}
-      {%- do dbt_virtual.mark_table_partial(phys_schema, table_rel.identifier) -%}
+      {%- do dbt_virtual.mark_tables_partial(phys_schema, [table_rel.identifier]) -%}
     {%- endif -%}
   {%- endfor -%}
 {%- endmacro %}
@@ -334,10 +334,17 @@
 {%- endmacro %}
 
 
+{% macro latest_quality(table_quality, resource_type, physical_identifier, row_quality) -%}
+  {#- The `build_quality` that counts for a release row: the latest registration of its table (`physical_table_quality`),
+      else the row's own. -#}
+  {{ return((table_quality.get((physical_identifier or '').split('.')[-1]) if resource_type == 'model' else none) or row_quality or 'full') }}
+{%- endmacro %}
+
+
 {% macro promotion_guard_problems(rows, to_env, release_id, expected_fps, allow_unsealed, require_sealed, build_quality_index, sealed_at_index, table_quality={}) -%}
   {#- Returns a list of reasons the registry rows of one release (or environment) must not be
       promoted. Rows are `model_name, resource_type, fingerprint, ...`; the guard columns are read
-      with `row_value`, so a row without them (older callers) counts as full and legacy. the latest
+      with `row_value`, so a row without them (older callers) counts as full and legacy. The latest
       registration of a table, in `table_quality` (`physical_table_quality`), decides over its release row. -#}
   {%- set problems = [] -%}
 
@@ -365,7 +372,7 @@
   {%- set tracked = namespace(value=false, sealed=false) -%}
   {%- for row in rows -%}
     {%- set quality = dbt_virtual.row_value(row, build_quality_index) -%}
-    {%- if ((table_quality.get((row[3] or '').split('.')[-1]) if row[1] == 'model' else none) or quality) == 'partial' -%}
+    {%- if dbt_virtual.latest_quality(table_quality, row[1], row[3], quality) == 'partial' -%}
       {%- do partial.append(row[0]) -%}
     {%- endif -%}
     {%- if quality is not none -%}

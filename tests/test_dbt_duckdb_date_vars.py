@@ -361,5 +361,6 @@ def test_the_partial_mark_of_a_rebuilt_table_outlives_the_pointer_that_wrote_it(
     assert "built partially" in refused.stdout and "totals" in refused.stdout
 
     assert proj.cli("build", "--env", "staging", "--full-refresh") == 0  # complete again, outside the release
-    proj.operation("virtual_promote", {**promote, "allow_unsealed": True})  # `per_model` never seals
-    assert set(_quality(proj, "prod")) == {"totals"} and "partial" not in _quality(proj, "prod").values()
+    for _ in range(2):  # the pointer of the first promotion is now the latest registration
+        proj.operation("virtual_promote", {**promote, "allow_unsealed": True})  # `per_model` never seals
+        assert _quality(proj, "prod") == {"totals": "full"}

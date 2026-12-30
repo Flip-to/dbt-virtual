@@ -375,7 +375,7 @@
       {%- if registered[target_rel.identifier] == 'partial' and not has_window -%}
         {%- do created.setdefault(phys_schema, []).append(target_rel.identifier) -%}
       {%- elif registered[target_rel.identifier] != 'partial' and has_window -%}
-        {%- do dbt_virtual.mark_table_partial(phys_schema, target_rel.identifier) -%}
+        {%- do dbt_virtual.mark_tables_partial(phys_schema, [target_rel.identifier]) -%}
       {%- endif -%}
     {%- endif -%}
     {%- set cloned = false -%}
