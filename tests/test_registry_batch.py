@@ -119,9 +119,9 @@ def test_flush_registry_is_a_noop_for_per_model_mode_and_compile() -> None:
 
 def test_flush_registry_completes_and_seals_the_release_in_both_modes() -> None:
     for mode in ("batch", "per_model"):
-        for failed in (False, True):
+        for failed in (None, "error", "partial success"):
             harness = _harness(cfg={"registry_write_mode": mode}, _dbt_virtual_snapshot=True)
-            harness.call_macro("flush_registry", _results() if failed else [r for r in _results() if r.status == "success"])
+            harness.call_macro("flush_registry", [r for r in _results() if r.status == "success"] + ([_model("m9", "fp9", status=failed)] if failed else []))
             seals = [q for q in harness.executed_queries if "SET sealed_at" in q]
             assert len(seals) == (0 if failed else 1), (mode, failed)
             # The post-hooks wrote the rows in `per_model` mode: they are not written again.

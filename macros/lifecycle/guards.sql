@@ -369,7 +369,7 @@
   {%- endif -%}
 
   {%- set partial = [] -%}
-  {%- set tracked = namespace(value=false, sealed=false) -%}
+  {%- set tracked = namespace(value=false, sealed=(rows | length) > 0) -%}
   {%- for row in rows -%}
     {%- set quality = dbt_virtual.row_value(row, build_quality_index) -%}
     {%- if dbt_virtual.latest_quality(table_quality, row[1], row[3], quality) == 'partial' -%}
@@ -378,8 +378,9 @@
     {%- if quality is not none -%}
       {%- set tracked.value = true -%}
     {%- endif -%}
-    {%- if sealed_at_index is not none and dbt_virtual.row_value(row, sealed_at_index) is not none -%}
-      {%- set tracked.sealed = true -%}
+    {#- A failed rebuild of a sealed release adds rows without a seal beside the sealed ones. -#}
+    {%- if sealed_at_index is not none and dbt_virtual.row_value(row, sealed_at_index) is none -%}
+      {%- set tracked.sealed = false -%}
     {%- endif -%}
   {%- endfor -%}
   {%- if partial | length > 0 -%}

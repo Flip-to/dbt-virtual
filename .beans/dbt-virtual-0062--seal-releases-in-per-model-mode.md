@@ -15,7 +15,7 @@ refused it. Found while testing PR 64.
 | Step | Who | Why | Evidence | When |
 |---|---|---|---|---|
 | Asked | Developer: Yuri Olive | `promote` refuses every release built in `per_model` mode | chat answer after PR #64 | 2026-12-30 |
-| Built | Agent: Claude (session 063ef052-160e-4993-bb03-b089ee12c219), approved by Yuri Olive | the mode only decides who writes the rows; the release step is shared | PR pending | 2026-12-30 |
+| Built | Agent: Claude (session 063ef052-160e-4993-bb03-b089ee12c219), approved by Yuri Olive | the mode only decides who writes the rows; the release step is shared | PR #65 | 2026-12-30 |
 | Proven | pending | | | |
 | Reviewed | pending | | | |
 | Shipped | pending | | | |

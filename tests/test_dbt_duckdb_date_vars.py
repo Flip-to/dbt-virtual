@@ -376,3 +376,20 @@ def test_a_release_is_complete_and_sealed_in_both_registry_modes(make_project_in
     assert rows == [("a", True), ("b", True)]  # `b` was not built by the release
     proj.operation("virtual_promote", {"from_env": "staging", "to_env": "prod", "release_id": "r1"})
     assert proj.query("SELECT v FROM analytics.b") == [("b",)]
+
+
+def test_a_release_built_again_holds_one_version_and_a_failed_rebuild_unseals_it(make_project_in_mode) -> None:
+    model = "{{{{ config(materialized='table') }}}}\nselect '{0}' as v\n"
+    proj = make_project_in_mode({"a": model.format("a1"), "b": model.format("b")})
+    assert proj.cli("build", "--env", "staging", "--release", "r1") == 0
+    proj.write_models({"a": model.format("a2"), "b": model.format("b")})
+    assert proj.cli("build", "--env", "staging", "--release", "r1") == 0
+    versions = proj.query("SELECT model_name, count(DISTINCT fingerprint) FROM analytics_physical._releases GROUP BY 1 ORDER BY 1")
+    assert versions == [("a", 1), ("b", 1)]
+
+    (proj.dir / "tests").mkdir(exist_ok=True)
+    (proj.dir / "tests" / "a_is_empty.sql").write_text("select * from {{ ref('a') }}", encoding="utf-8")
+    proj.write_models({"a": model.format("a3"), "b": model.format("b")})
+    assert proj.cli("build", "--env", "staging", "--release", "r1") != 0
+    refused = proj.operation("virtual_promote", {"from_env": "staging", "to_env": "prod", "release_id": "r1"}, expect_ok=False)
+    assert "release r1 is not sealed" in refused.stdout

@@ -1761,10 +1761,14 @@
   {%- do dbt_virtual.ensure_registry(location) -%}
 
   {%- set qualities = {} -%}
-  {%- set rel_rows = run_query("SELECT model_name, build_quality FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND status != 'expired' ORDER BY created_at ASC") -%}
+  {%- set versions = {} -%}
+  {%- set rel_rows = run_query("SELECT model_name, build_quality, fingerprint, source_environment FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND status != 'expired' ORDER BY created_at ASC") -%}
   {%- if rel_rows -%}
     {%- for row in rel_rows.rows -%}
       {%- do qualities.setdefault(row[0], []).append(dbt_virtual.row_value(row, 1)) -%}
+      {%- if dbt_virtual.row_value(row, 3) == env -%}
+        {%- do versions.setdefault(row[0], []).append(row[2]) -%}
+      {%- endif -%}
     {%- endfor -%}
   {%- endif -%}
   {#- A view (and every object with `registry_write_mode: per_model`) adds a row each time its release is built:
@@ -1777,6 +1781,18 @@
     {%- do dbt_virtual.exec_sql_statement(
       "DELETE FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND source_environment = '" ~ env
       ~ "' AND status = 'candidate' AND build_quality = 'partial' AND model_name IN (" ~ (names | join(', ')) ~ ")"
+    ) -%}
+  {%- endfor -%}
+
+  {#- So does the row of code this release was built from before: both versions would be promoted. -#}
+  {%- set superseded = [] -%}
+  {%- for name, fps in versions.items() if (fps | unique | list | length) > 1 -%}
+    {%- do superseded.append("(model_name = '" ~ name ~ "' AND fingerprint != '" ~ fps[-1] ~ "')") -%}
+  {%- endfor -%}
+  {%- for conditions in superseded | batch(200) -%}
+    {%- do dbt_virtual.exec_sql_statement(
+      "DELETE FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND source_environment = '" ~ env
+      ~ "' AND status = 'candidate' AND (" ~ (conditions | join(' OR ')) ~ ")"
     ) -%}
   {%- endfor -%}
 

@@ -340,7 +340,8 @@
     {%- set failed = [] -%}
     {%- for r in results -%}
       {%- set status = (r.status | string | lower) -%}
-      {%- if status.split('.')[-1] in ['error', 'fail'] -%}
+      {#- `partial success`: a microbatch model with failed batches. -#}
+      {%- if status.split('.')[-1] in ['error', 'fail', 'partial success', 'partialsuccess'] -%}
         {%- do failed.append(r) -%}
       {%- endif -%}
     {%- endfor -%}

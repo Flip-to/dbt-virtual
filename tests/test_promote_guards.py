@@ -349,6 +349,18 @@ def test_snapshot_release_drops_the_partial_row_of_an_object_built_again() -> No
     assert len(superseded) == 1 and "model_name IN ('recent')" in superseded[0]
 
 
+def test_snapshot_release_drops_the_row_of_an_earlier_version() -> None:
+    harness = _harness()
+    rows = [("a", "full", "fp1", "staging"), ("b", "full", "fp1", "staging"), ("c", "full", "fp1", "pr_1")]
+    rows += [("a", "full", "fp2", "staging"), ("b", "full", "fp1", "staging"), ("c", "full", "fp2", "staging")]
+    harness.query_responses.append(FakeResult(rows))
+    harness.call_macro("virtual_snapshot_release", env="staging", release_id="r1", models_json="{}")
+    superseded = [q for q in harness.executed_queries if q.startswith("DELETE") and "fingerprint !=" in q]
+    assert len(superseded) == 1 and superseded[0].endswith(
+        "source_environment = 'staging' AND status = 'candidate' AND ((model_name = 'a' AND fingerprint != 'fp2'))"
+    )
+
+
 def test_snapshot_release_stops_when_only_a_partial_build_recorded_the_ddl() -> None:
     harness = _harness()
     harness.query_responses.extend(
@@ -368,6 +380,8 @@ def test_snapshot_release_stops_when_only_a_partial_build_recorded_the_ddl() -> 
 def test_promote_refuses_an_unsealed_release_unless_allowed() -> None:
     unsealed = _release_rows(sealed=None)
     _assert_refused(_harness(), r"release r1 is not sealed", rows=unsealed)
+    # The seal of an earlier build does not cover a row that a failed rebuild added.
+    _assert_refused(_harness(), r"release r1 is not sealed", rows=[_release_rows()[0], unsealed[1]])
     allowed = _harness()
     _promote(allowed, unsealed, allow_unsealed=True)
     assert any("`analytics`.`orders`" in q for q in allowed.executed_queries)
