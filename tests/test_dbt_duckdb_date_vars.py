@@ -115,8 +115,10 @@ def test_full_refresh_over_dates_and_listed_vars(make_project) -> None:  # noqa:
     )  # fmt: skip
     assert _quality(proj, "prod")["events"] == "partial"
 
-    # Staging's pointer still says `full`, but a release completed from it must not.
-    assert _quality(proj, "staging")["events"] == "full"
+    # Staging points at the same table, so its pointer says so too.
+    assert _quality(proj, "staging")["events"] == "partial"
+    # An older package version left that pointer `full`: a release completed from it must still not be.
+    _write(proj, "UPDATE analytics_physical._environments SET build_quality = 'full' WHERE environment = 'staging'")
     proj.operation("virtual_snapshot_release", {
         "env": "staging", "release_id": "r1",
         "models_json": json.dumps({"events": {"materialized": "incremental"}, "totals": {"materialized": "table"}}),
