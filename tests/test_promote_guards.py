@@ -96,7 +96,10 @@ def _sync_sql(harness: MacroTestHarness, **vars_) -> str:
 
 
 def _qualities(sql: str) -> tuple[int, int]:
-    """How often the environment row and the release row say `full` and `partial`: one statement each, no UPDATE."""
+    """How often the environment row and the release row say `full` and `partial`: one statement each. A partial
+    table also marks its earlier rows (`mark_tables_partial_sql`)."""
+    sql, marks = re.subn(r"UPDATE \S+ SET build_quality = 'partial' WHERE [^;]*;", "", sql)
+    assert marks == (2 if "'partial'" in sql else 0)
     assert "SET build_quality =" not in sql.split("WHEN MATCHED")[0]
     return sql.count("'full'"), sql.count("'partial'")
 
@@ -172,6 +175,31 @@ def test_promote_deploys_a_view_again_that_the_target_holds_as_partial() -> None
     assert not any("SET build_quality = 'full'" in q for q in harness.executed_queries)
 
 
+def test_a_cut_view_without_ddl_in_the_release_stays_partial_on_postgres_and_in_a_rollback() -> None:
+    row = ("recent", "view", "fp1", "analytics.recent")
+    cfg = {"physical_schema": "analytics_physical", "env_schemas": {"prod": "analytics"}}
+    postgres = MacroTestHarness(vars_dict={"dbt_virtual": cfg}, adapter_type="postgres")
+    postgres.query_responses.extend(
+        [FakeResult([(*row, None, 2, None, "full", "2026-11-04")]), FakeResult([(*row, None, "partial")])]
+    )
+    postgres.call_macro("virtual_promote", from_env="staging", to_env="prod", release_id="r1")
+    assert any("SET build_quality = 'partial'" in q and "'recent'" in q for q in postgres.executed_queries)
+
+    harness = _harness()
+
+    def answer(sql: str):
+        if "routine_ddl_template" in sql and sql.lstrip().startswith("SELECT"):
+            return [(*row, None, None, "full")], []
+        if "schema_key, build_quality" in sql and "_environments" in sql and sql.lstrip().startswith("SELECT"):
+            return [("recent", "view", None, "partial")], []
+        return [], []
+
+    harness.query_executor = answer
+    harness.call_macro("virtual_rollback", env="prod", to_release="r1")
+    pointer = next(q for q in harness.executed_queries if q.lstrip().startswith("MERGE"))
+    assert "'partial'" in pointer and "'full'" not in pointer
+
+
 def test_rollback_does_not_deploy_the_cut_view_of_a_release_that_has_a_complete_one() -> None:
     harness = _harness()
 
@@ -194,7 +222,7 @@ def test_rollback_records_the_latest_quality_of_a_table() -> None:
 
         def answer(sql: str, in_release=in_release, latest=latest):
             if "PARTITION BY physical_identifier" in sql:
-                return [(row[3], latest)] if latest else [], []
+                return [(row[3], latest)], []
             if "routine_ddl_template" in sql and sql.lstrip().startswith("SELECT"):
                 return [(*row, None, None, in_release)], []
             return [], []

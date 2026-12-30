@@ -167,12 +167,19 @@
   {%- endfor -%}
   {%- for chunk in rows | batch(chunk_size) -%}
     {%- set env_rows = [] -%}
+    {%- set rebuilt_partial = [] -%}
     {%- for row in chunk -%}
+      {%- if row['resource_type'] == 'model' and qualities[row['name']] == 'partial' and not dbt_virtual.appends_to_table(row['node']) -%}
+        {%- do rebuilt_partial.append(row['physical_identifier'].split('.')[-1]) -%}
+      {%- endif -%}
       {%- do env_rows.append({
         'name': row['name'], 'resource_type': row['resource_type'], 'fingerprint': row['fingerprint'],
         'physical_identifier': row['physical_identifier'], 'release_id': release_id, 'schema_key': row['schema_key'],
         'build_quality': qualities[row['name']]
       }) -%}
+    {%- endfor -%}
+    {%- for statement_sql in dbt_virtual.mark_tables_partial_sql(phys_schema, rebuilt_partial) -%}
+      {%- do dbt_virtual.exec_sql_statement(statement_sql) -%}
     {%- endfor -%}
     {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.upsert_environment_pointers_sql(phys_schema, env_name, env_rows)) -%}
 

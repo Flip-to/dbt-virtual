@@ -99,14 +99,29 @@
 {%- endmacro %}
 
 
+{% macro mark_tables_partial_sql(phys_schema, tables) -%}
+  {#- The statements that make every registration of `tables` partial: one row alone would lose the mark when its
+      pointer moves to another table or its environment is dropped. -#}
+  {%- set identifiers = [] -%}
+  {%- for table in tables -%}
+    {%- do identifiers.append(dbt_virtual.sql_string_literal(phys_schema ~ '.' ~ table)) -%}
+  {%- endfor -%}
+  {%- set statements = [] -%}
+  {%- for registry_table in (['_environments', '_releases'] if identifiers else []) -%}
+    {%- do statements.append(
+      "UPDATE " ~ dbt_virtual.registry_relation(phys_schema, registry_table) ~ " SET build_quality = 'partial'"
+      ~ " WHERE resource_type = 'model' AND physical_identifier IN (" ~ (identifiers | join(', ')) ~ ")"
+    ) -%}
+  {%- endfor -%}
+  {{ return(statements) }}
+{%- endmacro %}
+
+
 {% macro mark_table_partial(phys_schema, table) -%}
   {#- Before a run over a window creates again a registered table that is gone. Written first, so it holds when the
       model fails, when only some microbatch batches succeed, and in a `dbt retry`. -#}
-  {%- for registry_table in ['_environments', '_releases'] -%}
-    {%- do dbt_virtual.exec_sql_statement(
-      "UPDATE " ~ dbt_virtual.registry_relation(phys_schema, registry_table) ~ " SET build_quality = 'partial'"
-      ~ " WHERE resource_type = 'model' AND physical_identifier = " ~ dbt_virtual.sql_string_literal(phys_schema ~ '.' ~ table)
-    ) -%}
+  {%- for statement_sql in dbt_virtual.mark_tables_partial_sql(phys_schema, [table]) -%}
+    {%- do dbt_virtual.exec_sql_statement(statement_sql) -%}
   {%- endfor -%}
 {%- endmacro %}
 
@@ -322,8 +337,8 @@
 {% macro promotion_guard_problems(rows, to_env, release_id, expected_fps, allow_unsealed, require_sealed, build_quality_index, sealed_at_index, table_quality={}) -%}
   {#- Returns a list of reasons the registry rows of one release (or environment) must not be
       promoted. Rows are `model_name, resource_type, fingerprint, ...`; the guard columns are read
-      with `row_value`, so a row without them (older callers) counts as full and legacy. `table_quality`
-      (`physical_table_quality`) makes a table partial whose latest registration is. -#}
+      with `row_value`, so a row without them (older callers) counts as full and legacy. the latest
+      registration of a table, in `table_quality` (`physical_table_quality`), decides over its release row. -#}
   {%- set problems = [] -%}
 
   {%- if expected_fps is string -%}
@@ -350,7 +365,7 @@
   {%- set tracked = namespace(value=false, sealed=false) -%}
   {%- for row in rows -%}
     {%- set quality = dbt_virtual.row_value(row, build_quality_index) -%}
-    {%- if quality == 'partial' or (row[1] == 'model' and table_quality.get((row[3] or '').split('.')[-1]) == 'partial') -%}
+    {%- if ((table_quality.get((row[3] or '').split('.')[-1]) if row[1] == 'model' else none) or quality) == 'partial' -%}
       {%- do partial.append(row[0]) -%}
     {%- endif -%}
     {%- if quality is not none -%}

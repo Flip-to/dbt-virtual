@@ -348,3 +348,18 @@ def test_promote_deploys_a_view_again_that_was_cut_in_prod(make_project) -> None
     assert (proj.query("SELECT count(*) FROM analytics.recent"), _quality(proj, "prod")) == ([(3,)], {"recent": "partial"})
     proj.operation("virtual_promote", {"from_env": "staging", "to_env": "prod", "release_id": "r1"})
     assert (proj.query("SELECT count(*) FROM analytics.recent"), _quality(proj, "prod")) == ([(10,)], {"recent": "full"})
+
+
+def test_the_partial_mark_of_a_rebuilt_table_outlives_the_pointer_that_wrote_it(make_project_in_mode) -> None:
+    proj = make_project_in_mode({"totals": f"{{{{ config(materialized='table') }}}}\nselect * from ({DAYS})\n"})
+    promote = {"from_env": "staging", "to_env": "prod", "release_id": "r1"}
+    assert proj.cli("build", "--env", "staging", "--release", "r1") == 0
+    assert proj.cli("run", "--env", "staging", "--start", "2026-01-08") == 0
+    # What a build of new code (the pointer moves on) or `drop-env` leaves behind.
+    _write(proj, "DELETE FROM analytics_physical._environments")
+    refused = proj.operation("virtual_promote", promote, expect_ok=False)
+    assert "built partially" in refused.stdout and "totals" in refused.stdout
+
+    assert proj.cli("build", "--env", "staging", "--full-refresh") == 0  # complete again, outside the release
+    proj.operation("virtual_promote", {**promote, "allow_unsealed": True})  # `per_model` never seals
+    assert set(_quality(proj, "prod")) == {"totals"} and "partial" not in _quality(proj, "prod").values()

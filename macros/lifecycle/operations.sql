@@ -764,7 +764,7 @@
   {%- endset -%}
   {%- set existing_env_res = run_query(existing_env_query) -%}
   {%- set cut_objects = [] -%}
-  {%- set still_cut = [] -%}
+  {%- set not_deployed = [] -%}
   {%- set existing_fp_map = {} -%}
   {%- set existing_ident_map = {} -%}
   {%- set existing_type_map = {} -%}
@@ -849,9 +849,7 @@
         {%- endif -%}
       {%- else -%}
         {{ log("dbt-virtual WARNING: promote [" ~ to_env ~ "]: " ~ resource_type ~ " " ~ model_name ~ " was not deployed: no complete build with `--release` recorded its DDL.", info=True) }}
-        {%- if model_name in cut_objects -%}
-          {%- do still_cut.append(model_name) -%}
-        {%- endif -%}
+        {%- do not_deployed.append(model_name) -%}
       {%- endif -%}
     {%- endif -%}
 
@@ -915,18 +913,22 @@
     {%- endif -%}
   {%- endfor -%}
 
-  {#- A MERGE keeps the old `build_quality` of a pointer it updates; everything promoted here passed the guard,
-      but an object that was not deployed keeps the cut version it had. -#}
-  {%- if promoted_names | reject('in', still_cut) | list | length > 0 -%}
-    {%- set promoted_literals = [] -%}
-    {%- for promoted_name in promoted_names if promoted_name not in still_cut -%}
-      {%- do promoted_literals.append("'" ~ promoted_name ~ "'") -%}
+  {#- The pointer upsert keeps the old `build_quality` (MERGE) or clears it (DELETE and INSERT). Everything promoted
+      here passed the guard, but an object that was not deployed keeps the cut version it had. -#}
+  {%- set still_cut = cut_objects | select('in', not_deployed) | list -%}
+  {%- for new_quality, names, stale in [
+    ('full', promoted_names | reject('in', still_cut) | list, "build_quality = 'partial'"),
+    ('partial', still_cut, "build_quality IS NULL")
+  ] if names -%}
+    {%- set literals = [] -%}
+    {%- for name in names -%}
+      {%- do literals.append("'" ~ name ~ "'") -%}
     {%- endfor -%}
     {%- do dbt_virtual.exec_ddl_dml(
-      "UPDATE " ~ dbt_virtual.registry_relation(phys_schema, '_environments') ~ " SET build_quality = 'full'"
-      ~ " WHERE environment = '" ~ to_env ~ "' AND build_quality = 'partial' AND model_name IN (" ~ (promoted_literals | join(', ')) ~ ")"
+      "UPDATE " ~ dbt_virtual.registry_relation(phys_schema, '_environments') ~ " SET build_quality = '" ~ new_quality ~ "'"
+      ~ " WHERE environment = '" ~ to_env ~ "' AND " ~ stale ~ " AND model_name IN (" ~ (literals | join(', ')) ~ ")"
     ) -%}
-  {%- endif -%}
+  {%- endfor -%}
 
   {%- if cross and release_id != '' -%}
     {#- The source registry belongs to another service account: record the release in the target registry. -#}
@@ -1289,7 +1291,7 @@
   {{ log("dbt-virtual rollback [" ~ env ~ "]: Rolling back to release " ~ target_release, info=True) }}
 
   {%- set current_env_query -%}
-    SELECT model_name, resource_type, schema_key
+    SELECT model_name, resource_type, schema_key, build_quality
     FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments') }}
     WHERE environment = '{{ env }}'
     ORDER BY CASE resource_type
@@ -1303,10 +1305,14 @@
   {%- set current_env_res = run_query(current_env_query) -%}
   {%- set current_env_types = {} -%}
   {%- set current_env_keys = {} -%}
+  {%- set cut_objects = [] -%}
   {%- if current_env_res -%}
     {%- for current_row in current_env_res.rows -%}
       {%- do current_env_types.update({current_row[0]: current_row[1]}) -%}
       {%- do current_env_keys.update({current_row[0]: dbt_virtual.row_value(current_row, 2)}) -%}
+      {%- if dbt_virtual.row_value(current_row, 3) == 'partial' -%}
+        {%- do cut_objects.append(current_row[0]) -%}
+      {%- endif -%}
     {%- endfor -%}
   {%- endif -%}
 
@@ -1359,6 +1365,7 @@
     {%- set routine_ddl = item['routine_ddl'] -%}
     {%- set schema_key = item['schema_key'] -%}
     {%- set env_schema = dbt_virtual.env_schema_for(env, schema_key) -%}
+    {%- set new_quality = (quality.get(phys_ident.split('.')[-1]) if resource_type == 'model' else none) or item['build_quality'] or 'full' -%}
     {%- do rollback_names.append(model_name) -%}
     {%- if env_schema not in ensured_schemas -%}
       {%- do dbt_virtual.ensure_schema_exists(env_schema, location) -%}
@@ -1386,6 +1393,9 @@
       {%- do dbt_virtual.exec_sql_statement(rendered_ddl) -%}
       {#- Same identifier `virtual_promote` records for a deployed routine. -#}
       {%- set phys_ident = env_schema ~ '.' ~ model_name -%}
+    {%- elif model_name in cut_objects -%}
+      {{ log("dbt-virtual WARNING: rollback [" ~ env ~ "]: " ~ resource_type ~ " " ~ model_name ~ " stays the partial version: release " ~ target_release ~ " has no DDL for it.", info=True) }}
+      {%- set new_quality = 'partial' -%}
     {%- endif -%}
 
     {%- if resource_type == 'model' -%}
@@ -1394,7 +1404,7 @@
     {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.upsert_environment_pointers_sql(phys_schema, env, [{
       'name': model_name, 'resource_type': resource_type, 'fingerprint': fp,
       'physical_identifier': phys_ident, 'release_id': target_release, 'schema_key': schema_key,
-      'build_quality': (quality.get(item['physical_identifier'].split('.')[-1]) if resource_type == 'model' else none) or item['build_quality'] or 'full'
+      'build_quality': new_quality
     }])) -%}
     {%- if resource_type == 'model' -%}
       {#- Back to the table's own state, so the next run does not skip what it never consumed. -#}
@@ -1770,12 +1780,10 @@
   {%- set models_map = fromjson(models_json) if models_json is string else models_json -%}
   {%- do dbt_virtual.ensure_registry(location) -%}
 
-  {%- set in_release = [] -%}
   {%- set qualities = {} -%}
   {%- set rel_rows = run_query("SELECT model_name, build_quality FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND status != 'expired' ORDER BY created_at ASC") -%}
   {%- if rel_rows -%}
     {%- for row in rel_rows.rows -%}
-      {%- do in_release.append(row[0]) -%}
       {%- do qualities.setdefault(row[0], []).append(dbt_virtual.row_value(row, 1)) -%}
     {%- endfor -%}
   {%- endif -%}
@@ -1833,7 +1841,7 @@
   {%- for model_name, info in models_map.items() | sort -%}
     {%- set mat = (info or {}).get('materialized', '') if info is mapping else '' -%}
     {%- set ptr = env_ptrs.get(model_name) -%}
-    {%- if not dbt_virtual.node_in_location(dbt_virtual.virtual_node_by_name(model_name), location) or model_name in in_release or mat not in ['table', 'incremental', 'view', 'table_function', 'function', 'virtual_function', 'procedure'] -%}
+    {%- if not dbt_virtual.node_in_location(dbt_virtual.virtual_node_by_name(model_name), location) or model_name in qualities or mat not in ['table', 'incremental', 'view', 'table_function', 'function', 'virtual_function', 'procedure'] -%}
     {%- elif ptr is none -%}
       {{ log("dbt-virtual snapshot-release [" ~ release_id ~ "]: " ~ model_name ~ " has no pointer in env=" ~ env ~ "; it is not part of the release.", info=True) }}
     {%- else -%}

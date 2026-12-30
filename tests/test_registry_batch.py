@@ -89,9 +89,9 @@ def test_flush_registry_writes_all_successful_nodes_in_one_merge() -> None:
     assert "CREATE OR REPLACE TABLE FUNCTION" in releases[0]
     # Intervals are recorded for tables only.
     assert intervals[0].count("'2026-10-01'") == 5
-    # MERGE (with build_quality), DELETE (idempotency), INSERT releases, INSERT intervals. `--start` makes tables and
+    # Two UPDATEs (every earlier row of these tables is partial now), MERGE (with build_quality), DELETE (idempotency), INSERT releases, INSERT intervals. `--start` makes tables and
     # routines `partial` without reading what already existed.
-    assert len(queries) == 4
+    assert len(queries) == 6
     assert merges[0].count("'partial'") == 6 and "'full'" not in merges[0]
 
 
@@ -99,7 +99,7 @@ def test_flush_registry_default_adapter_uses_one_delete_and_one_insert() -> None
     harness = _harness(adapter_type="duckdb")
     harness.call_macro("flush_registry", _results())
 
-    env_stmts = [q for q in harness.executed_queries if "_environments" in q]
+    env_stmts = [q for q in harness.executed_queries if "_environments" in q and not q.startswith("UPDATE")]
     assert len(env_stmts) == 1  # one MERGE for all nodes (DuckDB), build_quality included
     assert env_stmts[0].startswith("MERGE INTO")
     assert env_stmts[0].count("AS model_name") == 6 and "'tvf'" in env_stmts[0]

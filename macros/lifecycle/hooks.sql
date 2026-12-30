@@ -607,6 +607,9 @@
     {{ drop_legacy_tbl_stmt }}{{ dbt_virtual.create_or_replace_view_sql(view_rel, this, model) }}{% if not batched %};{% endif %}
     {%- endif %}
     {%- if not batched %}
+    {%- if quality == 'partial' and not dbt_virtual.appends_to_table(model) %}
+    {{ dbt_virtual.mark_tables_partial_sql(phys_schema, [this.identifier]) | join(';\n') }};
+    {%- endif %}
 
     {{ dbt_virtual.upsert_environment_pointers_sql(phys_schema, env_name, [{
       'name': model.name, 'resource_type': 'model', 'fingerprint': fp,

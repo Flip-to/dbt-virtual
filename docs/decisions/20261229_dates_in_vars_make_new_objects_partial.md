@@ -43,8 +43,12 @@ Their DDL, stored in `_releases` under that fingerprint, is never used for a com
 `promote` also refuses a complete release when a later run rebuilt one of its tables over a window, and deploys again a
 view or routine that the target holds as `partial`. A release built again without the window loses its partial rows. When
 only a partial build recorded the DDL of a complete view or routine, the release is not sealed (`init-env` warns).
-A rollback records the table's latest registered quality; the release row counts only for a table that is not registered.
+A rollback records the table's latest registered quality; the release row counts only when that
+registration has no quality (written before the column existed).
 A view or routine is taken from the release's complete row when it has one.
+A run that rebuilds a table over a window marks every registration of that table, so the mark outlives the pointer of the
+environment that ran it (two more statements per run on BigQuery, only when such a table was rebuilt). For a table, `promote`
+goes by the latest registration: a later complete rebuild clears the mark.
 This replaces "when the release row or the table's latest registration says so" of
 `docs/decisions/20261228_reuse_partial_tables_of_the_same_window.md`.
 
@@ -83,13 +87,14 @@ costs a rebuild or one line of config.
   registered at all. A run that `partial_build_vars` or `--empty` marks reads nothing. Completing a release reads once.
   `promote` reads each table's latest quality once per location (twice with several locations, or across
   projects: source and target).
-  The quality is written in the rows' own statements, with no `UPDATE` after them.
+  The quality is written in the rows' own statements, with no `UPDATE` after them; a rebuilt partial
+  table costs two `UPDATE`s before them, for its earlier rows.
 - Still not seen: windows given as numbers, environment variables or `dbt_project.yml` vars.
 - A table recorded as complete, overwritten over a window by a build that stops before it registers, stays recorded
   as complete (`docs/tech_debt/partial_run_can_overwrite_a_full_table.md`).
 - Three cases stay `partial` although the table is complete, so a promotion is refused and nothing wrong is promoted.
-  A full rebuild registers only the environment that ran it: older releases of a table that was gone, and the
-  pointers of other environments, stay `partial` until they are built again. And a `dbt retry` that completes a
+  A full rebuild registers only the environment that ran it: the rows of older releases (`promote` reads the
+  table's latest registration instead), and the pointers of other environments, stay `partial` until they are built again. And a `dbt retry` that completes a
   microbatch model of a run without a window registers `partial`; `--full-refresh` makes it `full`. Last, a
   `full_refresh: false` model whose `partial` table is gone, built with `--full-refresh`: drop the table and build
   without that flag.
