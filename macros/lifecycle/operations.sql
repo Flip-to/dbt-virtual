@@ -1754,7 +1754,7 @@
   {%- endif -%}
   {%- if location is none and dbt_virtual.is_multi_location() -%}
     {%- set blocked = [] -%}
-    {%- set promoted = (dbt_virtual.promoted_versions(release_id) | length) > 0 -%}
+    {%- set promoted = dbt_virtual.read_release(release_id)['promoted'] -%}
     {%- for loc in dbt_virtual.physical_locations() -%}
       {%- do blocked.extend(dbt_virtual.virtual_snapshot_release(env=env, release_id=release_id, models_json=models_json, location=loc, promoted=promoted)) -%}
     {%- endfor -%}

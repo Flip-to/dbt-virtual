@@ -7,6 +7,7 @@ runs the same behavior through real dbt-core + dbt-duckdb with several threads.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -90,7 +91,7 @@ def test_flush_registry_writes_all_successful_nodes_in_one_merge() -> None:
     assert "CREATE OR REPLACE TABLE FUNCTION" in releases[0]
     # Intervals are recorded for tables only.
     assert intervals[0].count("'2026-10-01'") == 5
-    # Two UPDATEs (every earlier row of these tables is partial now), MERGE (with build_quality), UPDATE (other versions leave the release),
+    # SELECT (was the release promoted), two UPDATEs (every earlier row of these tables is partial now), MERGE (with build_quality), UPDATE (other versions leave the release),
     # DELETE (idempotency), INSERT releases, INSERT intervals. `--start` makes tables and
     # routines `partial` without reading what already existed.
     assert len(queries) == 8
@@ -112,7 +113,7 @@ def test_flush_registry_is_a_noop_for_per_model_mode_and_compile() -> None:
     per_model = _harness(cfg={"registry_write_mode": "per_model"})
     per_model.call_macro("flush_registry", _results())
     # Only the check that the release was not promoted.
-    assert [q for q in per_model.executed_queries if not q.startswith("SELECT DISTINCT model_name, fingerprint, status")] == []
+    assert [q for q in per_model.executed_queries if not q.startswith("SELECT DISTINCT model_name, fingerprint, status, source_environment")] == []
 
     compile_run = _harness()
     compile_run.flags = SimpleNamespace(FULL_REFRESH=False, WHICH="compile")
@@ -144,9 +145,12 @@ def test_flush_registry_moves_other_versions_out_of_the_release() -> None:
         assert queries.index(moved) < next(i for i, q in enumerate(queries) if q.startswith("DELETE") and "_releases" in q)
 
 
-def _promoted(harness: MacroTestHarness, rows: list[tuple]) -> None:
-    rows = [(*row, "promoted") for row in rows]
-    harness.query_executor = lambda sql: (rows if "SELECT DISTINCT model_name, fingerprint, status" in sql else [], None)
+READ_RELEASE = "SELECT DISTINCT model_name, fingerprint, status, source_environment"
+
+
+def _promoted(harness: MacroTestHarness, promoted: list[tuple], candidates: list[tuple] = ()) -> None:
+    rows = [(*r, "promoted", "staging") for r in promoted] + [(*r, "candidate", "staging") for r in candidates]
+    harness.query_executor = lambda sql: (rows if READ_RELEASE in sql else [], None)
 
 
 @pytest.mark.parametrize("hook", ["run_start", "seed_incremental_clones"])  # the second one is listed by the project
@@ -158,14 +162,15 @@ def test_a_build_does_not_change_the_versions_of_a_promoted_release(hook: str) -
         )
         _promoted(harness, [("a", "a1"), ("b", "b1")])
         harness.call_macro(hook)
-        return [q for q in harness.executed_queries if "SELECT DISTINCT model_name, fingerprint, status" in q]
+        return [q for q in harness.executed_queries if READ_RELEASE in q]
 
     # `a` has another version, and the release does not have `c`.
     for selected, missing in ((None, "a, c"), (["a", "b"], "a"), (["b", "c"], "c")):
         with pytest.raises(RuntimeError, match=rf"release r1 was already promoted, without the current version of {missing}\."):
             start(selected)
     assert len(start(["b"])) == 1
-    assert start(None, release="") == start(None, snapshot=False) == []
+    assert start(None, release="") == []
+    assert len(start(None, snapshot=False)) == 1  # by hand: read for the check at the end
 
 
 @pytest.mark.parametrize("mode", ["batch", "per_model"])
@@ -173,13 +178,13 @@ def test_a_build_does_not_change_the_versions_of_a_promoted_release(hook: str) -
 def test_a_release_promoted_during_the_build_keeps_its_versions(mode: str, failed: str | None) -> None:
     fps = {"a": "a2", "b": "b1", "c": "c1"}
     harness = _harness(cfg={"registry_write_mode": mode}, _dbt_virtual_snapshot=True, _dbt_virtual_fps=fps)
-    _promoted(harness, [("a", "a1"), ("b", "b1")])
+    _promoted(harness, [("a", "a1"), ("b", "b1")], list(fps.items()) if mode == "per_model" else [])
     results = [_model(name, fp) for name, fp in fps.items()]
     if failed:  # `a`, `b`: their test failed
         harness.graph["nodes"][f"model.p.{failed}"] = {"name": failed, "resource_type": "model"}
         node = {"name": "t", "resource_type": "test", "depends_on": {"nodes": [f"model.p.{failed}"]}}
         results.append(SimpleNamespace(status="fail", node=node))
-    with pytest.raises(RuntimeError, match=r"release r1 is promoted, without the current version of a, c\."):
+    with pytest.raises(RuntimeError, match=r"release r1 is promoted, without the versions this run built of a, c\."):
         harness.call_macro("flush_registry", results)
     queries = harness.executed_queries
     left = "status IN ('candidate', 'failed') AND ((model_name = 'a' AND fingerprint = 'a2') OR (model_name = 'c' AND fingerprint = 'c1'))"
@@ -197,22 +202,35 @@ def test_a_release_promoted_during_the_build_keeps_its_versions(mode: str, faile
 
 
 def test_a_bare_build_adds_no_version_to_a_promoted_release() -> None:
-    harness = _harness()  # no `_dbt_virtual_fps`
-    built = _model("a", "a2")
-    harness.graph["nodes"]["model.p.a"] = built.node
-    _promoted(harness, [("a", "a1")])
-    with pytest.raises(RuntimeError, match=r"release r1 is promoted, without the current version of a\."):
-        harness.call_macro("flush_registry", [built])
-    fp = harness.call_macro("runtime_fingerprint", built.node)
-    assert any(f"(model_name = 'a' AND fingerprint = '{fp}')" in q and "'r1:superseded'" in q for q in harness.executed_queries)
+    harness = _harness()  # no `_dbt_virtual_fps`: the version is the one in the row, however it was computed
+    _promoted(harness, [("v", "v1")], [("v", "v2")])  # the post-hook of a view has written its row
+    with pytest.raises(RuntimeError, match=r"release r1 is promoted, without the versions this run built of t, v\."):
+        harness.call_macro("flush_registry", [_model("v", "v2", mat="view"), _model("t", "t1")])
+    moved = next(q for q in harness.executed_queries if "'r1:superseded'" in q)
+    inserted = next(q for q in harness.executed_queries if q.startswith("INSERT INTO") and "_releases" in q)
+    versions = re.findall(r"model_name = '(\w+)' AND fingerprint = '(\w+)'", moved)
+    assert [n for n, _ in versions] == ["t", "v"] and versions[1] == ("v", "v2") and f"'{versions[0][1]}'" in inserted
 
 
-@pytest.mark.parametrize(("fps", "missing"), [({"eu": "e1", "us": "u1"}, []), ({"eu": "e2", "us": "u2"}, ["eu", "us"]), ({"new": "n1"}, ["new"])])
-def test_a_release_promoted_in_one_location_only(fps: dict[str, str], missing: list[str]) -> None:
-    harness = _harness(cfg={"physical_schemas_by_location": {"EU": "phys_eu", "US": "phys_us"}}, _dbt_virtual_fps=fps)
-    rows = {"phys_eu": [("eu", "e1", "promoted")], "phys_us": [("us", "u1", "candidate")]}
-    harness.query_executor = lambda sql: (next((r for s, r in rows.items() if "SELECT DISTINCT" in sql and s in sql), []), None)
-    assert harness.call_macro("not_in_promoted_release", "r1", list(fps)) == missing
+@pytest.mark.parametrize("built", [[("us", "u1")], [("us", "u2"), ("new", "n1")]])
+def test_a_release_promoted_in_one_location_only(built: list[tuple[str, str]]) -> None:
+    """`virtual_promote` goes through one location after the other: US still has only candidates."""
+    harness = _harness(cfg={"physical_schemas_by_location": {"EU": "phys_eu", "US": "phys_us"}, "registry_write_mode": "per_model"})
+    rows = {"phys_eu": [("eu", "e1", "promoted", "staging")], "phys_us": [("us", "u1", "candidate", "staging")]}
+    harness.query_executor = lambda sql: (next((r for s, r in rows.items() if READ_RELEASE in sql and s in sql), []), None)
+    harness.call_macro("stop_if_promoted")
+    rows["phys_us"] = [*rows["phys_us"], *((n, fp, "candidate", "staging") for n, fp in built)]  # the post-hooks
+    release = harness.call_macro("added_to_promoted_release", "r1", "staging", [])
+    assert release["promoted"] and [tuple(v) for v in release["added"]] == [v for v in built if v != ("us", "u1")]
+
+
+def test_batch_mode_keeps_the_other_versions_of_a_promoted_release() -> None:
+    harness = _harness(_dbt_virtual_fps={"a": "a2"})
+    _promoted(harness, [("b", "b1")], [("a", "a1")])  # `a` in a location that the promotion has not reached
+    with pytest.raises(RuntimeError, match="without the versions this run built of a"):
+        harness.call_macro("flush_registry", [_model("a", "a2")])
+    touched = [q for q in harness.executed_queries if "_releases" in q and q.startswith(("DELETE", "UPDATE")) and "model_name" in q]
+    assert touched and not any("fingerprint != " in q or "model_name IN" in q for q in touched)
 
 
 def test_a_failed_build_marks_the_versions_that_failed() -> None:
