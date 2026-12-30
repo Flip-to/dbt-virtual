@@ -53,7 +53,7 @@ class Registry:
         self.tables: dict[str, str] = {}  # the table a pointer names, when not the current version's
         self.fps: dict[str, str] = {}
         self.first_day: str | None = "2026-01-01"
-        self.last_day: str | None = None
+        self.last_day: str | None = "2026-01-10"
         h.query_executor = self._answer
         for n in nodes:
             h.existing_relations.add(("proj", "phys", n["alias"]))
@@ -69,7 +69,8 @@ class Registry:
         if re.match(r"\s*SELECT model_name, physical_identifier, build_quality", sql):
             return [(n, self.tables.get(n, f"phys.{n}__fp"), q, self.fps.get(n, "fp")) for n, q in self.pointers.items() if n in named], None
         if "AS last_day" in sql:
-            return [("phys.events__fp", self.last_day and self.first_day, self.last_day)], None
+            tables = named & {n["alias"] for n in self.h.graph["nodes"].values()}
+            return [(f"phys.{t}", self.last_day and self.first_day, self.last_day) for t in tables], None
         return [], None
 
     def track(self, name: str, *ranges: tuple[str, str], at: str = "t1", created: str | None = None) -> None:
@@ -287,11 +288,11 @@ def test_a_view_of_another_version_records_nothing() -> None:
 
 def test_a_table_built_from_a_default_window_is_not_complete() -> None:
     dim = _node("dim", interval=False) | {"raw_code": "select * from t where day >= '{{ var('from_day') }}'"}
-    r = Registry(dim, _node("child", "dim"))  # from_day: a default in dbt_project.yml, so `dim` is `full`
+    r = Registry(dim, _node("child", "dim"))  # `dim` is `full`: a default window is not in `--vars`
     r.track("child")
     r.read_parents("dim")
     assert r.record("child") == []
-    assert r.record("dim", "child") == [("child", "01", "11")]  # rebuilt in this run, which has no window
+    assert r.record("dim", "child") == []  # nor when this run builds it: it can have a default of its own
 
 
 def test_the_days_with_rows_come_from_partitions_on_bigquery_and_from_the_column_elsewhere() -> None:
@@ -299,7 +300,7 @@ def test_the_days_with_rows_come_from_partitions_on_bigquery_and_from_the_column
     (sql,) = Registry(node).h.call_macro("days_with_rows_sql", [node])
     assert "INFORMATION_SCHEMA.PARTITIONS" in sql and "p.partition_id >= '20260101'" in sql
     (sql,) = Registry(node, _node("other"), adapter_type="snowflake").h.call_macro("days_with_rows_sql", [node, _node("other")])
-    assert sql.count("CAST(MAX(day) AS VARCHAR)") == 2 and sql.count(" UNION ALL ") == 1
+    assert sql.count("CAST(MAX(day) AS TEXT)") == 2 and sql.count(" UNION ALL ") == 1
 
 
 def test_without_interval_vars_no_run_looks_at_the_intervals_table() -> None:
@@ -315,6 +316,27 @@ def test_without_interval_vars_no_run_looks_at_the_intervals_table() -> None:
     del r.h.vars_dict["dbt_virtual"]["interval_vars"]
     r.h.call_macro("migrate_registry_if_old", None, "phys")
     assert seen == ["_releases"] and not r.h.executed_queries
+
+
+def test_only_a_call_of_the_window_var_makes_a_table_incomplete_also_through_an_ephemeral_model() -> None:
+    dim = _node("dim", interval=False) | {"raw_code": "select id, from_day from t"}  # a column with the var's name
+    r = Registry(dim, _node("child", "dim"))
+    r.track("child")
+    r.read_parents("dim")
+    assert r.record("child") == [("child", "01", "11")]
+    eph = _node("eph", interval=False) | {"raw_code": "select * from t where day >= '{{ var( \"from_day\" ) }}'"}
+    eph["config"]["materialized"] = "ephemeral"
+    r = Registry(_node("dim", "eph", interval=False), eph, _node("child", "dim"))
+    r.track("child")
+    r.read_parents("dim")
+    assert r.record("child") == []
+
+
+def test_inputs_are_checked_when_leases_are_off() -> None:
+    r = Registry(_node("events"), from_day="yesterday", to_day="2026-01-04")
+    r.h.vars_dict["dbt_virtual"]["build_lease_minutes"] = 0
+    with pytest.raises(RuntimeError, match="is not a date"):
+        r.h.call_macro("acquire_run_leases")
 
 
 def test_a_clone_of_a_table_without_days_starts_at_its_first_row() -> None:
@@ -335,31 +357,30 @@ def test_a_parent_that_was_partial_when_the_run_started_records_nothing() -> Non
 
 
 @pytest.mark.parametrize(
-    ("code", "refused"),
-    [("var('from_day', '2026-01-08')", True), ('var( "to_day" ,\n modules.datetime.date.today())', True),
-     ("var('from_day', none)", False), ("var('from_day', default=none)", False), ("var('to_day', default='2026-01-08')", True),
-     ("var('from_day', none) or '2026-01-08'", True), ("var('from_day') | default('2026-01-08')", True),
-     ("var('from_day', none) or '2026-01-01'", False), ("var('to_day', none) or '9999-01-01'", False),
-     ("var('from_day', none) or var('to_day', none)", False), ("var('from_day', '')", False), ("var('from_day')", False), ("var('other', 1)", False)],
+    ("first", "last", "recorded"),
+    [("2026-01-01", "2026-01-11", ("01", "11")),
+     ("2026-01-08", "2026-01-11", ("08", "11")),  # a start of its own, e.g. var('from_day', none) or '2026-01-08'
+     ("2026-01-01", "2026-01-05", ("01", "06")),
+     (None, None, None)],
 )
-def test_a_window_var_with_a_default_in_the_model_is_refused_without_a_window(code, refused) -> None:
-    node = _node("events") | {"raw_code": "select * from t where day >= '{{ " + code + " }}'"}
-    r = Registry(node)
-    r.h.existing_relations.clear()
-    if refused:
-        with pytest.raises(RuntimeError, match="default of its own"):
-            r.h.call_macro("prepare_intervals")
-        assert r.dml("INSERT") == []
-    else:
-        r.h.call_macro("prepare_intervals")
-    r = Registry(node, from_day="2026-01-05", to_day="2026-01-07")
-    r.h.call_macro("prepare_intervals")
+def test_a_run_without_a_window_records_only_the_days_between_its_first_and_last_row(first, last, recorded) -> None:
+    r = Registry(_node("events"))
+    r.track("events")
+    r.first_day, r.last_day = first, last
+    assert r.record("events") == ([("events", *recorded)] if recorded else [])
+    # With a window, a day without rows was written and is empty.
+    r = Registry(_node("events"), from_day="2026-01-01", to_day="2026-01-11")
+    r.track("events")
+    r.first_day, r.last_day = first, last
+    assert r.record("events") == [("events", "01", "11")]
 
 
 def test_a_failed_model_and_a_partial_parent_record_nothing() -> None:
     r = Registry(_node("events"))
     r.track("events")
     assert r.record("events", status="error") == []
+    # Its table may not exist: reading the days with rows would stop the end of the run.
+    assert not [q for q in r.h.executed_queries if "AS last_day" in q]
     r = Registry(_node("dim", interval=False), _node("child", "dim"))
     r.track("child")
     r.pointers["dim"] = "partial"
@@ -420,6 +441,8 @@ def test_state_export_reads_no_days_without_interval_vars() -> None:
     r = Registry(_node("events"))
     r.h.existing_relations |= {("proj", "phys", t) for t in ("_environments", "_releases", "_intervals")}
     r.h.macro_overrides["migrate_registry_if_old"] = lambda location=None, phys_schema=None: ""
+    r.h.call_macro("virtual_export_state", "staging", with_days=False)  # `dbt-virtual run`
+    assert not [q for q in r.h.executed_queries if "_intervals" in q]
     del r.h.vars_dict["dbt_virtual"]["interval_vars"]
     r.h.call_macro("virtual_export_state", "staging")
     assert not [q for q in r.h.executed_queries if "_intervals" in q]

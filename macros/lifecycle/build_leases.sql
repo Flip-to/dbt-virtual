@@ -260,8 +260,12 @@
       the root project's hooks before this package's, so `seed_incremental_clones` calls it too. Only the first call
       takes over earlier runs; a later one stops when a newer run took a table in between.
       A model without the `check_run_lease()` pre-hook is refused: nothing else stops a run that lost its lease. -#}
-  {%- if not execute or dbt_virtual.build_lease_minutes() <= 0
-        or (flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry']) -%}
+  {%- if not execute or (flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry']) -%}
+    {{ return('') }}
+  {%- endif -%}
+  {#- Before anything is leased or cloned, and also when leases are off. -#}
+  {%- do dbt_virtual.check_interval_inputs(dbt_virtual.selected_virtual_incrementals()) -%}
+  {%- if dbt_virtual.build_lease_minutes() <= 0 -%}
     {{ return('') }}
   {%- endif -%}
   {%- set tables = {} -%}
@@ -306,7 +310,6 @@
   {#- What refuses the run comes first: an on-run-start error after the lease would leave it behind. -#}
   {%- do dbt_virtual.assert_cli_fingerprints() -%}
   {%- do dbt_virtual.assert_shared_tables_safe() -%}
-  {%- do dbt_virtual.check_interval_inputs(dbt_virtual.selected_virtual_incrementals()) -%}
   {#- Every table before the first takeover: a run that cannot start must not stop an earlier one. -#}
   {%- for phys_schema, identifiers in tables.items() -%}
     {%- do dbt_virtual.ensure_registry(locations[phys_schema]) -%}

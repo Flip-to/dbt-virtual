@@ -240,6 +240,7 @@ class MacroTestHarness:
                     "string_literal": staticmethod(lambda s: repr(str(s))),
                     # dbt's is_incremental(): the target table does not exist in these tests.
                     "is_incremental": staticmethod(lambda: False),
+                    "type_string": staticmethod(lambda: "STRING" if self.adapter_type == "bigquery" else "TEXT"),
                 },
             )(),
             "exceptions": type("ExcObj", (), {"raise_compiler_error": staticmethod(_raise_compiler_error)})(),

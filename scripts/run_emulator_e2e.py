@@ -205,6 +205,10 @@ def run_feature_steps(client, q, project, requests, endpoint) -> list[str]:
         f"model_name STRING, resource_type STRING, dependency_tier INT64, fingerprint STRING, physical_identifier STRING, "
         f"routine_ddl_template STRING, status STRING, created_at TIMESTAMP, promoted_at TIMESTAMP, rolled_back_at TIMESTAMP)"
     )
+    q(
+        f"CREATE TABLE `{project}.e2e_old._intervals` (model_name STRING, fingerprint STRING, physical_identifier STRING, "
+        f"start_ts STRING, end_ts STRING, recorded_at TIMESTAMP)"
+    )
     q(f"INSERT INTO `{project}.e2e_old._releases` (release_id, model_name) VALUES ('legacy', 'm')")
     exec_script(h.call_macro("registry_migrations_sql", "e2e_old"))
     exec_script(h.call_macro("registry_migrations_sql", "e2e_old"))  # idempotent: IF NOT EXISTS

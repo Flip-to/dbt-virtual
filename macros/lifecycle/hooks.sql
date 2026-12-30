@@ -255,8 +255,6 @@
     {#- Also here: dbt runs a project's own hook before `run_start`. -#}
     {%- do dbt_virtual.stop_if_promoted() -%}
     {%- do dbt_virtual.acquire_run_leases() -%}
-    {#- `acquire_run_leases` checks nothing when leases are off (`build_lease_minutes: 0`). -#}
-    {%- do dbt_virtual.check_interval_inputs(dbt_virtual.selected_virtual_incrementals()) -%}
   {%- endif -%}
   {#- `_dbt_virtual_seeded`: models an earlier pass of this build leased and seeded (or left for dbt to build
       in full). The hook runs twice in a CLI build of a project that lists it. A second look would take a fresh clone for the leftover of a failed run. -#}

@@ -28,9 +28,10 @@ can stop between writing a table and registering it, and hooks run in several se
   one or the environment's (`--defer`, `ref_resolution`), so in any other case nothing is recorded.
 - A clone of a table that was never tracked inherits from the first day it has rows for to the day before the last, read
   from the clone. When the table was registered or changed says nothing: promotions, clones and descriptions move those times too.
-- A `table` or `view` parent whose code names an interval var holds only a window and does not count, unless this run
-  built it without one.
-- With no window set, a model that gives a window var its own default is refused: the hook cannot see that default.
+- A `table` or `view` parent whose code, or that of an ephemeral model in it, reads an interval var can hold only a window, and does not count.
+- A run with no window records only the days from the first to the last one its table has rows for. A model can cut its
+  rows by itself, with a default of its own, an `if` block or a macro, and the hook sees none of that. A pattern search
+  over the model's code was tried first and missed forms in two review rounds.
 - The lease pre-hook compares the window the model sees with the one on-run-start saw, and stops the model when they
   differ: dbt hides vars under a project's name from the hooks of a package (`VarProvider.vars_for`, dbt-core 1.12).
 - Rows that stay are never deleted and inserted again, because on BigQuery those are two jobs.
@@ -57,11 +58,12 @@ plain `dbt retry` of such a project stops.
 
 Differences from the spec's section 2: an untracked source gives its clone the days it has rows for, not the days up to
 its last write, and `recorded_at` is then the end of the range; a parent in another version, and a parent rebuilt from a
-window, record nothing; a window default inside a model is refused. Also, the column for when a range was built is the existing `recorded_at`, not
+window, record nothing; a run with no window records the days with rows. Also, the column for when a range was built is the existing `recorded_at`, not
 `built_at`, and `promote` into another project does not copy the rows yet (spec PR 5, which is the first to read them).
 
 Statements added per run and registry, whatever the number of models: at the start one read, one `DELETE` and one
-`INSERT` per 2000 rows; at the end the same, and on BigQuery and Snowflake one read of the tables' creation times. A model with virtual
+`INSERT` per 2000 rows; at the end the same, and on BigQuery and Snowflake one read of the tables' creation times. A run with no
+window reads the days with rows once more at the end. A model with virtual
 parents adds a read of the environment's pointers and one of the parents' days at the end, and both at the start when a
 parent is not in the run (twice when the project calls `on_run_start()` itself and `dbt-virtual build` runs it). A run
 that clones adds up to six, a clone of an untracked table one more, which reads the partition metadata on BigQuery and `interval.column` of the clones elsewhere, and one

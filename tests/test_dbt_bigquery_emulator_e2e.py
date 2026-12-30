@@ -724,13 +724,12 @@ def test_interval_days_are_recorded_and_inherited(tmp_path: Path) -> None:
     )
     try:
         run("prod", "aaaaaaaaaaaa", {})
-        ((start, today, origin),) = p.query(days.format(env="prod"))
-        assert (start, origin) == ("2026-01-01", "built")
+        # Without a window, the days between the first and the last row.
+        assert p.query(days.format(env="prod")) == [("2026-01-09", "2026-01-10", "built")]
         run("staging", "bbbbbbbbbbbb", {"from_day": "2026-01-05", "to_day": "2026-01-07"})
         assert p.query(days.format(env="staging")) == [
-            ("2026-01-01", "2026-01-05", "inherited"),
             ("2026-01-05", "2026-01-07", "built"),
-            ("2026-01-07", today, "inherited"),
+            ("2026-01-09", "2026-01-10", "inherited"),
         ]
         # Days that stay keep the creation time of the table, also through a second window.
         run("staging", "bbbbbbbbbbbb", {"from_day": "2026-01-03", "to_day": "2026-01-04"})
@@ -753,13 +752,13 @@ def test_interval_days_are_recorded_and_inherited(tmp_path: Path) -> None:
             ("2026-01-05", "2026-01-06", "built"),
             ("2026-01-07", "2026-01-08", "built"),
         ]
-        # A clone of a table without recorded days inherits up to the last day it has rows for.
+        # A clone of a table without recorded days inherits from its first day with rows to the day before the last.
+        p.query(f"insert into `{PROJECT}.{p.physical}.events__aaaaaaaaaaaa` (day, id) values (date '2026-01-04', 2)")
         p.query(f"delete from `{PROJECT}.{p.physical}._intervals` where true")
         run("staging", "cccccccccccc", {"from_day": "2026-01-02", "to_day": "2026-01-03"})
         assert p.query(days.format(env="staging")) == [
-            ("2026-01-01", "2026-01-02", "inherited"),
             ("2026-01-02", "2026-01-03", "built"),
-            ("2026-01-03", "2026-01-09", "inherited"),
+            ("2026-01-04", "2026-01-09", "inherited"),
         ]
     finally:
         p.drop_everything()

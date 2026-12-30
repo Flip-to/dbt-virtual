@@ -239,7 +239,7 @@
     {{ return(found) }}
   {%- endif -%}
   {%- set rows = run_query(
-    "SELECT physical_identifier, origin, start_ts, end_ts, CAST(recorded_at AS " ~ dbt_virtual.text_type() ~ "), model_name, fingerprint, run_id, table_created_at FROM "
+    "SELECT physical_identifier, origin, start_ts, end_ts, CAST(recorded_at AS " ~ dbt.type_string() ~ "), model_name, fingerprint, run_id, table_created_at FROM "
     ~ dbt_virtual.registry_relation(phys_schema, '_intervals', database)
     ~ " WHERE origin IS NOT NULL AND " ~ dbt_virtual.identifiers_sql(tables | unique)
     ~ " ORDER BY physical_identifier, start_ts") -%}
@@ -359,59 +359,42 @@
 {%- endmacro %}
 
 
-{% macro has_own_window_default(node) -%}
-  {#- Whether the model's own code falls back to a narrower window when an interval var is not set: `var('x', <default>)`,
-      `var('x') or <default>`, `var('x') | default(<default>)`. No fallback, or a date that cuts nothing (at or before
-      the declared start, or today and later for the end), is fine. Macros and `if` blocks are not looked at. -#}
-  {%- set names = dbt_virtual.interval_var_names() -%}
-  {%- set code = modules.re.sub('[ \t\r\n]+', ' ', dbt_virtual.node_attr(node, 'raw_code', '') or '') -%}
-  {%- set found = namespace(narrower=false) -%}
-  {%- for bound in ['start', 'end'] -%}
-    {%- set call = 'var[(] ?["\']' ~ modules.re.escape(names[bound]) ~ '["\'] ?(?:, ?(?:default ?= ?)?([^)]*))?[)]' -%}
-    {%- for match in modules.re.finditer(call ~ ' ?(?:or (?!var|not )([^ })]+)|[|] ?(?:default|d)[(]([^,)]*))?', code) -%}
-      {%- for fallback in match.groups() if (fallback or '') | trim not in ['', 'none', 'None', '""', "''"] -%}
-        {%- set date = modules.re.match('["\']([0-9]{4}-[0-9]{2}-[0-9]{2})["\'] ?$', fallback | trim) -%}
-        {%- if not date or (bound == 'start' and date.group(1) > dbt_virtual.interval_start(node))
-              or (bound == 'end' and date.group(1) < run_started_at.strftime('%Y-%m-%d')) -%}
-          {%- set found.narrower = true -%}
-        {%- endif -%}
-      {%- endfor -%}
-    {%- endfor -%}
-  {%- endfor -%}
-  {{ return(found.narrower) }}
-{%- endmacro %}
-
-
 {% macro check_interval_inputs(nodes) -%}
-  {#- Stops the run before it leases or writes anything when the window or a `start` cannot be read, or when a model
-      has its own default for a window var: only that model sees it, so the run would look like one over every day. -#}
-  {%- set names = dbt_virtual.interval_var_names() -%}
-  {%- if names is none -%}
-    {{ return('') }}
-  {%- endif -%}
-  {%- set window = dbt_virtual.interval_window() -%}
-  {%- set defaulted = [] -%}
-  {%- for node in nodes if dbt_virtual.records_days(node) -%}
-    {%- do dbt_virtual.interval_start(node) -%}
-    {%- if window is none and dbt_virtual.has_own_window_default(node) -%}
-      {%- do defaulted.append(dbt_virtual.node_attr(node, 'name', '')) -%}
-    {%- endif -%}
-  {%- endfor -%}
-  {%- if defaulted -%}
-    {{ exceptions.raise_compiler_error(
-      "dbt-virtual: no window is set, and " ~ (defaulted | sort | join(', ')) ~ " give(s) var('" ~ names['start'] ~ "') or var('" ~ names['end']
-      ~ "') a default of its own, which only that model sees. Nothing was written. Set the default at the top level of `vars:` in "
-      ~ "dbt_project.yml instead (`none` in the model is fine).") }}
+  {#- Stops the run before it leases or writes anything when the window or a `start` cannot be read. -#}
+  {%- if dbt_virtual.interval_var_names() is not none -%}
+    {%- do dbt_virtual.interval_window() -%}
+    {%- for node in nodes if dbt_virtual.records_days(node) -%}
+      {%- do dbt_virtual.interval_start(node) -%}
+    {%- endfor -%}
   {%- endif -%}
 {%- endmacro %}
 
 
 {% macro rebuilt_from_window(node) -%}
-  {#- A virtual parent without days that is written whole each time from code that names a window var: with a default
-      window in dbt_project.yml it holds only that window, and the registry calls it `full`. -#}
-  {%- set code = dbt_virtual.node_attr(node, 'raw_code', '') or '' -%}
+  {#- A virtual parent without days that is written whole each time from code that reads a window var, its own or that of
+      an ephemeral model in it: it can hold only a window (a default in dbt_project.yml or its own), and the registry
+      calls it `full`. -#}
+  {%- if dbt_virtual.appends_to_table(node) -%}
+    {{ return(false) }}
+  {%- endif -%}
   {%- set names = dbt_virtual.interval_var_names() -%}
-  {{ return(not dbt_virtual.appends_to_table(node) and (names['start'] in code or names['end'] in code)) }}
+  {%- set reads = "var\\s*[(]\\s*[\"'](" ~ modules.re.escape(names['start']) ~ "|" ~ modules.re.escape(names['end']) ~ ")[\"']" -%}
+  {%- set seen = [] -%}
+  {%- set todo = [node] -%}
+  {%- for _ in range(100000) if todo -%}
+    {%- set part = todo.pop() -%}
+    {%- if modules.re.search(reads, dbt_virtual.node_attr(part, 'raw_code', '') or '') -%}
+      {{ return(true) }}
+    {%- endif -%}
+    {%- for uid in (dbt_virtual.node_attr(dbt_virtual.node_attr(part, 'depends_on', {}), 'nodes', []) or []) if uid not in seen -%}
+      {%- do seen.append(uid) -%}
+      {%- set parent = graph.nodes.get(uid) -%}
+      {%- if parent is not none and dbt_virtual.node_attr(dbt_virtual.node_attr(parent, 'config', {}), 'materialized', '') == 'ephemeral' -%}
+        {%- do todo.append(parent) -%}
+      {%- endif -%}
+    {%- endfor -%}
+  {%- endfor -%}
+  {{ return(false) }}
 {%- endmacro %}
 
 
@@ -492,7 +475,6 @@
     {%- endfor -%}
   {%- endif -%}
   {%- set selected = dbt_virtual.selected_virtual_incrementals() -%}
-  {%- do dbt_virtual.check_interval_inputs(selected) -%}
   {%- set writing = [] -%}
   {%- set by_schema = {} -%}
   {%- for node in selected if dbt_virtual.records_days(node) -%}
@@ -638,51 +620,61 @@
     {%- do relations.append(dbt_virtual.interval_table_of(parent)[0]) -%}
   {%- endfor -%}
   {%- set times = dbt_virtual.table_times(relations) -%}
+  {#- With no window, nothing but the table says whether the model cut its rows by itself (a default of its own, an `if`
+      block, a macro). With one, a day without rows is a day that was written and is empty. -#}
+  {%- set whole_table = dbt_virtual.interval_window() is none -%}
   {%- set checked = dbt_virtual.this_run().get('interval_models', []) -%}
+  {%- set with_rows = {} -%}
+  {%- if whole_table -%}
+    {%- set nodes = [] -%}
+    {#- Only what was written: the table of a failed first build is not there. -#}
+    {%- for uid in pending if uid in checked and (ran[uid].status | string | lower).split('.')[-1] == 'success' -%}
+      {%- do nodes.append(ran[uid].node) -%}
+    {%- endfor -%}
+    {%- for identifier, days in dbt_virtual.days_with_rows(nodes).items() -%}
+      {%- set last = modules.datetime.datetime.strptime(days[1], '%Y-%m-%d') + modules.datetime.timedelta(days=1) -%}
+      {%- do with_rows.update({identifier: [days[0], last.strftime('%Y-%m-%d')]}) -%}
+    {%- endfor -%}
+  {%- endif -%}
   {%- set before = dbt_virtual.this_run().get('interval_parents', {}) -%}
   {%- set writes = {} -%}
-  {#- Parents first, so a child sees what this run recorded for them. -#}
-  {%- set left = pending.keys() | list -%}
-  {%- for _ in range(left | length) if left -%}
-    {%- for uid in left | list -%}
-      {%- set node = ran[uid].node -%}
-      {%- set ancestors = dbt_virtual.virtual_ancestors(node)['virtual'] -%}
-      {%- if not (ancestors | map(attribute='unique_id') | select('in', left) | list) -%}
-        {%- set row = pending[uid] -%}
-        {%- set relation, identifier = dbt_virtual.interval_table_of(node) -%}
-        {%- set built = namespace(days=[]) -%}
-        {%- if (ran[uid].status | string | lower).split('.')[-1] == 'success' and uid in checked -%}
-          {%- set built.days = [[row['start'], row['end']]] -%}
-          {%- set lookback = dbt_virtual.interval_declaration(node).get('lookback', 0) | int -%}
-          {%- for parent in ancestors -%}
-            {%- set parent_uid = dbt_virtual.node_attr(parent, 'unique_id', '') -%}
-            {%- set read = now.get(parent_uid) -%}
-            {%- set first = read if parent_uid in built_here else before.get(parent_uid) -%}
-            {%- if not read or not first or read['table'] != first['table'] -%}
-              {%- set built.days = [] -%}
-            {%- elif dbt_virtual.is_tracked(read['rows']) -%}
-              {%- set held = [] -%}
-              {%- for r in dbt_virtual.held_days(read['rows'], times.get(read['table'], {}).get('created'), none if parent_uid in built_here else first['rows']) -%}
-                {%- do held.append([r['start'], r['end']]) -%}
-              {%- endfor -%}
-              {%- set built.days = dbt_virtual.intersect_days(built.days,
-                dbt_virtual.days_a_child_can_use(held, dbt_virtual.interval_start(parent), lookback)) -%}
-            {%- elif 'partial' in [read['quality'], first['quality']]
-                  or (dbt_virtual.rebuilt_from_window(parent) and (parent_uid not in built_here or dbt_virtual.interval_window() is not none)) -%}
-              {%- set built.days = [] -%}
-            {%- endif -%}
+  {#- `results` is in the order the models finished, so a child sees what this run recorded for its parents. -#}
+  {%- for uid, row in pending.items() -%}
+    {%- set node = ran[uid].node -%}
+    {%- set ancestors = dbt_virtual.virtual_ancestors(node)['virtual'] -%}
+    {%- set relation, identifier = dbt_virtual.interval_table_of(node) -%}
+    {%- set built = namespace(days=[]) -%}
+    {%- if (ran[uid].status | string | lower).split('.')[-1] == 'success' and uid in checked -%}
+      {%- set built.days = [[row['start'], row['end']]] -%}
+      {%- if whole_table -%}
+        {%- set built.days = dbt_virtual.intersect_days(built.days, [with_rows[identifier]] if identifier in with_rows else []) -%}
+      {%- endif -%}
+      {%- set lookback = dbt_virtual.interval_declaration(node).get('lookback', 0) | int -%}
+      {%- for parent in ancestors -%}
+        {%- set parent_uid = dbt_virtual.node_attr(parent, 'unique_id', '') -%}
+        {%- set read = now.get(parent_uid) -%}
+        {%- set first = read if parent_uid in built_here else before.get(parent_uid) -%}
+        {%- if not read or not first or read['table'] != first['table'] -%}
+          {%- set built.days = [] -%}
+        {%- elif dbt_virtual.is_tracked(read['rows']) -%}
+          {%- set held = [] -%}
+          {%- for r in dbt_virtual.held_days(read['rows'], times.get(read['table'], {}).get('created'), none if parent_uid in built_here else first['rows']) -%}
+            {%- do held.append([r['start'], r['end']]) -%}
           {%- endfor -%}
+          {%- set built.days = dbt_virtual.intersect_days(built.days,
+            dbt_virtual.days_a_child_can_use(held, dbt_virtual.interval_start(parent), lookback)) -%}
+        {%- elif 'partial' in [read['quality'], first['quality']] or dbt_virtual.rebuilt_from_window(parent) -%}
+          {%- set built.days = [] -%}
         {%- endif -%}
-        {%- set write = writes.setdefault(dbt_virtual.physical_schema_for_node(node), {'tables': [], 'values': []}) -%}
-        {%- do write['tables'].append(identifier) -%}
-        {%- for day in built.days -%}
-          {%- set new = {'origin': 'built', 'start': day[0], 'end': day[1], 'created_at': times.get(identifier, {}).get('created')} -%}
-          {%- do write['values'].append(dbt_virtual.interval_value_sql(row['model'], row['fingerprint'], identifier, new)) -%}
-          {%- if uid in now -%}
-            {%- do now[uid]['rows'].append(new) -%}
-          {%- endif -%}
-        {%- endfor -%}
-        {%- do left.remove(uid) -%}
+      {%- endfor -%}
+    {%- endif -%}
+    {%- set write = writes.setdefault(dbt_virtual.physical_schema_for_node(node), {'tables': [], 'values': []}) -%}
+    {%- do write['tables'].append(identifier) -%}
+    {%- for day in built.days -%}
+      {%- set new = {'origin': 'built', 'start': day[0], 'end': day[1], 'created_at': times.get(identifier, {}).get('created')} -%}
+      {%- do write['values'].append(dbt_virtual.interval_value_sql(row['model'], row['fingerprint'], identifier, new)) -%}
+      {%- if uid in now -%}
+        {%- do now[uid]['rows'].append(new) -%}
       {%- endif -%}
     {%- endfor -%}
   {%- endfor -%}
@@ -824,28 +816,11 @@
   {%- for node in nodes -%}
     {%- set relation, identifier = dbt_virtual.interval_table_of(node) -%}
     {%- set column = dbt_virtual.interval_declaration(node)['column'] -%}
-    {%- do selects.append("SELECT " ~ dbt_virtual.sql_string_literal(identifier) ~ " AS physical_identifier, CAST(MIN(" ~ column ~ ") AS " ~ dbt_virtual.text_type()
-      ~ ") AS first_day, CAST(MAX(" ~ column ~ ") AS " ~ dbt_virtual.text_type() ~ ") AS last_day FROM " ~ relation
+    {%- do selects.append("SELECT " ~ dbt_virtual.sql_string_literal(identifier) ~ " AS physical_identifier, CAST(MIN(" ~ column ~ ") AS " ~ dbt.type_string()
+      ~ ") AS first_day, CAST(MAX(" ~ column ~ ") AS " ~ dbt.type_string() ~ ") AS last_day FROM " ~ relation
       ~ " WHERE " ~ column ~ " >= " ~ dbt_virtual.sql_string_literal(dbt_virtual.interval_start(node))) -%}
   {%- endfor -%}
   {{ return([selects | join(' UNION ALL ')]) }}
-{%- endmacro %}
-
-
-{% macro text_type() -%}
-  {{ return(adapter.dispatch('text_type', 'dbt_virtual')()) }}
-{%- endmacro %}
-
-{% macro bigquery__text_type() -%}
-  {{ return('STRING') }}
-{%- endmacro %}
-
-{% macro databricks__text_type() -%}
-  {{ return('STRING') }}
-{%- endmacro %}
-
-{% macro default__text_type() -%}
-  {{ return('VARCHAR') }}
 {%- endmacro %}
 
 

@@ -1026,7 +1026,7 @@ def cmd_run(ns: argparse.Namespace) -> int:
     else:
         rc, state = _capture_state(
             project_dir,
-            {"env": ns.env},
+            {"env": ns.env, "with_days": False},
             target=_dbt_target(ns),
         )
         if state is None:

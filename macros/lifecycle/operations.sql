@@ -334,18 +334,18 @@
 {%- endmacro %}
 
 
-{% macro virtual_export_state(env='staging', base_env=none) -%}
+{% macro virtual_export_state(env='staging', base_env=none, with_days=true) -%}
   {#-
     Live warehouse state introspection:
     Queries `_environments`, `_intervals`, and physical fingerprint tables, then logs a
     machine-readable `DBT_VIRTUAL_STATE_JSON:{...}` line that `dbt-virtual status` / `plan` can consume.
     With `physical_schemas_by_location` the state of every location's registry is merged.
-    `base_env` defaults to the `base_environment` config.
+    `base_env` defaults to the `base_environment` config. `with_days: false` leaves the recorded days unread.
   -#}
   {%- set base_env = base_env or dbt_virtual.get_config().get('base_environment', 'prod') -%}
   {%- set parts = [] -%}
   {%- for location in dbt_virtual.physical_locations() -%}
-    {%- do parts.append(dbt_virtual.export_state_payload(env, base_env, dbt_virtual.physical_schema_for(location))) -%}
+    {%- do parts.append(dbt_virtual.export_state_payload(env, base_env, dbt_virtual.physical_schema_for(location), with_days)) -%}
   {%- endfor -%}
   {%- set payload = parts[0] -%}
   {%- for part in parts[1:] -%}
@@ -365,7 +365,7 @@
 {%- endmacro %}
 
 
-{% macro export_state_payload(env, base_env, phys_schema) -%}
+{% macro export_state_payload(env, base_env, phys_schema, with_days=true) -%}
   {#- The state of one registry (see `virtual_export_state`). -#}
 
   {%- set env_query -%}
@@ -446,7 +446,7 @@
   {%- endif -%}
   {#- The days of the tracked tables `env` points at, by model. -#}
   {%- set intervals = {} -%}
-  {%- if tables and dbt_virtual.interval_var_names() is not none and dbt_virtual.registry_has_days(phys_schema) -%}
+  {%- if with_days and tables and dbt_virtual.interval_var_names() is not none and dbt_virtual.registry_has_days(phys_schema) -%}
     {%- set recorded = dbt_virtual.interval_rows(phys_schema, tables.keys() | list) -%}
     {%- set relations = [] -%}
     {%- for identifier in recorded -%}

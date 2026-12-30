@@ -121,7 +121,7 @@ def test_a_run_without_a_window_on_a_tracked_table_is_refused(tmp_path, capfd: p
     nodefault = CONFIG % "" + "select date '2026-01-02' as day\n"
     p = Project(tmp_path, {"parent": nodefault}, project_yml=YML)
     assert p.cli("build", "--env", "staging") == 0
-    assert [d[:1] for d in _days(p, "parent")] == [("01",)]
+    assert _days(p, "parent") == [("02", "03", "built")]  # the only day it has rows for
     capfd.readouterr()
     assert p.cli("build", "--env", "staging") != 0
     assert "no window is set" in capfd.readouterr().out
