@@ -705,17 +705,22 @@
 
   {#- A run without a release can have rebuilt a table of this one over a window since. -#}
   {%- set table_quality = dbt_virtual.physical_table_quality(src_schema, src_db) if release_rows | selectattr(1, 'equalto', 'model') | list | length > 0 else {} -%}
-  {%- if cross -%}
-    {#- `clone_into_location` keeps a table the target already has, so that copy counts too. -#}
-    {%- for table, latest in dbt_virtual.physical_table_quality(phys_schema).items() if latest == 'partial'
-          and adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier=table) is not none -%}
-      {%- do table_quality.update({table: 'partial'}) -%}
-    {%- endfor -%}
-  {%- endif -%}
   {#- Nothing left to deploy is not an unsealed or stale release. -#}
   {%- set guard_problems = dbt_virtual.promotion_guard_problems(
     release_rows, to_env, release_id, expected_fps_json, allow_unsealed, require_sealed, 7, 8 if release_id != '' else none, table_quality
   ) if release_rows | length > 0 else [] -%}
+  {%- if cross -%}
+    {#- `clone_into_location` keeps a table the target already has, so that copy must be complete too. -#}
+    {%- set target_quality = dbt_virtual.physical_table_quality(phys_schema) -%}
+    {%- set cut_copies = [] -%}
+    {%- for row in release_rows if row[1] == 'model' and target_quality.get(row[3].split('.')[-1]) == 'partial'
+          and adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier=row[3].split('.')[-1]) is not none -%}
+      {%- do cut_copies.append(row[3].split('.')[-1]) -%}
+    {%- endfor -%}
+    {%- if (cut_copies | length) > 0 -%}
+      {%- do guard_problems.append("the copy in " ~ dbt_virtual.active_database() ~ "." ~ phys_schema ~ " was built partially: " ~ (cut_copies | sort | join(', ')) ~ ". Rebuild it there without the window, or drop it: promote then clones it again.") -%}
+    {%- endif -%}
+  {%- endif -%}
   {%- if guard_problems | length > 0 -%}
     {{ dbt_virtual.fail_releasing_lock(lock, to_env, owner, lock_location, "dbt-virtual promote refused (nothing was changed): " ~ (guard_problems | join(' | '))) }}
   {%- endif -%}
@@ -759,6 +764,7 @@
   {%- endset -%}
   {%- set existing_env_res = run_query(existing_env_query) -%}
   {%- set cut_objects = [] -%}
+  {%- set still_cut = [] -%}
   {%- set existing_fp_map = {} -%}
   {%- set existing_ident_map = {} -%}
   {%- set existing_type_map = {} -%}
@@ -843,6 +849,9 @@
         {%- endif -%}
       {%- else -%}
         {{ log("dbt-virtual WARNING: promote [" ~ to_env ~ "]: " ~ resource_type ~ " " ~ model_name ~ " was not deployed: no complete build with `--release` recorded its DDL.", info=True) }}
+        {%- if model_name in cut_objects -%}
+          {%- do still_cut.append(model_name) -%}
+        {%- endif -%}
       {%- endif -%}
     {%- endif -%}
 
@@ -906,10 +915,11 @@
     {%- endif -%}
   {%- endfor -%}
 
-  {#- A MERGE keeps the old `build_quality` of a pointer it updates; everything promoted here passed the guard. -#}
-  {%- if promoted_names | length > 0 -%}
+  {#- A MERGE keeps the old `build_quality` of a pointer it updates; everything promoted here passed the guard,
+      but an object that was not deployed keeps the cut version it had. -#}
+  {%- if promoted_names | reject('in', still_cut) | list | length > 0 -%}
     {%- set promoted_literals = [] -%}
-    {%- for promoted_name in promoted_names -%}
+    {%- for promoted_name in promoted_names if promoted_name not in still_cut -%}
       {%- do promoted_literals.append("'" ~ promoted_name ~ "'") -%}
     {%- endfor -%}
     {%- do dbt_virtual.exec_ddl_dml(
@@ -1320,8 +1330,10 @@
   {%- endif -%}
   {%- set excluded_names = dbt_virtual.excluded_by_materialization() -%}
   {%- set release_rows = [] -%}
+  {#- A view or routine has a row per build of the release: the DDL of a partial build does not replace a complete one. -#}
+  {%- set complete = rows.rows | rejectattr(6, 'equalto', 'partial') | map(attribute=0) | list -%}
   {%- for row in rows.rows -%}
-    {%- if row[0] not in excluded_names -%}
+    {%- if row[0] not in excluded_names and not (row[1] != 'model' and row[6] == 'partial' and row[0] in complete) -%}
       {%- do release_rows.append(row) -%}
     {%- endif -%}
   {%- endfor -%}
@@ -1759,23 +1771,24 @@
   {%- do dbt_virtual.ensure_registry(location) -%}
 
   {%- set in_release = [] -%}
-  {%- set partial_names = [] -%}
-  {%- set rel_rows = run_query("SELECT model_name, build_quality FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND status != 'expired'") -%}
+  {%- set qualities = {} -%}
+  {%- set rel_rows = run_query("SELECT model_name, build_quality FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND status != 'expired' ORDER BY created_at ASC") -%}
   {%- if rel_rows -%}
     {%- for row in rel_rows.rows -%}
       {%- do in_release.append(row[0]) -%}
-      {%- if dbt_virtual.row_value(row, 1) == 'partial' -%}
-        {%- do partial_names.append(row[0]) -%}
-      {%- endif -%}
+      {%- do qualities.setdefault(row[0], []).append(dbt_virtual.row_value(row, 1)) -%}
     {%- endfor -%}
   {%- endif -%}
   {#- A view (and every object with `registry_write_mode: per_model`) adds a row each time its release is built:
       the row of an earlier partial build would have the release refused after a complete one. -#}
-  {%- for name in partial_names | unique if in_release | select('equalto', name) | list | length > 1 -%}
-    {%- set same_object = "release_id = '" ~ release_id ~ "' AND source_environment = '" ~ env ~ "' AND model_name = '" ~ name ~ "' AND status = 'candidate'" -%}
+  {%- set rebuilt = [] -%}
+  {%- for name, built in qualities.items() if 'partial' in built and built[-1] != 'partial' -%}
+    {%- do rebuilt.append("'" ~ name ~ "'") -%}
+  {%- endfor -%}
+  {%- for names in rebuilt | batch(200) -%}
     {%- do dbt_virtual.exec_sql_statement(
-      "DELETE FROM " ~ releases_rel ~ " WHERE " ~ same_object
-      ~ " AND created_at < (SELECT MAX(created_at) FROM " ~ releases_rel ~ " WHERE " ~ same_object ~ ")"
+      "DELETE FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND source_environment = '" ~ env
+      ~ "' AND status = 'candidate' AND build_quality = 'partial' AND model_name IN (" ~ (names | join(', ')) ~ ")"
     ) -%}
   {%- endfor -%}
 
@@ -1815,6 +1828,7 @@
     {%- endfor -%}
   {%- endif -%}
 
+  {%- set no_ddl = [] -%}
   {%- set values = [] -%}
   {%- for model_name, info in models_map.items() | sort -%}
     {%- set mat = (info or {}).get('materialized', '') if info is mapping else '' -%}
@@ -1828,7 +1842,7 @@
       {%- set template_key = model_name ~ '|' ~ ptr['fingerprint'] -%}
       {%- set template = none if rtype == 'model' else templates.get(template_key ~ '|' ~ ptr['build_quality'], templates.get(template_key ~ '|full')) -%}
       {%- if template is none and (template_key ~ '|partial') in templates -%}
-        {{ exceptions.raise_compiler_error("dbt-virtual snapshot-release [" ~ release_id ~ "]: only a partial build recorded the DDL of " ~ rtype ~ " " ~ model_name ~ ", which can hold its window. Run `dbt-virtual build --env " ~ env ~ " --release " ~ release_id ~ " --select " ~ model_name ~ "` without a window and without `--state-file`.") }}
+        {%- do no_ddl.append(model_name) -%}
       {%- endif -%}
       {%- if (info or {}).get('fingerprint') and info.get('fingerprint') != ptr['fingerprint'] -%}
         {{ log("dbt-virtual snapshot-release [" ~ release_id ~ "]: " ~ model_name ~ " in env=" ~ env ~ " is at " ~ ptr['fingerprint'] ~ ", not the planned " ~ info.get('fingerprint') ~ "; recording the environment's version.", info=True) }}
@@ -1842,6 +1856,10 @@
       ) -%}
     {%- endif -%}
   {%- endfor -%}
+
+  {%- if (no_ddl | length) > 0 -%}
+    {{ exceptions.raise_compiler_error("dbt-virtual snapshot-release [" ~ release_id ~ "]: only a partial build recorded the DDL of " ~ (no_ddl | join(', ')) ~ ", which can hold its window. Run `dbt-virtual build --env " ~ env ~ " --release " ~ release_id ~ " --select " ~ (no_ddl | join(' ')) ~ "` without a window and without `--state-file`.") }}
+  {%- endif -%}
 
   {#- Rows `drop-env` expired: this build reopened the environment under the same release. Deleted only now,
       because their DDL templates were read above. -#}

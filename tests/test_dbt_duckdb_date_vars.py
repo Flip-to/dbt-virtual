@@ -323,13 +323,6 @@ def test_a_cut_view_or_table_does_not_reach_prod_through_a_complete_release(make
     proj.operation("virtual_init_env", {"env": "pr_8", "from_env": "prod"})
     assert proj.query("SELECT count(*) FROM analytics_pr_8.recent") == [(10,)]
 
-    # Cut in prod itself: promote deploys it again instead of skipping it as unchanged.
-    assert proj.cli("build", "--env", "prod", "--select", "recent", "--start", "2026-01-08") == 0
-    assert proj.query("SELECT count(*) FROM analytics.recent") == [(3,)]
-    proj.operation("virtual_promote", {**promote, "release_id": "r2"})
-    assert proj.query("SELECT count(*) FROM analytics.recent") == [(10,)]
-    assert _quality(proj, "prod") == {"recent": "full", "totals": "full"}
-
     assert proj.cli("run", "--env", "staging", "--select", "totals", "--start", "2026-01-08") == 0
     refused = proj.operation("virtual_promote", {**promote, "release_id": "r1"}, expect_ok=False)
     assert "built partially" in refused.stdout and "totals" in refused.stdout
@@ -344,3 +337,14 @@ def test_a_release_built_again_without_the_window_can_be_promoted(make_project) 
     assert proj.query("SELECT build_quality FROM analytics_physical._releases") == [("full",)]
     proj.operation("virtual_promote", {"from_env": "staging", "to_env": "prod", "release_id": "r1"})
     assert proj.query("SELECT count(*) FROM analytics.recent") == [(10,)]
+
+
+def test_promote_deploys_a_view_again_that_was_cut_in_prod(make_project) -> None:  # noqa: F811
+    """Same fingerprint and place: skipping it as unchanged left the cut view, marked complete."""
+    recent = f"{{{{ config(materialized='view') }}}}\nselect * from ({DAYS}) where day >= '{{{{ var('_dbt_virtual_start', '2026-01-01') }}}}'\n"
+    proj = make_project({"recent": recent})
+    assert proj.cli("build", "--env", "staging", "--release", "r1") == 0
+    assert proj.cli("build", "--env", "prod", "--start", "2026-01-08") == 0
+    assert (proj.query("SELECT count(*) FROM analytics.recent"), _quality(proj, "prod")) == ([(3,)], {"recent": "partial"})
+    proj.operation("virtual_promote", {"from_env": "staging", "to_env": "prod", "release_id": "r1"})
+    assert (proj.query("SELECT count(*) FROM analytics.recent"), _quality(proj, "prod")) == ([(10,)], {"recent": "full"})

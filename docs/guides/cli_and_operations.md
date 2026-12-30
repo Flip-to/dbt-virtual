@@ -162,7 +162,7 @@ Executes zero-rebuild promotion from `--from` (`staging`) to `--to` (`prod`):
 3. **Refuses, before changing anything**, a release that is partial, unsealed or built from other code (guards below).
 4. Runs `virtual_audit` (row counts and, on BigQuery, partition coverage) when `--audit` is on; it is on by default when `--to` is the base environment or is listed in `env_schemas`.
 5. Verifies all physical tables of the release exist in `physical_schema`.
-6. Skips objects whose fingerprint is already active in `--to` (partial promotion).
+6. Skips objects whose fingerprint is already active in `--to` (partial promotion), except a view or routine that `--to` holds as `partial`.
 7. Deploys **environment views first**, then **routines in DAG order** (each after the views and routines it reads; at equal depth UDFs, then table functions, then procedures), each into the target environment's schema for its custom schema.
 8. **Demotes** (`DROP VIEW` / `DROP FUNCTION` / ...) objects active in `--to` that are not in the release **and** are no longer virtual nodes in the project.
 

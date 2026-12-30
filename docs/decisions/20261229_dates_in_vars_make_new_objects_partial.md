@@ -43,6 +43,10 @@ Their DDL, stored in `_releases` under that fingerprint, is never used for a com
 `promote` also refuses a complete release when a later run rebuilt one of its tables over a window, and deploys again a
 view or routine that the target holds as `partial`. A release built again without the window loses its partial rows. When
 only a partial build recorded the DDL of a complete view or routine, the release is not sealed (`init-env` warns).
+A rollback records the table's latest registered quality; the release row counts only for a table that is not registered.
+A view or routine is taken from the release's complete row when it has one.
+This replaces "when the release row or the table's latest registration says so" of
+`docs/decisions/20261228_reuse_partial_tables_of_the_same_window.md`.
 
 ## Why
 
@@ -77,7 +81,8 @@ costs a rebuild or one line of config.
   one when the run builds an incremental model, one when it has a date window (with `--start` / `--end`, only when it
   adds to an incremental table), and one when an incremental table was `partial` or, with a window,
   registered at all. A run that `partial_build_vars` or `--empty` marks reads nothing. Completing a release reads once.
-  `promote` reads each table's latest quality once per location (twice with several locations).
+  `promote` reads each table's latest quality once per location (twice with several locations, or across
+  projects: source and target).
   The quality is written in the rows' own statements, with no `UPDATE` after them.
 - Still not seen: windows given as numbers, environment variables or `dbt_project.yml` vars.
 - A table recorded as complete, overwritten over a window by a build that stops before it registers, stays recorded

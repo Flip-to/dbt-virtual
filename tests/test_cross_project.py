@@ -86,6 +86,22 @@ def test_cross_location_promote_does_not_clone_an_existing_target_table() -> Non
     assert any(q.startswith("CREATE OR REPLACE VIEW `prod_proj`.`analytics`.`orders`") for q in h.executed_queries)
 
 
+def test_cross_location_promote_refuses_when_the_targets_own_copy_is_partial() -> None:
+    for exists in (True, False):  # a table that is gone is cloned again
+        h = _harness()
+        h.existing_relations.add(("ci_proj", "phys_ci", "orders__fp1"))
+        if exists:
+            h.existing_relations.add(("prod_proj", "phys_prod", "orders__fp1"))
+        h.query_responses.extend([FakeResult(RELEASE_ROWS), FakeResult([]), FakeResult([("phys_prod.orders__fp1", "partial")])])
+        promote = {"from_env": "pr_42", "to_env": "prod", "release_id": "pr_42_abc"}
+        if exists:
+            with pytest.raises(RuntimeError, match=r"copy in prod_proj\.phys_prod was built partially: orders__fp1.*drop it"):
+                h.call_macro("virtual_promote", **promote)
+        else:
+            h.call_macro("virtual_promote", **promote)
+        assert any("CLONE" in q for q in h.executed_queries) is not exists
+
+
 def test_cross_location_preflight_checks_the_source_tables() -> None:
     h = _harness()  # the CI table does not exist
     h.query_responses.extend([FakeResult(RELEASE_ROWS), FakeResult([])])
