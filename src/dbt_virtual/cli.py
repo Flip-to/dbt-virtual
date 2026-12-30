@@ -865,6 +865,7 @@ def cmd_build(ns: argparse.Namespace) -> int:
         # Record every current virtual node in the release, not only what dbt built, so that
         # promote/rollback of this release do not demote REUSE models and unchanged routines.
         dbt_vars["_dbt_virtual_snapshot"] = True
+        dbt_vars["_dbt_virtual_failed"] = []  # on-run-end leaves what failed here for `dbt retry`
 
     # If the plan has nothing to build and no explicit selector overrides it, do not fall through
     # to an unscoped `dbt build` (which would build the whole project). `dbt build` of an empty
@@ -1080,10 +1081,10 @@ def cmd_run(ns: argparse.Namespace) -> int:
         dbt_vars["_dbt_virtual_end"] = ns.end
 
     # A changed incremental gets a new physical table: the build's own hook leases it and seeds it from the
-    # base environment, as in `build`. With `--vars` the hook also marks a table that is gone `partial` when
-    # they hold a date (DECISION(dates_in_vars_make_new_objects_partial)).
+    # base environment, as in `build`. With `--vars` or a window the hook also marks a table that is gone
+    # `partial` when the run has a date window (DECISION(dates_in_vars_make_new_objects_partial)).
     seeds = any(fp.materialized == "incremental" for fp in changed) and not ns.full_refresh
-    if seeds or (_user_vars(ns) and any(fp.materialized == "incremental" for fp in candidates)):
+    if seeds or ((_user_vars(ns) or ns.start or ns.end) and any(fp.materialized == "incremental" for fp in candidates)):
         dbt_vars["_dbt_virtual_seeded"] = []
 
     build_args = [
@@ -1499,8 +1500,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--env", default="staging", help="Target virtual environment name.")
     p_build.add_argument("--release", default="", help="Release identifier (e.g. v2026.10.27 or commit sha).")
     p_build.add_argument("--select", default=None, help="dbt --select expression.")
-    p_build.add_argument("--start", default=None, help="Optional backfill start timestamp/date var.")
-    p_build.add_argument("--end", default=None, help="Optional backfill end timestamp/date var.")
+    p_build.add_argument("--start", default=None, help="Interval start. What the build creates is marked partial and cannot be promoted.")
+    p_build.add_argument("--end", default=None, help="Interval end. What the build creates is marked partial and cannot be promoted.")
     p_build.add_argument("--state-file", default=None, help="Optional warehouse state JSON file for REUSE skipping.")
     p_build.add_argument("--full-refresh", action="store_true", help="Pass --full-refresh to dbt build.")
     p_build.add_argument("--skip-compile", action="store_true", help="Reuse existing target/manifest.json.")
@@ -1561,8 +1562,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--vars", default=None, help="Extra dbt vars as a YAML or JSON mapping; pass the ones `build` was given."
     )
     p_run.add_argument("--select", default=None, help="Only run the matching models (dbt --select expression).")
-    p_run.add_argument("--start", default=None, help="Interval start; recorded in _intervals and passed as a var.")
-    p_run.add_argument("--end", default=None, help="Interval end; recorded in _intervals and passed as a var.")
+    p_run.add_argument("--start", default=None, help="Interval start, recorded in _intervals. `table` models and new tables become partial.")
+    p_run.add_argument("--end", default=None, help="Interval end, recorded in _intervals. `table` models and new tables become partial.")
     p_run.add_argument("--state-file", default=None, help="Warehouse state JSON (`status --output`); default: query the warehouse.")
     p_run.add_argument(
         "--allow-changes",

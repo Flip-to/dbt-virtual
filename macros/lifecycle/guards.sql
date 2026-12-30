@@ -40,11 +40,18 @@
 {%- endmacro %}
 
 
+{% macro has_cli_window() -%}
+  {#- `dbt-virtual build` / `run` got `--start` or `--end`. -#}
+  {{ return(true if var('_dbt_virtual_start', none) or var('_dbt_virtual_end', none) else false) }}
+{%- endmacro %}
+
+
 {% macro date_window_vars() -%}
   {#-
     Names of the `--vars` whose value holds a date: the package cannot know which vars are windows, so any date
     counts unless the var is listed in `complete_build_vars`. The `_dbt_virtual_*` vars are the package's own
-    (a release id can look like a date). dbt's `--event-time-start` / `--event-time-end` and `--sample` count too.
+    (a release id can look like a date), except the CLI's `--start` / `--end`, which count whatever their value.
+    dbt's `--event-time-start` / `--event-time-end` and `--sample` count too.
     DECISION(dates_in_vars_make_new_objects_partial).
   -#}
   {%- set found = [] -%}
@@ -55,6 +62,9 @@
   {%- endif -%}
   {%- if args.get('sample') -%}
     {%- do found.append('--sample') -%}
+  {%- endif -%}
+  {%- if dbt_virtual.has_cli_window() -%}
+    {%- do found.append('--start / --end') -%}
   {%- endif -%}
   {%- set given = args.get('vars') -%}
   {%- if given is string -%}
@@ -85,27 +95,40 @@
 
 
 {% macro build_has_window() -%}
-  {#- True when this run may load only part of the data: a partial reason, a date in `--vars`, or the CLI's
-      `--start` / `--end`. -#}
-  {{ return((dbt_virtual.build_partial_reasons() | length) > 0 or (dbt_virtual.date_window_vars() | length) > 0
-      or var('_dbt_virtual_start', none) is not none or var('_dbt_virtual_end', none) is not none) }}
+  {#- True when this run may load only part of the data: a partial reason or a date window. -#}
+  {{ return((dbt_virtual.build_partial_reasons() | length) > 0 or (dbt_virtual.date_window_vars() | length) > 0) }}
 {%- endmacro %}
 
 
-{% macro mark_table_partial(phys_schema, table) -%}
-  {#- Before a run over a window creates again a registered table that is gone. Written first, so it holds when the
-      model fails, when only some microbatch batches succeed, and in a `dbt retry`. -#}
-  {%- for registry_table in ['_environments', '_releases'] -%}
-    {%- do dbt_virtual.exec_sql_statement(
+{% macro mark_tables_partial_sql(phys_schema, tables) -%}
+  {#- The statements that make every registration of `tables` partial: one row alone would lose the mark when its
+      pointer moves to another table or its environment is dropped. -#}
+  {%- set identifiers = [] -%}
+  {%- for table in tables -%}
+    {%- do identifiers.append(dbt_virtual.sql_string_literal(phys_schema ~ '.' ~ table)) -%}
+  {%- endfor -%}
+  {%- set statements = [] -%}
+  {%- for registry_table in (['_environments', '_releases'] if identifiers else []) -%}
+    {%- do statements.append(
       "UPDATE " ~ dbt_virtual.registry_relation(phys_schema, registry_table) ~ " SET build_quality = 'partial'"
-      ~ " WHERE resource_type = 'model' AND physical_identifier = " ~ dbt_virtual.sql_string_literal(phys_schema ~ '.' ~ table)
+      ~ " WHERE resource_type = 'model' AND physical_identifier IN (" ~ (identifiers | join(', ')) ~ ")"
     ) -%}
+  {%- endfor -%}
+  {{ return(statements) }}
+{%- endmacro %}
+
+
+{% macro mark_tables_partial(phys_schema, tables) -%}
+  {#- Also called before a run over a window creates again a registered table that is gone: written first, it holds when
+      the model fails, when only some microbatch batches succeed, and in a `dbt retry`. -#}
+  {%- for statement_sql in dbt_virtual.mark_tables_partial_sql(phys_schema, tables) -%}
+    {%- do dbt_virtual.exec_sql_statement(statement_sql) -%}
   {%- endfor -%}
 {%- endmacro %}
 
 
 {% macro mark_gone_tables_partial(nodes) -%}
-  {#- `mark_table_partial` for a `--full-refresh`, which seeds nothing: every registered table of `nodes` that is gone. -#}
+  {#- `mark_tables_partial` for a `--full-refresh`, which seeds nothing: every registered table of `nodes` that is gone. -#}
   {%- set registered = {} -%}
   {%- for node in nodes -%}
     {%- set phys_schema = dbt_virtual.physical_schema_for_node(node) -%}
@@ -116,7 +139,7 @@
     {%- set table_rel = dbt_virtual.incremental_table_relation(node, phys_schema) -%}
     {%- if registered[phys_schema].get(table_rel.identifier, 'partial') != 'partial'
           and dbt_virtual.find_physical_table(table_rel, true) is none -%}
-      {%- do dbt_virtual.mark_table_partial(phys_schema, table_rel.identifier) -%}
+      {%- do dbt_virtual.mark_tables_partial(phys_schema, [table_rel.identifier]) -%}
     {%- endif -%}
   {%- endfor -%}
 {%- endmacro %}
@@ -199,7 +222,8 @@
 {% macro registry_before_write(phys_schema, nodes) -%}
   {#-
     What the registry says about `nodes` before this run writes, for `object_build_quality`. Each read is a job on
-    BigQuery, so each is made only when its answer is used: `pointers` (environment rows) with a date in `--vars`,
+    BigQuery, so each is made only when its answer is used: `pointers` (environment rows) with a date window
+    (with `--start` / `--end`, only for a node that appends: views and routines are `partial` anyway),
     and `tables` ({physical table: latest quality}) when a node appends to its table. A table of
     `note_created_tables` is left out of `tables`: its rows describe the one that was gone.
   -#}
@@ -214,7 +238,8 @@
     {%- if dbt_virtual.appends_to_table(node) -%}
       {%- do appended.append(dbt_virtual.node_attr(node, 'alias', name) or name) -%}
     {%- endif -%}
-    {%- if dbt_virtual.node_attr(dbt_virtual.node_attr(node, 'config', {}), 'materialized', '') != 'table' -%}
+    {%- if dbt_virtual.appends_to_table(node) or (not dbt_virtual.has_cli_window()
+          and dbt_virtual.node_attr(dbt_virtual.node_attr(node, 'config', {}), 'materialized', '') != 'table') -%}
       {%- do names.append(dbt_virtual.sql_string_literal(name)) -%}
     {%- endif -%}
   {%- endfor -%}
@@ -248,10 +273,11 @@
     TECH_DEBT(partial_run_can_overwrite_a_full_table): written only after the table is.
     An append to a `partial` table leaves it `partial`: only a rebuild of the whole table (`--full-refresh`, a
     `table` model) makes it `full`.
-    With dates in `--vars`, an object the run creates is `partial`. It stays `full` when the run only added to a
+    With dates in `--vars`, or `--start` / `--end`, an object the run creates is `partial`. It stays `full` when the run only added to a
     complete one: an incremental table that an environment already points at as complete, or a view / routine whose
     fingerprint an environment already holds as complete. Only pointers prove that an object existed: `gc` keeps
-    every table a pointer names, not every table a release row names.
+    every table a pointer names, not every table a release row names. With `--start` / `--end`, every view and
+    routine the run deploys is `partial`.
   -#}
   {%- if (dbt_virtual.build_partial_reasons() | length) > 0 -%}
     {{ return('partial') }}
@@ -264,6 +290,10 @@
     {{ return('full') }}
   {%- endif -%}
   {%- if resource_type == 'model' and not appends -%}
+    {{ return('partial') }}
+  {%- endif -%}
+  {#- The fingerprint is computed without `--start` / `--end`, so a complete view with the same one proves nothing. -#}
+  {%- if resource_type != 'model' and dbt_virtual.has_cli_window() -%}
     {{ return('partial') }}
   {%- endif -%}
   {%- set name = dbt_virtual.node_attr(node, 'name', '') -%}
@@ -290,6 +320,64 @@
 {%- endmacro %}
 
 
+{% macro unseal_release(release_id, env, failed=[]) -%}
+  {#- After a failed build: the seal of an earlier build does not cover what this one changed. The version of each
+      object in `failed` gets the status `failed`: `virtual_snapshot_release` seals no release with it until a build
+      runs it successfully. -#}
+  {%- set fps = dbt_virtual.get_precomputed_fps() -%}
+  {%- set conditions = [] -%}
+  {%- for name in failed if fps.get(name) -%}
+    {%- do conditions.append("(model_name = '" ~ name ~ "' AND fingerprint = '" ~ fps[name] ~ "')") -%}
+  {%- endfor -%}
+  {%- for location in dbt_virtual.physical_locations() -%}
+    {%- do dbt_virtual.ensure_registry(location) -%}
+    {%- do dbt_virtual.exec_sql_statement(
+      "UPDATE " ~ dbt_virtual.registry_relation(dbt_virtual.physical_schema_for(location), '_releases')
+      ~ " SET sealed_at = NULL WHERE release_id = " ~ dbt_virtual.sql_string_literal(release_id)
+      ~ " AND source_environment = " ~ dbt_virtual.sql_string_literal(env) ~ " AND sealed_at IS NOT NULL"
+    ) -%}
+    {%- for versions in conditions | batch(200) -%}
+      {%- do dbt_virtual.exec_sql_statement(
+        "UPDATE " ~ dbt_virtual.registry_relation(dbt_virtual.physical_schema_for(location), '_releases')
+        ~ " SET status = 'failed' WHERE release_id = " ~ dbt_virtual.sql_string_literal(release_id)
+        ~ " AND source_environment = " ~ dbt_virtual.sql_string_literal(env)
+        ~ " AND status = 'candidate' AND (" ~ (versions | join(' OR ')) ~ ")"
+      ) -%}
+    {%- endfor -%}
+  {%- endfor -%}
+{%- endmacro %}
+
+
+{% macro clear_failed(names, env) -%}
+  {#- Takes the mark of `unseal_release` from the current versions of `names`, in every release of `env`. -#}
+  {%- set fps = dbt_virtual.get_precomputed_fps() -%}
+  {%- set conditions = [] -%}
+  {%- for name in names | unique if fps.get(name) -%}
+    {%- do conditions.append("(model_name = '" ~ name ~ "' AND fingerprint = '" ~ fps[name] ~ "')") -%}
+  {%- endfor -%}
+  {%- for location in dbt_virtual.physical_locations() if (conditions | length) > 0 -%}
+    {%- do dbt_virtual.ensure_registry(location) -%}
+    {%- for versions in conditions | batch(200) -%}
+      {%- do dbt_virtual.exec_sql_statement(
+        "UPDATE " ~ dbt_virtual.registry_relation(dbt_virtual.physical_schema_for(location), '_releases')
+        ~ " SET status = CASE WHEN release_id LIKE '%:superseded' THEN 'expired' ELSE 'candidate' END WHERE source_environment = "
+        ~ dbt_virtual.sql_string_literal(env) ~ " AND status = 'failed' AND (" ~ (versions | join(' OR ')) ~ ")"
+      ) -%}
+    {%- endfor -%}
+  {%- endfor -%}
+{%- endmacro %}
+
+
+{% macro stop_unsealed(blocked, env, release_id) -%}
+  {#- Fails the build of a release that `virtual_snapshot_release` did not seal. -#}
+  {%- if blocked -%}
+    {{ exceptions.raise_compiler_error(
+      "dbt-virtual: release " ~ release_id ~ " is not sealed. The last build of " ~ (blocked | join(', ')) ~ " failed, and no `build --release` has run it successfully since. Run `dbt-virtual build --env "
+      ~ env ~ " --release " ~ release_id ~ " --select " ~ (blocked | join(' ')) ~ "` with the `--target`, `--vars`, `--start` and `--end` of this build, and without `--state-file`.") }}
+  {%- endif -%}
+{%- endmacro %}
+
+
 {% macro virtual_seal_release(release_id='') -%}
   {#- Manually seals a release, e.g. one created before sealing existed after you verified its tables:
       `dbt run-operation virtual_seal_release --args '{release_id: v1}'`. -#}
@@ -305,10 +393,18 @@
 {%- endmacro %}
 
 
-{% macro promotion_guard_problems(rows, to_env, release_id, expected_fps, allow_unsealed, require_sealed, build_quality_index, sealed_at_index) -%}
+{% macro latest_quality(table_quality, resource_type, physical_identifier, row_quality) -%}
+  {#- The `build_quality` that counts for a release row: the latest registration of its table (`physical_table_quality`),
+      else the row's own. -#}
+  {{ return((table_quality.get((physical_identifier or '').split('.')[-1]) if resource_type == 'model' else none) or row_quality or 'full') }}
+{%- endmacro %}
+
+
+{% macro promotion_guard_problems(rows, to_env, release_id, expected_fps, allow_unsealed, require_sealed, build_quality_index, sealed_at_index, table_quality={}) -%}
   {#- Returns a list of reasons the registry rows of one release (or environment) must not be
       promoted. Rows are `model_name, resource_type, fingerprint, ...`; the guard columns are read
-      with `row_value`, so a row without them (older callers) counts as full and legacy. -#}
+      with `row_value`, so a row without them (older callers) counts as full and legacy. The latest
+      registration of a table, in `table_quality` (`physical_table_quality`), decides over its release row. -#}
   {%- set problems = [] -%}
 
   {%- if expected_fps is string -%}
@@ -335,7 +431,7 @@
   {%- set tracked = namespace(value=false, sealed=false) -%}
   {%- for row in rows -%}
     {%- set quality = dbt_virtual.row_value(row, build_quality_index) -%}
-    {%- if quality == 'partial' -%}
+    {%- if dbt_virtual.latest_quality(table_quality, row[1], row[3], quality) == 'partial' -%}
       {%- do partial.append(row[0]) -%}
     {%- endif -%}
     {%- if quality is not none -%}
