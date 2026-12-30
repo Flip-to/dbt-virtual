@@ -1807,8 +1807,12 @@
     {%- if current not in recorded and ptr_fp in recorded -%}
       {%- set current = ptr_fp -%}
     {%- endif -%}
-    {#- Failed, and deleted from the project since: no build can run it again. -#}
-    {%- set gone = 'failed' in (rows | map(attribute=4) | list) and dbt_virtual.virtual_node_by_name(name) is none -%}
+    {#- Failed, and since then deleted from the project or moved to another location: no build can run it here again. -#}
+    {%- set gone = false -%}
+    {%- if 'failed' in (rows | map(attribute=4) | list) -%}
+      {%- set node = dbt_virtual.virtual_node_by_name(name) -%}
+      {%- set gone = node is none or not dbt_virtual.node_in_location(node, location) -%}
+    {%- endif -%}
     {%- if gone or current in recorded or current == ptr_fp -%}
       {%- set kept = [] -%}
       {%- for row in rows -%}

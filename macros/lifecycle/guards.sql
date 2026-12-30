@@ -371,8 +371,8 @@
   {#- Fails the build of a release that `virtual_snapshot_release` did not seal. -#}
   {%- if blocked -%}
     {{ exceptions.raise_compiler_error(
-      "dbt-virtual: release " ~ release_id ~ " is not sealed. The last build of " ~ (blocked | join(', ')) ~ " failed, and this one did not run it again. Run `dbt-virtual build --env "
-      ~ env ~ " --release " ~ release_id ~ " --select " ~ (blocked | join(' ')) ~ "` without `--state-file`.") }}
+      "dbt-virtual: release " ~ release_id ~ " is not sealed. The last build of " ~ (blocked | join(', ')) ~ " failed, and no `build --release` has run it successfully since. Run `dbt-virtual build --env "
+      ~ env ~ " --release " ~ release_id ~ " --select " ~ (blocked | join(' ')) ~ "` with the `--target`, `--vars`, `--start` and `--end` of this build, and without `--state-file`.") }}
   {%- endif -%}
 {%- endmacro %}
 
