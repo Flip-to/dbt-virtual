@@ -319,15 +319,29 @@
 {%- endmacro %}
 
 
-{% macro unseal_release(release_id, env, failed=[]) -%}
-  {#- After a failed build: the seal of an earlier build does not cover what this one changed. The version of each
-      object in `failed` gets the status `failed`: `virtual_snapshot_release` seals no release with it until a build
-      runs it successfully. -#}
-  {%- set fps = dbt_virtual.get_precomputed_fps() -%}
-  {%- set conditions = [] -%}
-  {%- for name in failed if fps.get(name) -%}
-    {%- do conditions.append("(model_name = '" ~ name ~ "' AND fingerprint = '" ~ fps[name] ~ "')") -%}
+{% macro version_conditions(versions) -%}
+  {#- `(model_name = ... AND fingerprint = ...)` for each `[name, fingerprint]`. -#}
+  {%- set out = [] -%}
+  {%- for version in versions -%}
+    {%- do out.append("(model_name = " ~ dbt_virtual.sql_string_literal(version[0]) ~ " AND fingerprint = " ~ dbt_virtual.sql_string_literal(version[1]) ~ ")") -%}
   {%- endfor -%}
+  {{ return(out) }}
+{%- endmacro %}
+
+
+{% macro current_version_conditions(names) -%}
+  {#- `version_conditions` for the current version of each of `names`. -#}
+  {%- set fps = dbt_virtual.get_precomputed_fps() -%}
+  {%- set versions = [] -%}
+  {%- for name in names | unique if fps.get(name) -%}
+    {%- do versions.append([name, fps[name]]) -%}
+  {%- endfor -%}
+  {{ return(dbt_virtual.version_conditions(versions)) }}
+{%- endmacro %}
+
+
+{% macro unseal_release(release_id, env) -%}
+  {#- After a failed build: the seal of an earlier build does not cover what this one changed. -#}
   {%- for location in dbt_virtual.physical_locations() -%}
     {%- do dbt_virtual.ensure_registry(location) -%}
     {%- do dbt_virtual.exec_sql_statement(
@@ -335,6 +349,16 @@
       ~ " SET sealed_at = NULL WHERE release_id = " ~ dbt_virtual.sql_string_literal(release_id)
       ~ " AND source_environment = " ~ dbt_virtual.sql_string_literal(env) ~ " AND sealed_at IS NOT NULL"
     ) -%}
+  {%- endfor -%}
+{%- endmacro %}
+
+
+{% macro mark_failed(names, release_id, env) -%}
+  {#- Gives the current version of each of `names` the status `failed`: `virtual_snapshot_release` seals no release with
+      it until a build runs it successfully. -#}
+  {%- set conditions = dbt_virtual.current_version_conditions(names) -%}
+  {%- for location in dbt_virtual.physical_locations() if (conditions | length) > 0 -%}
+    {%- do dbt_virtual.ensure_registry(location) -%}
     {%- for versions in conditions | batch(200) -%}
       {%- do dbt_virtual.exec_sql_statement(
         "UPDATE " ~ dbt_virtual.registry_relation(dbt_virtual.physical_schema_for(location), '_releases')
@@ -348,12 +372,8 @@
 
 
 {% macro clear_failed(names, env) -%}
-  {#- Takes the mark of `unseal_release` from the current versions of `names`, in every release of `env`. -#}
-  {%- set fps = dbt_virtual.get_precomputed_fps() -%}
-  {%- set conditions = [] -%}
-  {%- for name in names | unique if fps.get(name) -%}
-    {%- do conditions.append("(model_name = '" ~ name ~ "' AND fingerprint = '" ~ fps[name] ~ "')") -%}
-  {%- endfor -%}
+  {#- Takes the mark of `mark_failed` from the current versions of `names`, in every release of `env`. -#}
+  {%- set conditions = dbt_virtual.current_version_conditions(names) -%}
   {%- for location in dbt_virtual.physical_locations() if (conditions | length) > 0 -%}
     {%- do dbt_virtual.ensure_registry(location) -%}
     {%- for versions in conditions | batch(200) -%}
@@ -374,6 +394,111 @@
       "dbt-virtual: release " ~ release_id ~ " is not sealed. The last build of " ~ (blocked | join(', ')) ~ " failed, and no `build --release` has run it successfully since. Run `dbt-virtual build --env "
       ~ env ~ " --release " ~ release_id ~ " --select " ~ (blocked | join(' ')) ~ "` with the `--target`, `--vars`, `--start` and `--end` of this build, and without `--state-file`.") }}
   {%- endif -%}
+{%- endmacro %}
+
+
+{% macro read_release(release_id) -%}
+  {#- The rows of a release in every location: `rows` (`[name, fingerprint, status, environment]`), `promoted` (some
+      location has it promoted or rolled back) and `versions` (`{name: [fingerprints]}` that a rollback deploys). A
+      promotion marks every row, one location after the other: a location it has not reached counts with all its rows. -#}
+  {%- set out = {'rows': [], 'promoted': false, 'versions': {}} -%}
+  {%- for location in dbt_virtual.physical_locations() -%}
+    {%- do dbt_virtual.ensure_registry(location) -%}
+    {%- set result = run_query(
+      "SELECT DISTINCT model_name, fingerprint, status, source_environment FROM "
+      ~ dbt_virtual.registry_relation(dbt_virtual.physical_schema_for(location), '_releases')
+      ~ " WHERE release_id = " ~ dbt_virtual.sql_string_literal(release_id)
+    ) -%}
+    {%- set rows = (result.rows if result else []) | map('list') | list -%}
+    {%- set done = rows | selectattr(2, 'in', ['promoted', 'rolled_back']) | list -%}
+    {%- do out['rows'].extend(rows) -%}
+    {%- if done -%}
+      {%- do out.update({'promoted': true}) -%}
+    {%- endif -%}
+    {%- for row in done or rows -%}
+      {%- do out['versions'].setdefault(row[0], []).append(row[1]) -%}
+    {%- endfor -%}
+  {%- endfor -%}
+  {{ return(out) }}
+{%- endmacro %}
+
+
+{% macro stop_if_promoted(release_id=var('_dbt_virtual_release', ''), snapshot=var('_dbt_virtual_snapshot', false)) -%}
+  {#- DECISION(promotion_guards): a promoted release is what a rollback to it restores, so no build gives it another
+      version of an object, or a new object. Stops `dbt-virtual build --release` (`snapshot`) before it leases, clones or
+      builds anything. The CLI puts what its `--select` / `--exclude` match in `_dbt_virtual_selected`; without a selector
+      every object counts. Keeps what it read for the check at the end (`added_to_promoted_release`). -#}
+  {%- if release_id == '' or 'release_before' in dbt_virtual.this_run() -%}
+    {{ return('') }}
+  {%- endif -%}
+  {%- set release = dbt_virtual.read_release(release_id) -%}
+  {%- do dbt_virtual.this_run().update({'release_before': release}) -%}
+  {%- if not snapshot or not release['promoted'] -%}
+    {{ return('') }}
+  {%- endif -%}
+  {%- set fps = dbt_virtual.get_precomputed_fps() -%}
+  {%- set selected = var('_dbt_virtual_selected', none) -%}
+  {%- set models = dbt_virtual.snapshot_models_map() -%}
+  {%- set missing = [] -%}
+  {%- for name in (selected if selected is not none else fps | list) if fps.get(name) and fps[name] not in release['versions'].get(name, [])
+        and models.get(name, {}).get('materialized', 'table') in dbt_virtual.release_materializations() -%}
+    {%- do missing.append(name) -%}
+  {%- endfor -%}
+  {%- if missing -%}
+    {{ exceptions.raise_compiler_error(
+      "dbt-virtual: release " ~ release_id ~ " was already promoted, without the current version of " ~ (missing | sort | join(', '))
+      ~ ". A rollback to it restores what it holds. Nothing was built. Build the changed code under a new `--release`.") }}
+  {%- endif -%}
+{%- endmacro %}
+
+
+{% macro added_to_promoted_release(release_id, env, written) -%}
+  {#- At the end of a run: a release can be promoted since the build started, and `dbt build` by hand is not stopped at
+      the start. `written`: the `[name, fingerprint]` this run is about to register; post-hooks have registered theirs.
+      Returns whether the release is `promoted`, the versions it `held` before this run, and those the run `added`. -#}
+  {%- set out = {'promoted': false, 'held': [], 'added': []} -%}
+  {%- set release = dbt_virtual.read_release(release_id) if release_id != '' else out -%}
+  {%- if not release['promoted'] -%}
+    {{ return(out) }}
+  {%- endif -%}
+  {%- do out.update({'promoted': true}) -%}
+  {%- for row in dbt_virtual.this_run().get('release_before', {}).get('rows', []) -%}
+    {%- do out['held'].append(row[:2]) -%}
+  {%- endfor -%}
+  {%- set open = written | list -%}
+  {%- for row in release['rows'] -%}
+    {%- if row[2] in ['promoted', 'rolled_back'] -%}
+      {%- do out['held'].append(row[:2]) -%}
+    {%- elif row[2] in ['candidate', 'failed'] and row[3] == env -%}
+      {%- do open.append(row[:2]) -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {%- for version in open if version not in out['held'] and version not in out['added'] -%}
+    {%- do out['added'].append(version) -%}
+  {%- endfor -%}
+  {{ return(out) }}
+{%- endmacro %}
+
+
+{% macro leave_promoted_release(release_id, env, versions) -%}
+  {#- Takes the `versions` that a run added out of a promoted release. -#}
+  {%- for some in dbt_virtual.version_conditions(versions) | batch(200) -%}
+    {%- for location in dbt_virtual.physical_locations() -%}
+      {%- do dbt_virtual.exec_sql_statement(dbt_virtual.supersede_rows_sql(
+        dbt_virtual.physical_schema_for(location), release_id, env, "status IN ('candidate', 'failed') AND (" ~ (some | join(' OR ')) ~ ")"
+      )) -%}
+    {%- endfor -%}
+  {%- endfor -%}
+{%- endmacro %}
+
+
+{% macro supersede_rows_sql(physical_schema, release_id, env, condition) -%}
+  {#- Takes rows of `env` out of a release but keeps them in the table: `virtual_gc` finds an old table by its row on
+      DuckDB and PostgreSQL, and the row of a view or routine can hold the only copy of the DDL of a version that some
+      environment still points at. Nothing promotes or rolls back to `<release_id>:superseded`. -#}
+  UPDATE {{ dbt_virtual.registry_relation(physical_schema, '_releases') }}
+  SET status = CASE WHEN status = 'failed' THEN 'failed' ELSE 'expired' END, release_id = {{ dbt_virtual.sql_string_literal(release_id ~ ':superseded') }}
+  WHERE release_id = {{ dbt_virtual.sql_string_literal(release_id) }} AND source_environment = {{ dbt_virtual.sql_string_literal(env) }} AND {{ condition }}
 {%- endmacro %}
 
 
