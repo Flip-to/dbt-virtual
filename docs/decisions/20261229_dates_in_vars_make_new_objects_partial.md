@@ -40,7 +40,9 @@ question. The owner answered it on 2026-12-29: count them. A model that reads th
 not change with it, and nothing else kept it out of production. For the same reason every view and routine such a run
 deploys is `partial`, also when an environment holds the same fingerprint as complete: that one may read other days.
 Their DDL, stored in `_releases` under that fingerprint, is never used for a complete release or a new environment. And
-`promote` also refuses a complete release when a later run rebuilt one of its tables over a window.
+`promote` also refuses a complete release when a later run rebuilt one of its tables over a window, and deploys again a
+view or routine that the target holds as `partial`. A release built again without the window loses its partial rows. When
+only a partial build recorded the DDL of a complete view or routine, the release is not sealed (`init-env` warns).
 
 ## Why
 

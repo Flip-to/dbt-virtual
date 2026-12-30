@@ -705,6 +705,13 @@
 
   {#- A run without a release can have rebuilt a table of this one over a window since. -#}
   {%- set table_quality = dbt_virtual.physical_table_quality(src_schema, src_db) if release_rows | selectattr(1, 'equalto', 'model') | list | length > 0 else {} -%}
+  {%- if cross -%}
+    {#- `clone_into_location` keeps a table the target already has, so that copy counts too. -#}
+    {%- for table, latest in dbt_virtual.physical_table_quality(phys_schema).items() if latest == 'partial'
+          and adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier=table) is not none -%}
+      {%- do table_quality.update({table: 'partial'}) -%}
+    {%- endfor -%}
+  {%- endif -%}
   {#- Nothing left to deploy is not an unsealed or stale release. -#}
   {%- set guard_problems = dbt_virtual.promotion_guard_problems(
     release_rows, to_env, release_id, expected_fps_json, allow_unsealed, require_sealed, 7, 8 if release_id != '' else none, table_quality
@@ -746,11 +753,12 @@
 
   {#- Phase 1.5: Query existing pointers in `to_env` for partial promotion & demotion detection -#}
   {%- set existing_env_query -%}
-    SELECT model_name, resource_type, fingerprint, physical_identifier, schema_key
+    SELECT model_name, resource_type, fingerprint, physical_identifier, schema_key, build_quality
     FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments') }}
     WHERE environment = '{{ to_env }}'
   {%- endset -%}
   {%- set existing_env_res = run_query(existing_env_query) -%}
+  {%- set cut_objects = [] -%}
   {%- set existing_fp_map = {} -%}
   {%- set existing_ident_map = {} -%}
   {%- set existing_type_map = {} -%}
@@ -761,6 +769,9 @@
       {%- do existing_ident_map.update({erow[0]: erow[3]}) -%}
       {%- do existing_type_map.update({erow[0]: erow[1]}) -%}
       {%- do existing_key_map.update({erow[0]: dbt_virtual.row_value(erow, 4)}) -%}
+      {%- if erow[1] != 'model' and dbt_virtual.row_value(erow, 5) == 'partial' -%}
+        {%- do cut_objects.append(erow[0]) -%}
+      {%- endif -%}
     {%- endfor -%}
   {%- endif -%}
 
@@ -785,7 +796,9 @@
       {%- set target_phys_ident = phys_ident -%}
     {%- endif -%}
 
-    {%- set unchanged = existing_fp_map.get(model_name, '') == fp and existing_ident_map.get(model_name, '') == target_phys_ident -%}
+    {#- A view or routine that `to_env` holds as `partial` can be cut under the same fingerprint: deploy it again. -#}
+    {%- set unchanged = existing_fp_map.get(model_name, '') == fp and existing_ident_map.get(model_name, '') == target_phys_ident
+          and model_name not in cut_objects -%}
     {#- A table still at the environment path (kept by `adopt --keep-existing-table`) is not the view
         the pointer says: replace it, or a later rollback to an adopt release cannot create the view. -#}
     {%- set legacy_table = false -%}
@@ -828,6 +841,8 @@
             {{ exceptions.raise_compiler_error("dbt-virtual promote [" ~ to_env ~ "]: routine " ~ to_schema ~ "." ~ model_name ~ " was not found after deployment.") }}
           {%- endif -%}
         {%- endif -%}
+      {%- else -%}
+        {{ log("dbt-virtual WARNING: promote [" ~ to_env ~ "]: " ~ resource_type ~ " " ~ model_name ~ " was not deployed: no complete build with `--release` recorded its DDL.", info=True) }}
       {%- endif -%}
     {%- endif -%}
 
@@ -1311,7 +1326,7 @@
     {%- endif -%}
   {%- endfor -%}
   {%- set ordered = dbt_virtual.ordered_registry_rows(release_rows, 5) -%}
-  {#- A partial run may have overwritten a table since the release was built in full. -#}
+  {#- A partial run may have overwritten a table since the release was built in full, or a full one a partial table. -#}
   {%- set quality = dbt_virtual.physical_table_quality(phys_schema) -%}
   {#- Pre-flight: every physical table of the target release must still exist (GC may have
       dropped it), otherwise the rollback would stop halfway with views re-pointed. -#}
@@ -1367,7 +1382,7 @@
     {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.upsert_environment_pointers_sql(phys_schema, env, [{
       'name': model_name, 'resource_type': resource_type, 'fingerprint': fp,
       'physical_identifier': phys_ident, 'release_id': target_release, 'schema_key': schema_key,
-      'build_quality': 'partial' if 'partial' in [item['build_quality'], quality.get(item['physical_identifier'].split('.')[-1])] else 'full'
+      'build_quality': (quality.get(item['physical_identifier'].split('.')[-1]) if resource_type == 'model' else none) or item['build_quality'] or 'full'
     }])) -%}
     {%- if resource_type == 'model' -%}
       {#- Back to the table's own state, so the next run does not skip what it never consumed. -#}
@@ -1744,12 +1759,25 @@
   {%- do dbt_virtual.ensure_registry(location) -%}
 
   {%- set in_release = [] -%}
-  {%- set rel_rows = run_query("SELECT model_name FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND status != 'expired'") -%}
+  {%- set partial_names = [] -%}
+  {%- set rel_rows = run_query("SELECT model_name, build_quality FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND status != 'expired'") -%}
   {%- if rel_rows -%}
     {%- for row in rel_rows.rows -%}
       {%- do in_release.append(row[0]) -%}
+      {%- if dbt_virtual.row_value(row, 1) == 'partial' -%}
+        {%- do partial_names.append(row[0]) -%}
+      {%- endif -%}
     {%- endfor -%}
   {%- endif -%}
+  {#- A view (and every object with `registry_write_mode: per_model`) adds a row each time its release is built:
+      the row of an earlier partial build would have the release refused after a complete one. -#}
+  {%- for name in partial_names | unique if in_release | select('equalto', name) | list | length > 1 -%}
+    {%- set same_object = "release_id = '" ~ release_id ~ "' AND source_environment = '" ~ env ~ "' AND model_name = '" ~ name ~ "' AND status = 'candidate'" -%}
+    {%- do dbt_virtual.exec_sql_statement(
+      "DELETE FROM " ~ releases_rel ~ " WHERE " ~ same_object
+      ~ " AND created_at < (SELECT MAX(created_at) FROM " ~ releases_rel ~ " WHERE " ~ same_object ~ ")"
+    ) -%}
+  {%- endfor -%}
 
   {%- set env_query -%}
     SELECT model_name, resource_type, fingerprint, physical_identifier, schema_key, build_quality
@@ -1781,10 +1809,9 @@
   {%- set template_rows = run_query(template_query) -%}
   {#- The DDL of a partial build can hold its window: only a partial pointer takes it. -#}
   {%- set templates = {} -%}
-  {%- set partial_templates = {} -%}
   {%- if template_rows -%}
     {%- for row in template_rows.rows -%}
-      {%- do (partial_templates if dbt_virtual.row_value(row, 3) == 'partial' else templates).update({row[0] ~ '|' ~ row[1]: row[2]}) -%}
+      {%- do templates.update({row[0] ~ '|' ~ row[1] ~ '|' ~ (dbt_virtual.row_value(row, 3) or 'full'): row[2]}) -%}
     {%- endfor -%}
   {%- endif -%}
 
@@ -1799,9 +1826,9 @@
       {%- set rtype = ptr['resource_type'] -%}
       {%- set tier = {'function': 1, 'model': 2, 'view': 2, 'table_function': 3}.get(rtype, 4) -%}
       {%- set template_key = model_name ~ '|' ~ ptr['fingerprint'] -%}
-      {%- set template = none if rtype == 'model' else templates.get(template_key) -%}
-      {%- if rtype != 'model' and ptr['build_quality'] == 'partial' -%}
-        {%- set template = partial_templates.get(template_key, template) -%}
+      {%- set template = none if rtype == 'model' else templates.get(template_key ~ '|' ~ ptr['build_quality'], templates.get(template_key ~ '|full')) -%}
+      {%- if template is none and (template_key ~ '|partial') in templates -%}
+        {{ exceptions.raise_compiler_error("dbt-virtual snapshot-release [" ~ release_id ~ "]: only a partial build recorded the DDL of " ~ rtype ~ " " ~ model_name ~ ", which can hold its window. Run `dbt-virtual build --env " ~ env ~ " --release " ~ release_id ~ " --select " ~ model_name ~ "` without a window and without `--state-file`.") }}
       {%- endif -%}
       {%- if (info or {}).get('fingerprint') and info.get('fingerprint') != ptr['fingerprint'] -%}
         {{ log("dbt-virtual snapshot-release [" ~ release_id ~ "]: " ~ model_name ~ " in env=" ~ env ~ " is at " ~ ptr['fingerprint'] ~ ", not the planned " ~ info.get('fingerprint') ~ "; recording the environment's version.", info=True) }}

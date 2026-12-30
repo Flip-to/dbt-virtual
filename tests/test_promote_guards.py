@@ -152,6 +152,18 @@ def test_promote_refuses_a_complete_release_whose_table_was_rebuilt_partially_si
         harness.call_macro("virtual_promote", from_env="staging", to_env="prod", release_id="r1")
 
 
+def test_promote_deploys_a_view_again_that_the_target_holds_as_partial() -> None:
+    row = ("recent", "view", "fp1", "analytics.recent")
+    ddl = "CREATE OR REPLACE VIEW `test_proj`.`__DBT_VIRTUAL_ENV_SCHEMA__`.`recent` AS SELECT 1"
+    for quality, deployed in (("partial", True), ("full", False)):
+        harness = _harness()
+        harness.query_responses.extend(
+            [FakeResult([(*row, ddl, 2, None, "full", "2026-11-04")]), FakeResult([(*row, None, quality)])]
+        )
+        harness.call_macro("virtual_promote", from_env="staging", to_env="prod", release_id="r1")
+        assert any(q.startswith("CREATE OR REPLACE VIEW") for q in harness.executed_queries) is deployed
+
+
 def test_promote_resets_a_stale_partial_flag_of_the_target_pointer() -> None:
     harness = _harness()
     _promote(harness, _release_rows())
@@ -251,6 +263,30 @@ def test_snapshot_release_seals_the_release() -> None:
     assert harness.executed_queries[-1].startswith("UPDATE `test_proj`.`analytics_physical`._releases")
     assert "SET sealed_at =" in harness.executed_queries[-1]
     assert "release_id = 'r1' AND sealed_at IS NULL" in harness.executed_queries[-1]
+
+
+def test_snapshot_release_drops_the_partial_row_of_an_object_built_again() -> None:
+    harness = _harness()
+    harness.query_responses.append(FakeResult([("recent", "partial"), ("recent", "full"), ("totals", "partial")]))
+    harness.call_macro("virtual_snapshot_release", env="staging", release_id="r1", models_json="{}")
+    superseded = [q for q in harness.executed_queries if "created_at < (SELECT MAX(created_at)" in q]
+    assert len(superseded) == 1 and superseded[0].count("model_name = 'recent' AND status = 'candidate'") == 2
+
+
+def test_snapshot_release_stops_when_only_a_partial_build_recorded_the_ddl() -> None:
+    harness = _harness()
+    harness.query_responses.extend(
+        [
+            FakeResult([]),  # models already in the release
+            FakeResult([("recent", "view", "fp1", "analytics_staging.recent", None, "full")]),
+            FakeResult([]),  # latest quality of each table
+            FakeResult([("recent", "fp1", "CREATE VIEW cut", "partial")]),
+        ]
+    )
+    models = json.dumps({"recent": {"materialized": "view", "fingerprint": "fp1"}})
+    with pytest.raises(RuntimeError, match="only a partial build recorded the DDL of view recent"):
+        harness.call_macro("virtual_snapshot_release", env="staging", release_id="r1", models_json=models)
+    assert not any(q.startswith("INSERT INTO") for q in harness.executed_queries)
 
 
 def test_promote_refuses_an_unsealed_release_unless_allowed() -> None:

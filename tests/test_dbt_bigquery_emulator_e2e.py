@@ -583,6 +583,12 @@ def test_dates_in_vars_keep_a_windowed_build_out_of_prod(tmp_path: Path, capfd: 
             p.query(f"drop table `{PROJECT}.{table}`")
             assert p.cli("build", "--env", "prod", *args) == 0
             assert ("events", quality) in p.query(qualities + "'prod'")
+
+        # A release built again without the window drops the row its view got from the partial build.
+        for args in (("--start", "2026-01-08"), ()):
+            assert p.cli("build", "--env", "staging", "--release", "r2", "--full-refresh", *args) == 0
+        rows = p.query(f"select model_name, build_quality from `{PROJECT}.{p.physical}._releases` where release_id = 'r2'")
+        assert sorted(rows) == [("events", "full"), ("recent", "full")]
     finally:
         p.drop_everything()
 
