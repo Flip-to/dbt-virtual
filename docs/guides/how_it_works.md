@@ -167,7 +167,10 @@ Immutable audit log of every release built or promoted, with `status` (`candidat
 TTL-backed concurrency lease table (`environment`, `owner`, `acquired_at`, `expires_at`) used by `virtual_acquire_lock` / `virtual_release_lock` (and by CLI `promote` / `rollback`) to prevent concurrent jobs from mutating the same environment simultaneously. A build also writes one row per new incremental table while it creates it (`environment` is `table:<physical table>`, `owner` is `env:<environment>`, or, for an `interval` model, `run:<environment>:<run>` in a run and `promote:<environment>:<lock owner>` in a promotion; see [`build_lease_minutes`](configuration_reference.md#build_lease_minutes)), and one per registered table that had disappeared and that it creates again (`created:<physical table>`, owned by the dbt invocation). One conditional statement writes the lease unless another owner's is live (an expired one is taken over); the runner then reads the leases back and fails when another owner holds one, so two runners cannot both hold the lock.
 
 ### `analytics_physical._intervals`
-Tracks processed `[start_ts, end_ts]` backfill intervals per `(model_name, fingerprint)` when `--start` and `--end` are passed to `dbt-virtual build`.
+Holds two kinds of rows, told apart by `origin`:
+
+- **Days of `interval` tables** (`origin` set), when [`interval_vars`](configuration_reference.md#interval_vars) is configured. One `tracked` row says that the days of `physical_identifier` are recorded. Each `built` or `inherited` row is a continuous range `[start_ts, end_ts)` of UTC days, with `recorded_at` (when it was built) and `table_created_at` (the table it was built in; empty on DuckDB, PostgreSQL and Databricks). A `pending` row holds the days that the run `run_id` is writing.
+- **Notes of `--start` / `--end`** (`origin` empty): what was passed to `dbt-virtual build`, for any model. Nothing reads them.
 
 ---
 

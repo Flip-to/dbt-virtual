@@ -197,13 +197,18 @@
   {%- endfor -%}
   {%- for phys_schema, nodes in unfinished.items() -%}
     {%- set created = dbt_virtual.tables_created_by_this_run(phys_schema) -%}
+    {%- set dropped = [] -%}
     {%- for node in nodes -%}
       {%- set table_rel = dbt_virtual.incremental_table_relation(node, phys_schema) -%}
       {%- if table_rel.identifier in created -%}
         {{ log("dbt-virtual: dropping " ~ table_rel ~ ": this run created it and its model did not finish.", info=True) }}
         {%- do dbt_virtual.exec_sql_statement(dbt_virtual.drop_object_if_exists_sql(table_rel, 'table')) -%}
+        {%- if dbt_virtual.records_days(node) -%}
+          {%- do dropped.append(table_rel.identifier) -%}
+        {%- endif -%}
       {%- endif -%}
     {%- endfor -%}
+    {%- do dbt_virtual.forget_days(phys_schema, dropped) -%}
   {%- endfor -%}
 {%- endmacro %}
 

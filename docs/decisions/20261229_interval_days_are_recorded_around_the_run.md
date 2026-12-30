@@ -19,6 +19,13 @@ can stop between writing a table and registering it, and hooks run in several se
   `built` rows, only for a model that succeeded and only for days whose parents were complete.
 - The `end` var is exclusive.
 - A clone takes the days of its source as `inherited`.
+- A day that the window covers only in part is removed and not added. A run cut by anything but the window (`--sample`,
+  `--start` / `--end`, a second date var) removes days and adds none.
+- What the run did not build itself is read twice, a parent of another run at the start and at the end, a clone's
+  source before and after the clone. Only days under the same `recorded_at` in both reads count.
+- The lease pre-hook compares the window the model sees with the one on-run-start saw, and stops the model when they
+  differ: dbt hides vars under a project's name from the hooks of a package (`VarProvider.vars_for`, dbt-core 1.12).
+- Rows that stay are never deleted and inserted again, because on BigQuery those are two jobs.
 - Rows share `_intervals` with the older `--start` / `--end` notes and are told apart by the new `origin` column.
 
 ## Why
@@ -38,6 +45,15 @@ means it as inclusive, which is the safe error. SQLMesh treats a date given as `
 project that sets `interval_vars` must give them defaults, or a run on a tracked table without them is refused. A
 plain `dbt retry` of such a project stops. Where the warehouse has no modification time (DuckDB, PostgreSQL), the
 history inherited from an untracked table ends at the base environment's last registration of it.
+
+Differences from the spec's section 2: the column for when a range was built is the existing `recorded_at`, not
+`built_at`, and `promote` into another project does not copy the rows yet (spec PR 5, which is the first to read them).
+
+Statements added per run and registry, whatever the number of models: at the start one read, one `DELETE` and one
+`INSERT`; at the end the same, and on BigQuery and Snowflake one read of the tables' creation times. A model with virtual
+parents adds a read of the environment's pointers at the end, and at the start when an `interval` parent is not in the
+run. A run that clones adds up to six (`tests/test_interval_days.py`,
+`test_recording_takes_the_same_statements_for_any_number_of_models`).
 
 ## Who
 

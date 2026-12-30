@@ -369,7 +369,7 @@
   {#- The state of one registry (see `virtual_export_state`). -#}
 
   {%- set env_query -%}
-    SELECT environment, model_name, fingerprint, resource_type, build_quality
+    SELECT environment, model_name, fingerprint, resource_type, build_quality, physical_identifier
     FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments') }}
     WHERE environment IN ('{{ env }}', '{{ base_env }}')
   {%- endset -%}
@@ -388,10 +388,14 @@
   {%- set base_env_state = {} -%}
   {#- Views and routines built over a window: the planner deploys them again in a run without one. -#}
   {%- set partial_objects = [] -%}
+  {%- set tables = {} -%}
   {%- if env_rows -%}
     {%- for r in env_rows.rows -%}
       {%- if r[0] == env -%}
         {%- do env_state.update({r[1]: r[2]}) -%}
+        {%- if r[3] == 'model' and r | length > 5 -%}
+          {%- do tables.update({r[5]: r[1]}) -%}
+        {%- endif -%}
         {%- if r | length > 4 and r[3] != 'model' and r[4] == 'partial' -%}
           {%- do partial_objects.append(r[1]) -%}
         {%- endif -%}
@@ -442,16 +446,9 @@
   {%- endif -%}
   {#- The days of the tracked tables `env` points at, by model. -#}
   {%- set intervals = {} -%}
-  {%- set intervals_rel = adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_intervals') if registry_exists else none -%}
-  {%- if intervals_rel is not none and 'origin' in (adapter.get_columns_in_relation(intervals_rel) | map(attribute='name') | map('lower') | list) -%}
-    {%- set table_rows = run_query("SELECT model_name, physical_identifier FROM " ~ dbt_virtual.registry_relation(phys_schema, '_environments')
-      ~ " WHERE environment = '" ~ env ~ "' AND resource_type = 'model'") -%}
-    {%- set tables = {} -%}
-    {%- for r in (table_rows.rows if table_rows else []) -%}
-      {%- do tables.update({r[1]: r[0]}) -%}
-    {%- endfor -%}
+  {%- if tables and dbt_virtual.interval_var_names() is not none and dbt_virtual.registry_has_days(phys_schema) -%}
     {%- for identifier, rows in dbt_virtual.interval_rows(phys_schema, tables.keys() | list).items() -%}
-      {%- if rows | selectattr('origin', 'equalto', 'tracked') | list -%}
+      {%- if dbt_virtual.is_tracked(rows) -%}
         {%- set days = [] -%}
         {%- for row in rows if row['origin'] in ['built', 'inherited'] -%}
           {%- do days.append({'start': row['start'], 'end': row['end'], 'origin': row['origin']}) -%}
@@ -1535,13 +1532,8 @@
       {%- do dbt_virtual.exec_ddl_dml("DROP TABLE IF EXISTS " ~ drop_rel) -%}
     {%- endif -%}
   {%- endfor -%}
-  {#- The days recorded for a table go with the table. -#}
-  {%- if not dry_run and adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_intervals') is not none -%}
-    {%- set gone = [] -%}
-    {%- for tbl in orphan_names -%}
-      {%- do gone.append(phys_schema ~ '.' ~ tbl) -%}
-    {%- endfor -%}
-    {%- do dbt_virtual.exec_ddl_dml("DELETE FROM " ~ dbt_virtual.registry_relation(phys_schema, '_intervals') ~ " WHERE " ~ dbt_virtual.identifiers_sql(gone)) -%}
+  {%- if not dry_run -%}
+    {%- do dbt_virtual.forget_days(phys_schema, orphan_names) -%}
   {%- endif -%}
   {#- The state saved for a table (`_companion_state`) goes with the table. -#}
   {%- do dbt_virtual.companion_forget_tables(phys_schema, orphan_names, dry_run) -%}

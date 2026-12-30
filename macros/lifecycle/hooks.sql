@@ -354,6 +354,8 @@
   {%- endif -%}
 
   {%- set created = {} -%}
+  {%- set clones = [] -%}
+  {%- set clone_sources = dbt_virtual.clone_source_days(candidates, seed_info, base_env) -%}
   {%- for node in candidates -%}
     {%- set phys_schema = dbt_virtual.physical_schema_for_node(node) -%}
     {%- set base_loc = seed_info[phys_schema]['base_loc'] -%}
@@ -423,8 +425,7 @@
         {#- dbt has already cached the schema listing; register the clone so the materialization
             and `is_incremental()` see it as an existing table. -#}
         {%- do adapter.cache_added(target_rel) -%}
-        {%- do dbt_virtual.inherit_intervals(node, source_rel, base_loc['schema'] if base_loc['cross'] else phys_schema,
-          base_loc['database'] if base_loc['cross'] else none, base_env) -%}
+        {%- do clones.append([node, source_rel.identifier]) -%}
         {%- set cloned = true -%}
       {%- endif -%}
     {%- endif -%}
@@ -446,6 +447,7 @@
       {%- endif -%}
     {%- endif -%}
   {%- endfor -%}
+  {%- do dbt_virtual.inherit_intervals(clones, clone_sources) -%}
   {%- for phys_schema, tables in created.items() -%}
     {%- do dbt_virtual.note_created_tables(phys_schema, tables) -%}
   {%- endfor -%}

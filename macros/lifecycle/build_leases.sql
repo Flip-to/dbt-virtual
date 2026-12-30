@@ -161,10 +161,7 @@
 -#}
 
 {% macro declares_interval(node) -%}
-  {%- set config = dbt_virtual.node_attr(node, 'config', {}) -%}
-  {%- set meta = dbt_virtual.node_attr(config, 'meta', {}) or dbt_virtual.node_attr(node, 'meta', {}) or {} -%}
-  {%- set package = meta.get('dbt_virtual') -%}
-  {{ return(package is mapping and package.get('interval') is not none) }}
+  {{ return(dbt_virtual.interval_declaration(node) is not none) }}
 {%- endmacro %}
 
 
@@ -309,6 +306,12 @@
   {#- What refuses the run comes first: an on-run-start error after the lease would leave it behind. -#}
   {%- do dbt_virtual.assert_cli_fingerprints() -%}
   {%- do dbt_virtual.assert_shared_tables_safe() -%}
+  {%- if dbt_virtual.interval_var_names() is not none -%}
+    {%- do dbt_virtual.interval_window() -%}
+    {%- for node in dbt_virtual.selected_virtual_incrementals() if dbt_virtual.records_days(node) -%}
+      {%- do dbt_virtual.interval_start(node) -%}
+    {%- endfor -%}
+  {%- endif -%}
   {#- Every table before the first takeover: a run that cannot start must not stop an earlier one. -#}
   {%- for phys_schema, identifiers in tables.items() -%}
     {%- do dbt_virtual.ensure_registry(locations[phys_schema]) -%}
@@ -356,9 +359,12 @@
 {% macro check_run_lease() -%}
   {#- Model pre-hook of an `interval` model: stops it before it writes when another run or a promotion took
       its table's lease. Renews the lease once half of it has passed. -#}
-  {%- if not execute or dbt_virtual.build_lease_minutes() <= 0 or not dbt_virtual.is_virtual_node(model)
-        or not dbt_virtual.declares_interval(model)
+  {%- if not execute or not dbt_virtual.is_virtual_node(model) or not dbt_virtual.declares_interval(model)
         or (flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry']) -%}
+    {{ return('') }}
+  {%- endif -%}
+  {%- do dbt_virtual.check_interval_window(model) -%}
+  {%- if dbt_virtual.build_lease_minutes() <= 0 -%}
     {{ return('') }}
   {%- endif -%}
   {%- set lost = dbt_virtual.keep_leases(

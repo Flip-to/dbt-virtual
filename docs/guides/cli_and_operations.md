@@ -64,8 +64,8 @@ If nothing needs building, there is no `dbt build`: `dbt run-operation virtual_f
 | `--indirect-selection` | dbt's default | Passed to `dbt build`. |
 | `--fail-fast` | `False` | Passed to `dbt build`. |
 | `--full-refresh` | `False` | Plan every table/incremental model as `FULL_BUILD` and pass `--full-refresh` to dbt. |
-| `--start` | `None` | Optional interval start timestamp/date recorded in `_intervals`. The tables, views and routines the run creates are `partial`, so `promote` refuses them (see [`complete_build_vars`](configuration_reference.md#complete_build_vars)). |
-| `--end` | `None` | Optional interval end timestamp/date recorded in `_intervals`. Same effect as `--start`. |
+| `--start` | `None` | Optional interval start timestamp/date, noted in `_intervals`. It does not set the [`interval_vars`](configuration_reference.md#interval_vars), and a run with it records no days of `interval` tables. The tables, views and routines the run creates are `partial`, so `promote` refuses them (see [`complete_build_vars`](configuration_reference.md#complete_build_vars)). |
+| `--end` | `None` | Optional interval end timestamp/date, noted in `_intervals`. Same effect as `--start`. |
 | `--skip-compile` | `False` | Reuse the existing `target/manifest.json`. |
 | `--known-schema` | none | Same as on `plan`. |
 
@@ -216,7 +216,7 @@ dbt-virtual rollback --env prod --to-release v2026.10.26
 ---
 
 ### `dbt-virtual status`
-Queries `_environments` and the physical schema's table list via `virtual_export_state` and prints the live warehouse state. `--output state.json` saves it for `plan --state-file` / `build --state-file`.
+Queries `_environments` and the physical schema's table list via `virtual_export_state` and prints the live warehouse state, with the recorded days of each `interval` table when [`interval_vars`](configuration_reference.md#interval_vars) is set. `--output state.json` saves it for `plan --state-file` / `build --state-file`.
 
 ```bash
 dbt-virtual status --env staging --base-env prod --output state.json
@@ -242,7 +242,7 @@ dbt-virtual drop-env --env pr_42
 ---
 
 ### `dbt-virtual gc`
-Janitor garbage collector that finds and drops orphaned `<model>__<fp>` physical tables in `physical_schema` that are not referenced by any active environment in `_environments`, not within the last `retention_releases` releases **of any environment** in `_releases`, and older than `retention_days`:
+Janitor garbage collector that finds and drops orphaned `<model>__<fp>` physical tables in `physical_schema` that are not referenced by any active environment in `_environments`, not within the last `retention_releases` releases **of any environment** in `_releases`, and older than `retention_days`. The days recorded for a dropped table go with it:
 
 ```bash
 # Preview orphaned physical tables

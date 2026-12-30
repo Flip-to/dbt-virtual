@@ -732,5 +732,12 @@ def test_interval_days_are_recorded_and_inherited(tmp_path: Path) -> None:
             ("2026-01-05", "2026-01-07", "built"),
             ("2026-01-07", today, "inherited"),
         ]
+        # Days that stay keep the creation time of the table, also through a second window.
+        run("staging", "bbbbbbbbbbbb", {"from_day": "2026-01-03", "to_day": "2026-01-04"})
+        made = p.query(
+            f"select distinct i.table_created_at from `{PROJECT}.{p.physical}._intervals` as i "
+            "where i.physical_identifier like '%bbbbbbbbbbbb' and i.origin != 'tracked'"
+        )
+        assert len(made) == 1 and made[0][0]
     finally:
         p.drop_everything()

@@ -127,3 +127,21 @@ def test_window_vars_listed_as_partial_vars_still_record_their_days(tmp_path) ->
     p = Project(tmp_path, {"parent": PARENT}, project_yml=yml)
     _run(p, p.fingerprints("staging"), "01", "04")
     assert _days(p, "parent") == [("01", "04", "built")]
+
+
+def test_window_vars_under_the_project_name_stop_the_model(tmp_path) -> None:
+    # dbt shows them to the project's models and not to the package's on-run-start hook.
+    name = next(line.split(":")[1].strip().strip("'\"") for line in YML.splitlines() if line.startswith("name:"))
+    yml = YML.replace("vars:\n", f"vars:\n  {name}: {{from_day: '2026-01-01', to_day: '2026-01-04'}}\n", 1)
+    p = Project(tmp_path, {"parent": PARENT}, project_yml=yml)
+    with pytest.raises(AssertionError, match="top level of"):
+        _run(p, p.fingerprints("staging"))
+    assert p.query("select count(*) from analytics_physical._intervals where origin in ('built', 'pending')") == [(0,)]
+
+
+def test_a_window_with_times_removes_the_days_it_cuts(project) -> None:
+    p = project({"parent": PARENT})
+    fps = p.fingerprints("staging")
+    _run(p, fps, "01", "08")
+    _run(p, fps, from_day="2026-01-03 06:00:00", to_day="2026-01-05 06:00:00")
+    assert _days(p, "parent") == [("01", "03", "built"), ("04", "05", "built"), ("06", "08", "built")]
