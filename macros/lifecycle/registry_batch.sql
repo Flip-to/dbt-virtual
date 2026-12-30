@@ -336,7 +336,7 @@
     {%- do dbt_virtual.write_registry_rows(rows, env_name, release_id, var('_dbt_virtual_start', ''), var('_dbt_virtual_end', '')) -%}
   {%- endif -%}
 
-  {%- if var('_dbt_virtual_snapshot', false) and release_id != '' and complete -%}
+  {%- if var('_dbt_virtual_snapshot', false) and release_id != '' -%}
     {%- set failed = [] -%}
     {%- for r in results -%}
       {%- set status = (r.status | string | lower) -%}
@@ -345,7 +345,8 @@
         {%- do failed.append(r) -%}
       {%- endif -%}
     {%- endfor -%}
-    {%- if (failed | length) > 0 -%}
+    {%- if (failed | length) > 0 or not complete -%}
+      {%- do dbt_virtual.unseal_release(release_id, env_name) -%}
       {{ log("dbt-virtual: " ~ (failed | length) ~ " node(s) failed; release " ~ release_id ~ " is not completed.", info=True) }}
     {%- else -%}
       {%- do dbt_virtual.virtual_snapshot_release(env=env_name, release_id=release_id, models_json=dbt_virtual.snapshot_models_map()) -%}

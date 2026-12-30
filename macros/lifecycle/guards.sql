@@ -319,6 +319,19 @@
 {%- endmacro %}
 
 
+{% macro unseal_release(release_id, env) -%}
+  {#- A failed rebuild of a sealed release: the seal of the earlier build does not cover what this one changed. -#}
+  {%- for location in dbt_virtual.physical_locations() -%}
+    {%- do dbt_virtual.ensure_registry(location) -%}
+    {%- do dbt_virtual.exec_sql_statement(
+      "UPDATE " ~ dbt_virtual.registry_relation(dbt_virtual.physical_schema_for(location), '_releases')
+      ~ " SET sealed_at = NULL WHERE release_id = " ~ dbt_virtual.sql_string_literal(release_id)
+      ~ " AND source_environment = " ~ dbt_virtual.sql_string_literal(env) ~ " AND sealed_at IS NOT NULL"
+    ) -%}
+  {%- endfor -%}
+{%- endmacro %}
+
+
 {% macro virtual_seal_release(release_id='') -%}
   {#- Manually seals a release, e.g. one created before sealing existed after you verified its tables:
       `dbt run-operation virtual_seal_release --args '{release_id: v1}'`. -#}
@@ -369,7 +382,7 @@
   {%- endif -%}
 
   {%- set partial = [] -%}
-  {%- set tracked = namespace(value=false, sealed=(rows | length) > 0) -%}
+  {%- set tracked = namespace(value=false, sealed=false) -%}
   {%- for row in rows -%}
     {%- set quality = dbt_virtual.row_value(row, build_quality_index) -%}
     {%- if dbt_virtual.latest_quality(table_quality, row[1], row[3], quality) == 'partial' -%}
@@ -378,9 +391,8 @@
     {%- if quality is not none -%}
       {%- set tracked.value = true -%}
     {%- endif -%}
-    {#- A failed rebuild of a sealed release adds rows without a seal beside the sealed ones. -#}
-    {%- if sealed_at_index is not none and dbt_virtual.row_value(row, sealed_at_index) is none -%}
-      {%- set tracked.sealed = false -%}
+    {%- if sealed_at_index is not none and dbt_virtual.row_value(row, sealed_at_index) is not none -%}
+      {%- set tracked.sealed = true -%}
     {%- endif -%}
   {%- endfor -%}
   {%- if partial | length > 0 -%}

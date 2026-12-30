@@ -393,3 +393,12 @@ def test_a_release_built_again_holds_one_version_and_a_failed_rebuild_unseals_it
     assert proj.cli("build", "--env", "staging", "--release", "r1") != 0
     refused = proj.operation("virtual_promote", {"from_env": "staging", "to_env": "prod", "release_id": "r1"}, expect_ok=False)
     assert "release r1 is not sealed" in refused.stdout
+
+    # The code goes back to the version that passed. It is reused, so the newest row of `a` is the failed one.
+    (proj.dir / "tests" / "a_is_empty.sql").unlink()
+    proj.write_models({"a": model.format("a2"), "b": model.format("b")})
+    state = proj.dir / "state.json"
+    assert proj.cli("status", "--env", "staging", "--output", str(state)) == 0
+    assert proj.cli("build", "--env", "staging", "--release", "r1", "--state-file", str(state)) == 0
+    proj.operation("virtual_promote", {"from_env": "staging", "to_env": "prod", "release_id": "r1"})
+    assert proj.query("SELECT v FROM analytics.a") == [("a2",)]

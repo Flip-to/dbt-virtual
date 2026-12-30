@@ -349,16 +349,40 @@ def test_snapshot_release_drops_the_partial_row_of_an_object_built_again() -> No
     assert len(superseded) == 1 and "model_name IN ('recent')" in superseded[0]
 
 
-def test_snapshot_release_drops_the_row_of_an_earlier_version() -> None:
+def test_snapshot_release_keeps_the_planned_version_of_each_object() -> None:
+    """Rows: model, quality, fingerprint, source environment, status, type."""
     harness = _harness()
-    rows = [("a", "full", "fp1", "staging"), ("b", "full", "fp1", "staging"), ("c", "full", "fp1", "pr_1")]
-    rows += [("a", "full", "fp2", "staging"), ("b", "full", "fp1", "staging"), ("c", "full", "fp2", "staging")]
-    harness.query_responses.append(FakeResult(rows))
-    harness.call_macro("virtual_snapshot_release", env="staging", release_id="r1", models_json="{}")
-    superseded = [q for q in harness.executed_queries if q.startswith("DELETE") and "fingerprint !=" in q]
-    assert len(superseded) == 1 and superseded[0].endswith(
-        "source_environment = 'staging' AND status = 'candidate' AND ((model_name = 'a' AND fingerprint != 'fp2'))"
-    )
+
+    def row(name: str, fp: str, env: str = "staging", status: str = "candidate", rtype: str = "model") -> tuple:
+        return (name, "full", fp, env, status, rtype)
+
+    rows = [
+        row("changed", "fp1"), row("changed", "fp2"),
+        row("reverted", "fp1"), row("reverted", "failed"),
+        row("reused", "failed"),  # its row at fp1 was replaced by a failed build, the pointer is back at fp1
+        row("other_env", "fp1", env="pr_1"), row("other_env", "fp2"),
+        row("promoted", "fp1", status="promoted"), row("promoted", "fp2"),
+        row("promoted_only", "fp1", status="promoted"),
+        row("moved_on", "fp1"),  # another release moved the pointer while this one was built
+        row("v", "fp1", rtype="view"), row("v", "fp2", rtype="view"),
+        row("v_in_use", "fp1", rtype="view"), row("v_in_use", "fp2", rtype="view"),
+    ]  # fmt: skip
+    planned = {name: "fp2" for name in ("changed", "other_env", "promoted", "promoted_only", "v", "v_in_use")}
+    planned |= {"reverted": "fp1", "reused": "fp1", "moved_on": "fp1"}
+    pointers = [
+        (name, "view" if name[0] == "v" else "model", "fp9" if name == "moved_on" else fp, f"analytics_physical.{name}__{fp}", None, "full")
+        for name, fp in planned.items()
+    ]
+    no_rows = FakeResult([])
+    harness.query_responses.extend([FakeResult(rows), FakeResult(pointers), no_rows, no_rows, FakeResult([("v_in_use", "fp1")])])
+    models = {name: {"materialized": "table", "fingerprint": fp} for name, fp in planned.items()}
+    harness.call_macro("virtual_snapshot_release", env="staging", release_id="r1", models_json=json.dumps(models))
+    deletes = [q for q in harness.executed_queries if q.startswith("DELETE") and "AND fingerprint = " in q]
+    assert len(deletes) == 1 and "source_environment = 'staging' AND status = 'candidate'" in deletes[0]
+    gone = re.findall(r"model_name = '(\w+)' AND fingerprint = '(\w+)'", deletes[0])
+    assert gone == [("changed", "fp1"), ("reverted", "failed"), ("reused", "failed"), ("v", "fp1")]
+    inserted = [q for q in harness.executed_queries if q.startswith("INSERT INTO")]
+    assert len(inserted) == 1 and re.findall(r"NULL, '(\w+)', 'model', 2, '(\w+)'", inserted[0]) == [("reused", "fp1")]
 
 
 def test_snapshot_release_stops_when_only_a_partial_build_recorded_the_ddl() -> None:
@@ -380,8 +404,6 @@ def test_snapshot_release_stops_when_only_a_partial_build_recorded_the_ddl() -> 
 def test_promote_refuses_an_unsealed_release_unless_allowed() -> None:
     unsealed = _release_rows(sealed=None)
     _assert_refused(_harness(), r"release r1 is not sealed", rows=unsealed)
-    # The seal of an earlier build does not cover a row that a failed rebuild added.
-    _assert_refused(_harness(), r"release r1 is not sealed", rows=[_release_rows()[0], unsealed[1]])
     allowed = _harness()
     _promote(allowed, unsealed, allow_unsealed=True)
     assert any("`analytics`.`orders`" in q for q in allowed.executed_queries)
