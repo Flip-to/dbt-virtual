@@ -352,8 +352,8 @@ def test_snapshot_release_drops_the_partial_row_of_an_object_built_again() -> No
 def test_snapshot_release_keeps_one_version_of_each_object() -> None:
     harness = _harness()
 
-    def row(name: str, fp: str, env: str = "staging", status: str = "candidate") -> tuple:
-        return (name, "full", fp, env, status)
+    def row(name: str, fp: str, env: str = "staging", status: str = "candidate", quality: str = "full") -> tuple:
+        return (name, quality, fp, env, status)
 
     # {name: (planned fingerprint, the pointer's, rows of the release)}
     cases = {
@@ -368,6 +368,7 @@ def test_snapshot_release_keeps_one_version_of_each_object() -> None:
         "moved_on": ("fp1", "fp9", [row("moved_on", "fp1")]),
         "moved_far": ("fp2", "fp9", [row("moved_far", "fp1")]),
         "not_selected": ("fp2", "fp1", [row("not_selected", "fp0"), row("not_selected", "fp1")]),
+        "cut": ("fp2", "fp2", [row("cut", "fp1", quality="partial"), row("cut", "fp2", quality="partial"), row("cut", "fp2")]),
         "v": ("fp2", "fp2", [row("v", "fp1"), row("v", "fp2")]),
     }
     pointers = [(n, "view" if n == "v" else "model", ptr, f"analytics_physical.{n}__{ptr}", None, "full") for n, (_, ptr, _) in cases.items()]
@@ -378,8 +379,12 @@ def test_snapshot_release_keeps_one_version_of_each_object() -> None:
     moved = [q for q in harness.executed_queries if "SET status = 'expired', release_id = 'r1:superseded'" in q]
     assert len(moved) == 1 and "release_id = 'r1' AND source_environment = 'staging' AND status = 'candidate'" in moved[0]
     assert re.findall(r"model_name = '(\w+)' AND fingerprint = '(\w+)'", moved[0]) == [
-        ("changed", "fp1"), ("reverted", "failed"), ("reused", "failed"), ("promoted_only", "failed"), ("not_selected", "fp0"), ("v", "fp1")
+        ("changed", "fp1"), ("reverted", "failed"), ("reused", "failed"), ("promoted_only", "failed"), ("not_selected", "fp0"), ("cut", "fp1"), ("v", "fp1")
     ]  # fmt: skip
+    # Before the partial rows are deleted: that `DELETE` does not look at the version.
+    partial = next(q for q in harness.executed_queries if q.startswith("DELETE") and "build_quality = 'partial'" in q)
+    assert "model_name IN ('cut')" in partial
+    assert harness.executed_queries.index(moved[0]) < harness.executed_queries.index(partial)
     inserted = [q for q in harness.executed_queries if q.startswith("INSERT INTO")]
     assert len(inserted) == 1 and re.findall(r"NULL, '(\w+)', 'model', 2, '(\w+)'", inserted[0]) == [("reused", "fp1")]
 
