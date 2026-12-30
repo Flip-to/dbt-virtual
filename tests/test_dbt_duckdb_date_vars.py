@@ -364,5 +364,15 @@ def test_the_partial_mark_of_a_rebuilt_table_outlives_the_pointer_that_wrote_it(
 
     assert proj.cli("build", "--env", "staging", "--full-refresh") == 0  # complete again, outside the release
     for _ in range(2):  # the pointer of the first promotion is now the latest registration
-        proj.operation("virtual_promote", {**promote, "allow_unsealed": True})  # `per_model` never seals
+        proj.operation("virtual_promote", promote)
         assert _quality(proj, "prod") == {"totals": "full"}
+
+
+def test_a_release_is_complete_and_sealed_in_both_registry_modes(make_project_in_mode) -> None:
+    proj = make_project_in_mode({name: f"{{{{ config(materialized='table') }}}}\nselect '{name}' as v\n" for name in ("a", "b")})
+    assert proj.cli("build", "--env", "staging") == 0
+    assert proj.cli("build", "--env", "staging", "--release", "r1", "--select", "a") == 0
+    rows = proj.query("SELECT model_name, sealed_at IS NOT NULL FROM analytics_physical._releases WHERE release_id = 'r1' ORDER BY 1")
+    assert rows == [("a", True), ("b", True)]  # `b` was not built by the release
+    proj.operation("virtual_promote", {"from_env": "staging", "to_env": "prod", "release_id": "r1"})
+    assert proj.query("SELECT v FROM analytics.b") == [("b",)]

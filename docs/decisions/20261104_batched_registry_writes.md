@@ -59,6 +59,8 @@ written. N concurrent statements become 3-4 sequential ones.
 
 - A run killed before on-run-end leaves views created but no pointers; the next run (or
   `dbt-virtual build`) writes them. `per_model` restores the old behavior.
+- In both modes on-run-end completes and seals the release of `dbt-virtual build --release`. Corrected 2026-12-30: until
+  then `per_model` returned before that step, so `promote` refused the release as not sealed.
 - Custom materializations that call `register_routine_deployment` with a hand-built `ddl` keep
   immediate writes.
 - Revisit when a BigQuery run with 16 threads shows whether the contention is real at the scale

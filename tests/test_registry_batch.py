@@ -117,6 +117,17 @@ def test_flush_registry_is_a_noop_for_per_model_mode_and_compile() -> None:
     assert compile_run.executed_queries == []
 
 
+def test_flush_registry_completes_and_seals_the_release_in_both_modes() -> None:
+    for mode in ("batch", "per_model"):
+        for failed in (False, True):
+            harness = _harness(cfg={"registry_write_mode": mode}, _dbt_virtual_snapshot=True)
+            harness.call_macro("flush_registry", _results() if failed else [r for r in _results() if r.status == "success"])
+            seals = [q for q in harness.executed_queries if "SET sealed_at" in q]
+            assert len(seals) == (0 if failed else 1), (mode, failed)
+            # The post-hooks wrote the rows in `per_model` mode: they are not written again.
+            assert any(q.startswith("MERGE") for q in harness.executed_queries) is (mode == "batch")
+
+
 def _sync_sql(harness: MacroTestHarness) -> str:
     from test_macros_execution import FakeRelation
 
