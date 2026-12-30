@@ -15,7 +15,7 @@ failed, so `promote` could ship a version whose test had failed. Left open by PR
 | Step | Who | Why | Evidence | When |
 |---|---|---|---|---|
 | Asked | Developer: Yuri Olive | a version that failed a test can reach production | chat answer after PR #65 | 2026-12-30 |
-| Built | Agent: Claude (session 063ef052-160e-4993-bb03-b089ee12c219), approved by Yuri Olive | the failed build marks the version, the seal checks the mark | PR pending | 2026-12-30 |
+| Built | Agent: Claude (session 063ef052-160e-4993-bb03-b089ee12c219), approved by Yuri Olive | the failed build marks the version, the seal checks the mark | PR #67 | 2026-12-30 |
 | Proven | pending | | | |
 | Reviewed | pending | | | |
 | Shipped | pending | | | |

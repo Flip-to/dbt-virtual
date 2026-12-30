@@ -405,6 +405,8 @@ def test_a_release_built_again_holds_one_version_and_a_failed_rebuild_unseals_it
     assert proj.cli("status", "--env", "staging", "--output", str(state)) == 0
     assert proj.cli("build", "--env", "staging", "--release", "r1", "--select", "b") != 0
     assert proj.cli("build", "--env", "staging", "--release", "r2", "--state-file", str(state)) != 0
+    _write(proj, "UPDATE analytics_physical._releases SET sealed_at = now() WHERE release_id = 'r2'")  # sealed before `a` failed
+    assert proj.cli("build", "--env", "staging", "--release", "r2", "--state-file", str(state)) != 0
     sealed = "SELECT DISTINCT release_id FROM analytics_physical._releases WHERE sealed_at IS NOT NULL AND release_id IN ('r1', 'r2')"
     assert proj.query(sealed) == []
 

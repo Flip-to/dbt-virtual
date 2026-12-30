@@ -1735,7 +1735,7 @@
 {%- endmacro %}
 
 
-{% macro virtual_snapshot_release(env='staging', release_id='', models_json='{}', location=none, passed=[]) -%}
+{% macro virtual_snapshot_release(env='staging', release_id='', models_json='{}', location=none) -%}
   {#-
     Completes `release_id` so it describes the whole environment, not only what this build ran.
     Hooks register a release row only for models dbt built; REUSE tables, unchanged routines and
@@ -1745,8 +1745,8 @@
     row in the release yet, copies the environment's active pointer (and, for routines, the latest
     recorded DDL template for that fingerprint) into `_releases`.
 
-    Then seals it, unless it holds a version that failed (`unseal_release`) and that is not in `passed`, the names
-    this run built or tested. Returns the names that kept it from being sealed.
+    Then seals it, unless it holds a version marked as failed (`unseal_release`, `clear_failed`). Returns the names
+    that kept it from being sealed.
   -#}
   {%- if release_id == '' -%}
     {{ exceptions.raise_compiler_error("dbt-virtual snapshot-release: release_id is required.") }}
@@ -1754,8 +1754,12 @@
   {%- if location is none and dbt_virtual.is_multi_location() -%}
     {%- set blocked = [] -%}
     {%- for loc in dbt_virtual.physical_locations() -%}
-      {%- do blocked.extend(dbt_virtual.virtual_snapshot_release(env=env, release_id=release_id, models_json=models_json, location=loc, passed=passed)) -%}
+      {%- do blocked.extend(dbt_virtual.virtual_snapshot_release(env=env, release_id=release_id, models_json=models_json, location=loc)) -%}
     {%- endfor -%}
+    {#- After the loop: a location with nothing that failed sealed its own rows. -#}
+    {%- if blocked -%}
+      {%- do dbt_virtual.unseal_release(release_id, env) -%}
+    {%- endif -%}
     {{ return(blocked) }}
   {%- endif -%}
   {%- set cfg = dbt_virtual.get_config() -%}
@@ -1803,10 +1807,12 @@
     {%- if current not in recorded and ptr_fp in recorded -%}
       {%- set current = ptr_fp -%}
     {%- endif -%}
-    {%- if current in recorded or current == ptr_fp -%}
+    {#- Failed, and deleted from the project since: no build can run it again. -#}
+    {%- set gone = 'failed' in (rows | map(attribute=4) | list) and dbt_virtual.virtual_node_by_name(name) is none -%}
+    {%- if gone or current in recorded or current == ptr_fp -%}
       {%- set kept = [] -%}
       {%- for row in rows -%}
-        {%- if row[2] == current or (row[4] not in ['candidate', 'failed'] and current not in recorded) -%}
+        {%- if (row[2] == current and not gone) or (row[4] not in ['candidate', 'failed'] and current not in recorded) -%}
           {%- do kept.append(row) -%}
         {%- elif row[4] in ['candidate', 'failed'] -%}
           {%- do superseded.append("(model_name = '" ~ name ~ "' AND fingerprint = '" ~ row[2] ~ "')") -%}
@@ -1919,24 +1925,17 @@
     {%- endset -%}
     {%- do dbt_virtual.exec_sql_statement(insert_sql) -%}
   {%- endfor -%}
-  {#- A version that failed, in any release of this environment: this run cleared it, or it blocks the seal. -#}
-  {%- set cleared = [] -%}
+  {#- A version that failed, in any release of this environment, and that no build has run successfully since. -#}
   {%- set blocked = [] -%}
   {%- set failed_rows = run_query("SELECT DISTINCT model_name, fingerprint FROM " ~ releases_rel ~ " WHERE source_environment = '" ~ env ~ "' AND status = 'failed'") -%}
-  {%- for row in (failed_rows.rows if failed_rows else []) -%}
-    {%- if row[0] in passed and row[1] == (models_map.get(row[0]) or {}).get('fingerprint') -%}
-      {%- do cleared.append("(model_name = '" ~ row[0] ~ "' AND fingerprint = '" ~ row[1] ~ "')") -%}
-    {%- elif (row[0] ~ '|' ~ row[1]) in in_release -%}
-      {%- do blocked.append(row[0]) -%}
-    {%- endif -%}
-  {%- endfor -%}
-  {%- for conditions in cleared | batch(200) -%}
-    {%- do dbt_virtual.exec_sql_statement(
-      "UPDATE " ~ releases_rel ~ " SET status = CASE WHEN release_id LIKE '%:superseded' THEN 'expired' ELSE 'candidate' END WHERE source_environment = '"
-      ~ env ~ "' AND status = 'failed' AND (" ~ (conditions | join(' OR ')) ~ ")"
-    ) -%}
+  {%- for row in (failed_rows.rows if failed_rows else []) if (row[0] ~ '|' ~ row[1]) in in_release -%}
+    {%- do blocked.append(row[0]) -%}
   {%- endfor -%}
   {%- if (blocked | length) > 0 -%}
+    {#- An earlier build can have sealed it, before the version failed in another release. -#}
+    {%- if location is none -%}
+      {%- do dbt_virtual.unseal_release(release_id, env) -%}
+    {%- endif -%}
     {{ log("dbt-virtual snapshot-release [" ~ release_id ~ "]: not sealed, the last build of " ~ (blocked | sort | join(', ')) ~ " failed.", info=True) }}
     {{ return(blocked | sort) }}
   {%- endif -%}
