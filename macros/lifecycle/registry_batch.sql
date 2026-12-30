@@ -457,7 +457,7 @@
     `_dbt_virtual_seeded` is set, even to an empty list) and syncs the views of REUSE models (`_dbt_virtual_reuse`,
     `{name: fingerprint}`), so `build` needs no separate `dbt run-operation` (each one parses the project).
     With `_dbt_virtual_release` alone (`dbt build` by hand) it only reads the release, for the check at the end
-    (`added_to_promoted_release`). No-op unless one of those vars is set.
+    (`added_to_promoted_release`). No-op unless one of those vars is set, except that `interval_vars` keeps the record of days in `_intervals` in every run.
   -#}
   {%- if not execute or (flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry']) -%}
     {{ return('') }}

@@ -34,7 +34,8 @@ class Registry:
     def __init__(self, *nodes: dict, adapter_type: str = "bigquery", **dbt_vars) -> None:
         package = {"physical_schema": "phys", "env_schemas": {"staging": "stg"}, "interval_vars": VARS}
         self.h = h = MacroTestHarness(
-            vars_dict={"dbt_virtual": package, "_dbt_virtual_env": "staging", **dbt_vars},
+            vars_dict={"dbt_virtual": package, "_dbt_virtual_env": "staging",
+                       "_dbt_virtual_fps": {n["name"]: "fp" for n in nodes}, **dbt_vars},
             target_name="staging", target_database="proj", adapter_type=adapter_type,
         )
         h.graph = {"nodes": {n["unique_id"]: n for n in nodes}}
@@ -50,6 +51,8 @@ class Registry:
         self.pointers = {n["name"]: "full" for n in nodes}
         self.created: dict[str, str] = {}
         self.tables: dict[str, str] = {}  # the table a pointer names, when not the current version's
+        self.fps: dict[str, str] = {}
+        self.first_day: str | None = "2026-01-01"
         self.last_day: str | None = None
         h.query_executor = self._answer
         for n in nodes:
@@ -64,9 +67,9 @@ class Registry:
         if "__TABLES__" in sql:
             return [(t, c, UTC) for t, c in self.created.items() if t in named], None
         if re.match(r"\s*SELECT model_name, physical_identifier, build_quality", sql):
-            return [(n, self.tables.get(n, f"phys.{n}__fp"), q) for n, q in self.pointers.items() if n in named], None
+            return [(n, self.tables.get(n, f"phys.{n}__fp"), q, self.fps.get(n, "fp")) for n, q in self.pointers.items() if n in named], None
         if "AS last_day" in sql:
-            return [("phys.events__fp", self.last_day)], None
+            return [("phys.events__fp", self.last_day and self.first_day, self.last_day)], None
         return [], None
 
     def track(self, name: str, *ranges: tuple[str, str], at: str = "t1", created: str | None = None) -> None:
@@ -269,6 +272,57 @@ def test_a_parent_whose_pointer_names_another_version_records_nothing() -> None:
     assert r.record("child") == []
 
 
+def test_a_view_of_another_version_records_nothing() -> None:
+    view = _node("v", interval=False)
+    view["config"]["materialized"] = "view"
+    r = Registry(view, _node("child", "v"))
+    r.track("child")
+    r.fps["v"] = "old"
+    r.read_parents("v")
+    assert r.record("child") == []
+    r.fps.clear()
+    r.read_parents("v")
+    assert r.record("child") == [("child", "01", "11")]
+
+
+def test_a_table_built_from_a_default_window_is_not_complete() -> None:
+    dim = _node("dim", interval=False) | {"raw_code": "select * from t where day >= '{{ var('from_day') }}'"}
+    r = Registry(dim, _node("child", "dim"))  # from_day: a default in dbt_project.yml, so `dim` is `full`
+    r.track("child")
+    r.read_parents("dim")
+    assert r.record("child") == []
+    assert r.record("dim", "child") == [("child", "01", "11")]  # rebuilt in this run, which has no window
+
+
+def test_the_days_with_rows_come_from_partitions_on_bigquery_and_from_the_column_elsewhere() -> None:
+    node = _node("events")
+    (sql,) = Registry(node).h.call_macro("days_with_rows_sql", [node])
+    assert "INFORMATION_SCHEMA.PARTITIONS" in sql and "p.partition_id >= '20260101'" in sql
+    (sql,) = Registry(node, _node("other"), adapter_type="snowflake").h.call_macro("days_with_rows_sql", [node, _node("other")])
+    assert sql.count("CAST(MAX(day) AS VARCHAR)") == 2 and sql.count(" UNION ALL ") == 1
+
+
+def test_without_interval_vars_no_run_looks_at_the_intervals_table() -> None:
+    r = Registry(_node("events"))
+    r.h.existing_relations |= {("proj", "phys", t) for t in ("_releases", "_intervals")}
+    seen = []
+    current = [SimpleNamespace(name=n) for n in ("schema_key", "build_quality", "sealed_at")]
+    r.h.adapter_extras["get_columns_in_relation"] = lambda rel: (seen.append(rel.identifier), current)[1]
+    r.h.call_macro("migrate_registry_if_old", None, "phys")
+    assert seen == ["_releases", "_intervals"] and any("run_id" in q for q in r.h.executed_queries)  # cut off after `origin`
+    seen.clear()
+    r.h.executed_queries.clear()
+    del r.h.vars_dict["dbt_virtual"]["interval_vars"]
+    r.h.call_macro("migrate_registry_if_old", None, "phys")
+    assert seen == ["_releases"] and not r.h.executed_queries
+
+
+def test_a_clone_of_a_table_without_days_starts_at_its_first_row() -> None:
+    r = Registry(_node("events"))
+    r.first_day, r.last_day = "2026-01-04", "2026-01-08"
+    assert _inherit(r) == [("inherited", "04", "08")]
+
+
 def test_a_parent_that_was_partial_when_the_run_started_records_nothing() -> None:
     r = Registry(_node("dim", interval=False), _node("child", "dim"))
     r.track("child")
@@ -283,7 +337,10 @@ def test_a_parent_that_was_partial_when_the_run_started_records_nothing() -> Non
 @pytest.mark.parametrize(
     ("code", "refused"),
     [("var('from_day', '2026-01-08')", True), ('var( "to_day" ,\n modules.datetime.date.today())', True),
-     ("var('from_day', none)", False), ("var('from_day', '')", False), ("var('from_day')", False), ("var('other', 1)", False)],
+     ("var('from_day', none)", False), ("var('from_day', default=none)", False), ("var('to_day', default='2026-01-08')", True),
+     ("var('from_day', none) or '2026-01-08'", True), ("var('from_day') | default('2026-01-08')", True),
+     ("var('from_day', none) or '2026-01-01'", False), ("var('to_day', none) or '9999-01-01'", False),
+     ("var('from_day', none) or var('to_day', none)", False), ("var('from_day', '')", False), ("var('from_day')", False), ("var('other', 1)", False)],
 )
 def test_a_window_var_with_a_default_in_the_model_is_refused_without_a_window(code, refused) -> None:
     node = _node("events") | {"raw_code": "select * from t where day >= '{{ " + code + " }}'"}
@@ -311,7 +368,7 @@ def test_a_failed_model_and_a_partial_parent_record_nothing() -> None:
 
 def _inherit(r: Registry, change=lambda: None, has_days: bool = True) -> list[tuple]:
     r.h.existing_relations = {("proj", "phys", "_intervals")}
-    r.h.adapter_extras["get_columns_in_relation"] = lambda rel: [SimpleNamespace(name="origin")] if has_days else []
+    r.h.adapter_extras["get_columns_in_relation"] = lambda rel: [SimpleNamespace(name="run_id")] if has_days else []
     node = r.h.graph["nodes"]["model.p.events"]
     info = {"phys": {"registered": {}, "base_map": {"events": "phys.events__old"},
                      "base_loc": {"cross": False, "schema": "phys", "database": "proj"}}}
@@ -337,7 +394,7 @@ def test_a_clone_inherits_only_days_no_run_wrote_while_it_was_made() -> None:
     ("last_day", "modified", "end"),
     [("2026-01-08", UTC, "08"),  # registered, promoted or cloned later: the rows say how far it goes
      ("2026-03-01", UTC, "11"),  # rows of the future: only days that have ended
-     ("2026-01-08 05:00:00+00", UTC, "08"),
+     ("20260108", UTC, "08"),
      ("2026-01-08", "2026-01-05 00:00:00+00:00", "05"),
      (None, UTC, None)],
 )
