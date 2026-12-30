@@ -257,3 +257,30 @@ def test_the_cli_deploys_a_partial_view_and_function_again_without_a_window(make
     assert proj.cli("status", "--env", "staging", "--output", str(state)) == 0
     assert proj.cli("build", "--env", "staging", "--state-file", str(state)) == 0
     assert _quality(proj, "staging") == {"totals": "full", "recent": "full", "plus_one": "full"}
+
+
+def test_the_cli_start_is_a_window_for_what_a_build_creates(make_project) -> None:  # noqa: F811
+    """No date in `--vars`, and `--end` alone counts too."""
+    proj = make_project({"events": EVENTS.replace("{{ ref('days') }}", f"({DAYS})"), "totals": TOTALS.replace("{{ ref('days') }}", f"({DAYS})")})
+    assert proj.cli("build", "--env", "staging", "--release", "r1", "--select", "events", "--start", "2026-01-08") == 0
+    assert proj.cli("build", "--env", "staging", "--release", "r1", "--select", "totals", "--end", "2026-01-10") == 0
+    assert _quality(proj, "staging") == {"events": "partial", "totals": "partial"}
+    refused = proj.operation(
+        "virtual_promote", {"from_env": "staging", "to_env": "prod", "release_id": "r1"}, expect_ok=False
+    )
+    assert "built partially" in refused.stdout
+    assert proj.relations("analytics") == []
+
+
+def test_run_with_a_start_keeps_a_complete_incremental_and_marks_one_that_is_gone(make_project) -> None:  # noqa: F811
+    """A failed run over a gone table must leave `partial` behind, so the mark is written before the model runs."""
+    proj = make_project({"events": EVENTS.replace("{{ ref('days') }}", f"({DAYS})").rstrip() + GATE + "\n"})
+    _write(proj, "CREATE SCHEMA IF NOT EXISTS analytics", "CREATE TABLE analytics.gate AS SELECT 0 AS stop")
+    assert proj.cli("build", "--env", "prod") == 0
+    assert proj.cli("run", "--env", "prod", "--start", "2026-01-08") == 0
+    assert _quality(proj, "prod") == {"events": "full"}
+
+    table = proj.query("SELECT physical_identifier FROM analytics_physical._environments")[0][0]
+    _write(proj, f"DROP TABLE {table}", "UPDATE analytics.gate SET stop = 1")
+    assert proj.cli("run", "--env", "prod", "--start", "2026-01-08") != 0
+    assert _quality(proj, "prod") == {"events": "partial"}

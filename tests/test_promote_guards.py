@@ -126,6 +126,12 @@ def test_event_time_flags_and_sample_are_a_window(args) -> None:
     assert _qualities(_sync_sql(harness)) == (0, 2)
 
 
+@pytest.mark.parametrize("name", ["_dbt_virtual_start", "_dbt_virtual_end"])
+def test_the_cli_start_and_end_are_a_window(name) -> None:
+    assert _qualities(_sync_sql(_harness(), **{name: "1 week ago"})) == (0, 2)
+    assert _qualities(_sync_sql(_harness(), **{name: ""})) == (2, 0)
+
+
 def test_promote_refuses_partial_rows() -> None:
     harness = _harness()
     rows = _release_rows()

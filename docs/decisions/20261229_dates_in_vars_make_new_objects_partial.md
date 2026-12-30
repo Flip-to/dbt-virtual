@@ -4,7 +4,7 @@ kind: developer
 who: "Agent: Claude (session 01JdL4wNRVUN2WxXaioqombc), approved by Yuri Olive (the spec; the PR's own additions are pending its review)"
 ticket: None
 spec: docs/specs/20261229_interval_tracking.md
-prs: [55]
+prs: [55, 64]
 ---
 
 # A build with a date in `--vars` registers what it creates as partial
@@ -34,8 +34,10 @@ table, also when it clones the base table first, so a failed model, a partly suc
 One point adds to the spec's text: only `_environments` pointers prove that a table already existed. A release row
 does not: `gc` can drop its table, and a later windowed build would create it again.
 
-`dbt-virtual build --start` / `--end` arrive as `_dbt_virtual_*` vars and are exempt, as the spec says. Is that right?
-A model that reads them holds a window, and its fingerprint does not change with it. Open for the owner.
+`--start` / `--end` of `dbt-virtual build` and `run` count as a window too, whatever their value (a relative one such as
+`1 week ago` as well). They arrive as `_dbt_virtual_*` vars, which PR 55 exempted, as the spec said, and left as a
+question. The owner answered it on 2026-12-29: count them. A model that reads them holds a window, its fingerprint does
+not change with it, and nothing else kept it out of production.
 
 ## Why
 
@@ -45,6 +47,9 @@ costs a rebuild or one line of config.
 ## Alternatives
 
 - Require `partial_build_vars` to be set. It is what failed: nothing tells a project that it forgot.
+- Keep `--start` / `--end` exempt. SQLMesh allows them only outside production, or to restate days
+  (`docs/concepts/plans.md` in its repository), and the Rust client of dbt State puts a microbatch model's window in its
+  reuse key (`run_cache_request.rs` in `dbt-labs/dbt` at `b0c5896`), both read 2026-12-29.
 - Look for the date in the compiled SQL. A date read by a model that is not virtual is not in any virtual SQL.
 
 ## Impact
@@ -52,6 +57,8 @@ costs a rebuild or one line of config.
 - On upgrade, a project that passes dates to every run gets `partial` rows. Such tables are not promoted, cloned or
   reused outside a PR environment that names the window. A project whose PR environments are listed in `env_schemas`
   loses reuse there: set `partial_build_vars` and unlist them.
+- `build --start` / `--end` that loads the whole history of a new table is marked `partial` too: nothing tells that the
+  range is complete. Build a new table without them.
 - A var that holds a date and is not a window has to be listed in `complete_build_vars`.
 - A run without a window that would add to a `partial` incremental table stops and drops nothing;
   `--full-refresh` rebuilds it. The implementing session recorded that the owner chose this on 2026-12-29 ("Ask before dropping"), over the spec's first

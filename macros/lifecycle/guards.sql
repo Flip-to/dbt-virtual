@@ -43,7 +43,8 @@
   {#-
     Names of the `--vars` whose value holds a date: the package cannot know which vars are windows, so any date
     counts unless the var is listed in `complete_build_vars`. The `_dbt_virtual_*` vars are the package's own
-    (a release id can look like a date). dbt's `--event-time-start` / `--event-time-end` and `--sample` count too.
+    (a release id can look like a date), except the CLI's `--start` / `--end`, which count whatever their value.
+    dbt's `--event-time-start` / `--event-time-end` and `--sample` count too.
     DECISION(dates_in_vars_make_new_objects_partial).
   -#}
   {%- set found = [] -%}
@@ -54,6 +55,9 @@
   {%- endif -%}
   {%- if args.get('sample') -%}
     {%- do found.append('--sample') -%}
+  {%- endif -%}
+  {%- if var('_dbt_virtual_start', none) or var('_dbt_virtual_end', none) -%}
+    {%- do found.append('--start / --end') -%}
   {%- endif -%}
   {%- set given = args.get('vars') -%}
   {%- if given is string -%}
@@ -84,10 +88,8 @@
 
 
 {% macro build_has_window() -%}
-  {#- True when this run may load only part of the data: a partial reason, a date in `--vars`, or the CLI's
-      `--start` / `--end`. -#}
-  {{ return((dbt_virtual.build_partial_reasons() | length) > 0 or (dbt_virtual.date_window_vars() | length) > 0
-      or var('_dbt_virtual_start', none) is not none or var('_dbt_virtual_end', none) is not none) }}
+  {#- True when this run may load only part of the data: a partial reason or a date window. -#}
+  {{ return((dbt_virtual.build_partial_reasons() | length) > 0 or (dbt_virtual.date_window_vars() | length) > 0) }}
 {%- endmacro %}
 
 
@@ -247,7 +249,7 @@
     TECH_DEBT(partial_run_can_overwrite_a_full_table): written only after the table is.
     An append to a `partial` table leaves it `partial`: only a rebuild of the whole table (`--full-refresh`, a
     `table` model) makes it `full`.
-    With dates in `--vars`, an object the run creates is `partial`. It stays `full` when the run only added to a
+    With dates in `--vars`, or `--start` / `--end`, an object the run creates is `partial`. It stays `full` when the run only added to a
     complete one: an incremental table that an environment already points at as complete, or a view / routine whose
     fingerprint an environment already holds as complete. Only pointers prove that an object existed: `gc` keeps
     every table a pointer names, not every table a release row names.
