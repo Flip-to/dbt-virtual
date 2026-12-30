@@ -93,7 +93,7 @@ def test_flush_registry_writes_all_successful_nodes_in_one_merge() -> None:
     # Two UPDATEs (every earlier row of these tables is partial now), MERGE (with build_quality), UPDATE (other versions leave the release),
     # DELETE (idempotency), INSERT releases, INSERT intervals. `--start` makes tables and
     # routines `partial` without reading what already existed.
-    assert len(queries) == 7
+    assert len(queries) == 8
     assert merges[0].count("'partial'") == 6 and "'full'" not in merges[0]
 
 
@@ -111,7 +111,8 @@ def test_flush_registry_default_adapter_uses_one_delete_and_one_insert() -> None
 def test_flush_registry_is_a_noop_for_per_model_mode_and_compile() -> None:
     per_model = _harness(cfg={"registry_write_mode": "per_model"})
     per_model.call_macro("flush_registry", _results())
-    assert per_model.executed_queries == []
+    # Only the check that the release was not promoted.
+    assert [q for q in per_model.executed_queries if not q.startswith("SELECT DISTINCT model_name, fingerprint, status")] == []
 
     compile_run = _harness()
     compile_run.flags = SimpleNamespace(FULL_REFRESH=False, WHICH="compile")
@@ -144,7 +145,8 @@ def test_flush_registry_moves_other_versions_out_of_the_release() -> None:
 
 
 def _promoted(harness: MacroTestHarness, rows: list[tuple]) -> None:
-    harness.query_executor = lambda sql: (rows if "status IN ('promoted', 'rolled_back')" in sql else [], None)
+    rows = [(*row, "promoted") for row in rows]
+    harness.query_executor = lambda sql: (rows if "SELECT DISTINCT model_name, fingerprint, status" in sql else [], None)
 
 
 @pytest.mark.parametrize("hook", ["run_start", "seed_incremental_clones"])  # the second one is listed by the project
@@ -156,7 +158,7 @@ def test_a_build_does_not_change_the_versions_of_a_promoted_release(hook: str) -
         )
         _promoted(harness, [("a", "a1"), ("b", "b1")])
         harness.call_macro(hook)
-        return [q for q in harness.executed_queries if "'rolled_back'" in q]
+        return [q for q in harness.executed_queries if "SELECT DISTINCT model_name, fingerprint, status" in q]
 
     # `a` has another version, and the release does not have `c`.
     for selected, missing in ((None, "a, c"), (["a", "b"], "a"), (["b", "c"], "c")):
@@ -192,6 +194,25 @@ def test_a_release_promoted_during_the_build_keeps_its_versions(mode: str, faile
         assert "model_name = 'a' AND fingerprint = 'a2'" in marks[0] and queries.index(marks[0]) < queries.index(moved[0])
     if failed is None:  # what a failed build of another release marked passed now
         assert any("AND status = 'failed' AND ((model_name = 'a'" in q for q in queries)
+
+
+def test_a_bare_build_adds_no_version_to_a_promoted_release() -> None:
+    harness = _harness()  # no `_dbt_virtual_fps`
+    built = _model("a", "a2")
+    harness.graph["nodes"]["model.p.a"] = built.node
+    _promoted(harness, [("a", "a1")])
+    with pytest.raises(RuntimeError, match=r"release r1 is promoted, without the current version of a\."):
+        harness.call_macro("flush_registry", [built])
+    fp = harness.call_macro("runtime_fingerprint", built.node)
+    assert any(f"(model_name = 'a' AND fingerprint = '{fp}')" in q and "'r1:superseded'" in q for q in harness.executed_queries)
+
+
+@pytest.mark.parametrize(("fps", "missing"), [({"eu": "e1", "us": "u1"}, []), ({"eu": "e2", "us": "u2"}, ["eu", "us"]), ({"new": "n1"}, ["new"])])
+def test_a_release_promoted_in_one_location_only(fps: dict[str, str], missing: list[str]) -> None:
+    harness = _harness(cfg={"physical_schemas_by_location": {"EU": "phys_eu", "US": "phys_us"}}, _dbt_virtual_fps=fps)
+    rows = {"phys_eu": [("eu", "e1", "promoted")], "phys_us": [("us", "u1", "candidate")]}
+    harness.query_executor = lambda sql: (next((r for s, r in rows.items() if "SELECT DISTINCT" in sql and s in sql), []), None)
+    assert harness.call_macro("not_in_promoted_release", "r1", list(fps)) == missing
 
 
 def test_a_failed_build_marks_the_versions_that_failed() -> None:

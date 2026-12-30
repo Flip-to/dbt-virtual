@@ -245,9 +245,7 @@
   {%- endif -%}
   {%- if model_names is none -%}
     {#- Also here: dbt runs a project's own hook before `run_start`. -#}
-    {%- if var('_dbt_virtual_snapshot', false) -%}
-      {%- do dbt_virtual.stop_if_promoted(var('_dbt_virtual_release', '')) -%}
-    {%- endif -%}
+    {%- do dbt_virtual.stop_if_promoted() -%}
     {%- do dbt_virtual.acquire_run_leases() -%}
   {%- endif -%}
   {#- `_dbt_virtual_seeded`: models an earlier pass of this build leased and seeded (or left for dbt to build

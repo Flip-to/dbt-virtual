@@ -1746,7 +1746,7 @@
     recorded DDL template for that fingerprint) into `_releases`. A `promoted` release gets no new object: a rollback
     to it would deploy it.
 
-    Then seals it, unless it holds a version marked as failed (`unseal_release`, `clear_failed`). Returns the names
+    Then seals it, unless it holds a version marked as failed (`mark_failed`, `clear_failed`). Returns the names
     that kept it from being sealed.
   -#}
   {%- if release_id == '' -%}

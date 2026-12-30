@@ -343,6 +343,8 @@
     Then, when `dbt-virtual build` asked for it (`_dbt_virtual_snapshot`) and nothing failed, completes
     the release with the objects this run did not build (`virtual_snapshot_release`); never with `complete=false`.
     When `registry_write_mode` is `per_model` the post-hooks have written the rows; the rest is the same.
+    What a promoted release does not record leaves it, and the release is not completed: the names go to
+    `this_run()['left_promoted_release']`, for `flush_registry` to raise. `taken`: built, but a newer run has the table.
     Returns the names that kept the release from being sealed.
   -#}
   {#- Companion state is repaired in both registry write modes. -#}
@@ -377,7 +379,10 @@
     {%- if (failed | length) > 0 or not complete -%}
       {#- What leaves a promoted release does not touch the versions that it was sealed with. -#}
       {%- set held = (names + taken) | select('in', dbt_virtual.get_precomputed_fps()) | reject('in', changed) | list -%}
-      {%- do dbt_virtual.unseal_release(release_id, env_name, names, unseal=(not changed or (held | length) > 0)) -%}
+      {%- if not changed or held -%}
+        {%- do dbt_virtual.unseal_release(release_id, env_name) -%}
+      {%- endif -%}
+      {%- do dbt_virtual.mark_failed(names, release_id, env_name) -%}
       {%- do dbt_virtual.clear_failed(dbt_virtual.built_and_tested(results) | reject('in', names) | list, env_name) -%}
       {#- For `dbt retry`, which starts from this run's vars and may run only the test that failed. -#}
       {%- if var('_dbt_virtual_failed', none) is not none -%}
@@ -454,9 +459,7 @@
   {%- if not execute or (flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry']) -%}
     {{ return('') }}
   {%- endif -%}
-  {%- if var('_dbt_virtual_snapshot', false) -%}
-    {%- do dbt_virtual.stop_if_promoted(var('_dbt_virtual_release', '')) -%}
-  {%- endif -%}
+  {%- do dbt_virtual.stop_if_promoted() -%}
   {%- do dbt_virtual.acquire_run_leases() -%}
   {#- Seeding first, for every selected incremental and not only the planned ones: it stops the run when another build holds a table, before any view is re-pointed. -#}
   {%- if var('_dbt_virtual_seeded', none) is not none -%}
@@ -476,9 +479,7 @@
     project and then runs no hooks): refuses changed code or a new object for a promoted release, syncs REUSE views, then completes
     the release.
   -#}
-  {%- if snapshot -%}
-    {%- do dbt_virtual.stop_if_promoted(release_id) -%}
-  {%- endif -%}
+  {%- do dbt_virtual.stop_if_promoted(release_id, snapshot) -%}
   {%- if reuse -%}
     {%- do dbt_virtual.virtual_sync_reused_views(env=env, release_id=release_id, models_json=reuse) -%}
   {%- endif -%}
