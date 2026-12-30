@@ -167,6 +167,18 @@ def interval_vars(package_vars: dict[str, Any]) -> tuple[str, str] | None:
     return names[0], names[1]
 
 
+def interval_writers(package_vars: dict[str, Any]) -> list[str] | None:
+    """`vars.dbt_virtual.interval_writers`, checked: environment names, in the order in which they own a table."""
+    declared = package_vars.get("interval_writers")
+    if declared is None:
+        return None
+    if not isinstance(declared, list) or not all(isinstance(e, str) and e for e in declared):
+        raise IntervalConfigError(
+            f"vars.dbt_virtual.interval_writers must be a list of environment names, not {declared!r}."
+        )
+    return declared
+
+
 def interval_config(
     node: dict[str, Any], *, companion_state: Any = None, adapter_type: str = "bigquery"
 ) -> IntervalConfig | None:

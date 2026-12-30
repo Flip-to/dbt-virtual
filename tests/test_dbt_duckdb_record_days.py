@@ -68,8 +68,11 @@ def test_days_of_each_window_are_recorded_and_a_full_refresh_starts_over(project
     # Rewriting some days replaces their record.
     _run(p, fps, "03", "07")
     assert _days(p, "parent") == [("01", "03", "built"), ("03", "07", "built"), ("07", "08", "built")]
-    _run(p, fps, "09", "10", "staging", "--full-refresh")
-    assert _days(p, "parent") == [("09", "10", "built")]
+    # A window would leave a table that staging uses with only those days; without one, it starts over.
+    with pytest.raises(AssertionError, match="over a window would leave"):
+        _run(p, fps, "09", "10", "staging", "--full-refresh")
+    _run(p, fps, "", "", "staging", "--full-refresh")
+    assert [(d[0], d[2]) for d in _days(p, "parent")] == [("01", "built")]
 
 
 def test_a_child_records_only_days_its_parent_held_with_the_lookback(project) -> None:

@@ -724,3 +724,34 @@ def test_interval_days_are_recorded_and_inherited(tmp_path: Path) -> None:
         ]
     finally:
         p.drop_everything()
+
+
+def test_only_production_writes_the_interval_table_it_uses(tmp_path: Path) -> None:
+    # Static partitions and fixed fingerprints, as in the record-of-days test above.
+    events = (
+        "{{ config(materialized='incremental', incremental_strategy='insert_overwrite',\n"
+        "    partition_by={'field': 'day', 'data_type': 'date'}, partitions=[\"date '2026-01-09'\"],\n"
+        "    pre_hook=['{{ dbt_virtual.check_run_lease() }}'],\n"
+        "    meta={'dbt_virtual': {'interval': {'column': 'day', 'start': '2026-01-01'}}}) }}\n"
+        "select date '2026-01-09' as day, 1 as id\n"
+    )
+    p = BqProject(tmp_path, {"events": events})
+    yml = p.dir / "dbt_project.yml"
+    yml.write_text(
+        yml.read_text("utf-8").replace(
+            "    base_environment:", "    interval_vars: {start: from_day, end: to_day}\n    base_environment:"
+        ),
+        encoding="utf-8",
+    )
+
+    def run(env: str, window: dict, expect_ok: bool = True):
+        dbt_vars = {"_dbt_virtual_env": env, "_dbt_virtual_fps": {"events": "aaaaaaaaaaaa"}, **window}
+        return p.dbt("run", "--target", env, "--vars", json.dumps(dbt_vars), expect_ok=expect_ok)
+
+    try:
+        run("prod", {})
+        refused = run("staging", {"from_day": "2026-01-05", "to_day": "2026-01-07"}, expect_ok=False)
+        assert refused.returncode != 0
+        assert "only 'prod' writes the table it uses" in refused.stdout
+    finally:
+        p.drop_everything()
