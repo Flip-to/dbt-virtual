@@ -161,10 +161,7 @@
 -#}
 
 {% macro declares_interval(node) -%}
-  {%- set config = dbt_virtual.node_attr(node, 'config', {}) -%}
-  {%- set meta = dbt_virtual.node_attr(config, 'meta', {}) or dbt_virtual.node_attr(node, 'meta', {}) or {} -%}
-  {%- set package = meta.get('dbt_virtual') -%}
-  {{ return(package is mapping and package.get('interval') is not none) }}
+  {{ return(dbt_virtual.interval_declaration(node) is not none) }}
 {%- endmacro %}
 
 
@@ -263,8 +260,12 @@
       the root project's hooks before this package's, so `seed_incremental_clones` calls it too. Only the first call
       takes over earlier runs; a later one stops when a newer run took a table in between.
       A model without the `check_run_lease()` pre-hook is refused: nothing else stops a run that lost its lease. -#}
-  {%- if not execute or dbt_virtual.build_lease_minutes() <= 0
-        or (flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry']) -%}
+  {%- if not execute or (flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry']) -%}
+    {{ return('') }}
+  {%- endif -%}
+  {#- Before anything is leased or cloned, and also when leases are off. -#}
+  {%- do dbt_virtual.check_interval_inputs(dbt_virtual.selected_virtual_incrementals()) -%}
+  {%- if dbt_virtual.build_lease_minutes() <= 0 -%}
     {{ return('') }}
   {%- endif -%}
   {%- set tables = {} -%}
@@ -356,9 +357,12 @@
 {% macro check_run_lease() -%}
   {#- Model pre-hook of an `interval` model: stops it before it writes when another run or a promotion took
       its table's lease. Renews the lease once half of it has passed. -#}
-  {%- if not execute or dbt_virtual.build_lease_minutes() <= 0 or not dbt_virtual.is_virtual_node(model)
-        or not dbt_virtual.declares_interval(model)
+  {%- if not execute or not dbt_virtual.is_virtual_node(model) or not dbt_virtual.declares_interval(model)
         or (flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry']) -%}
+    {{ return('') }}
+  {%- endif -%}
+  {%- do dbt_virtual.check_interval_window(model) -%}
+  {%- if dbt_virtual.build_lease_minutes() <= 0 -%}
     {{ return('') }}
   {%- endif -%}
   {%- set lost = dbt_virtual.keep_leases(

@@ -139,7 +139,7 @@ def test_run_without_state_file_asks_the_warehouse_and_honours_select(tmp_path: 
 
     assert rc == 0
     assert capture.call_args.kwargs == {"target": "prod"}
-    assert capture.call_args.args[1] == {"env": "prod"}
+    assert capture.call_args.args[1] == {"env": "prod", "with_days": False}
     assert selected.call_args.args[2] == "tag:hourly"
     assert recorded[0][recorded[0].index("--select") + 1 :][:1] == ["events"]
     assert "--full-refresh" in recorded[0]

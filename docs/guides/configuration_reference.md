@@ -55,7 +55,7 @@ Always set the keys you rely on: `vars` are not deep-merged, so a `vars.dbt_virt
      - `analytics_physical._environments` (active model/routine pointers per environment, with the object's custom schema in `schema_key`)
      - `analytics_physical._releases` (immutable release history and routine DDL templates for promotion & rollback)
      - `analytics_physical._locks` (TTL-based concurrency leases: one row per environment being promoted, one `table:<physical table>` row per incremental table a build is creating, and one `created:<physical table>` row per `partial` table that had disappeared and that a run without a window is building again; the run deletes its own rows when it ends)
-     - `analytics_physical._intervals` (processed `[start_ts, end_ts]` backfill intervals per fingerprint)
+     - `analytics_physical._intervals` (days held by tracked `interval` tables, and the `--start` / `--end` notes of other models)
   The registry is created the first time it is needed. A registry created before `schema_key` existed gets the column added (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS schema_key`) on the next run; rows without it mean "the environment's default schema".
 - **Best Practice**:
   Grant write permissions on `analytics_physical` to your CI/CD service account, while BI tools (Looker, Tableau, Metabase, Hex) and end users only query the environment schemas (`analytics`, `analytics_staging`, ...). `dbt-virtual drop-env` refuses to drop this schema.
@@ -247,6 +247,23 @@ The same layout, run on DuckDB, is covered by `tests/test_dbt_duckdb_multi_schem
 
 ---
 
+### `interval_vars`
+- **Type**: mapping `{start: <var name>, end: <var name>}`
+- **Default**: unset (no days are recorded)
+- **Description**:
+  Names the two vars that carry an `interval` model's window, and turns on the record of days in `_intervals` ([interval tracking spec](../specs/20261229_interval_tracking.md), section 2). `end` is exclusive: `start: 2026-01-01, end: 2026-01-04` is three days. Days are UTC days, and days that have not ended are never recorded. A bound may have a time and an offset: a day that the window covers only in part is removed from the record and not added. Recording needs the `on-run-start` and `on-run-end` hooks and the `check_run_lease()` pre-hook (below). Nothing reads the days yet; `dbt-virtual status` shows them. Below a model that dbt-virtual does not build, `interval` records nothing, and neither does a run whose parent is, in this environment, another version than the project compiles to.
+
+  - **Give the vars a default.** A run that creates or replaces a table with neither var set records the days between the first and the last one that the table has rows for. Those two may hold only a part of the day, so they are left out, except a first day that is the model's `start`. The model must then write all the days it can: one that cuts days in the middle by itself is not noticed. A run with neither set is refused on a tracked table that exists, which includes one that this run has just cloned from the base environment.
+  - **Set them at the top level of `vars:`** or in `--vars`. dbt shows a var under a project's name (`vars: {my_project: {...}}`) to that project's models but not to this package's hooks. When a model sees another window than the hook did, it stops before it writes.
+  - **Use them in `interval` models only.** A `table` or `view` that reads one of the two vars, itself or in an `ephemeral` model, can hold only a window, so a child never records days from it. A read inside a macro is not noticed. An `ephemeral` model counts as part of the model that reads it. A `merge` or `append` parent that reads them must also have them in [`partial_build_vars`](#partial_build_vars): a default in `dbt_project.yml` is not noticed otherwise, and the parent counts as complete.
+  - **Any other cut records nothing**: `--empty`, `--sample`, `--event-time-start` / `--event-time-end`, `--start` / `--end`, a `partial_build_vars` var, or another date in `--vars` that is not in `complete_build_vars`. The days the run writes are removed.
+
+```yaml
+vars:
+  dbt_virtual:
+    interval_vars: {start: backfill_start, end: backfill_end}
+```
+
 ### `meta.dbt_virtual.interval` (model config)
 - **Type**: `{column, start, lookback}`
 - **Default**: unset
@@ -282,14 +299,6 @@ A run leases the table of every selected `interval` model in `on-run-start` (a r
 - A killed `promote` leaves its leases for 15 minutes, like its lock on the environment. `dbt run-operation virtual_release_lock --args '{env: prod, owner: <owner shown in the error>}'` frees both, with the part after `promote:prod:` as the owner.
 - `dbt retry` works after `dbt-virtual build` and `dbt-virtual run`. After a plain `dbt build` it stops at the `interval` models: dbt tells hooks nothing about what a retry selects.
 - With `promote --source-location`, the source registry is only read: a run that is writing there stops the promotion, but one that starts while the tables are being cloned is not stopped.
-
----
-
-### `interval_vars`
-- **Type**: `{start: <var name>, end: <var name>}`
-- **Default**: unset
-- **What it does**:
-  Names the two dbt vars that carry the date window of the project. Today `plan` only checks it; nothing uses it yet ([interval tracking spec](../specs/20261229_interval_tracking.md), section 4).
 
 ---
 
@@ -474,6 +483,6 @@ These internal variables are passed by the `dbt-virtual` CLI when invoking `dbt`
 | `_dbt_virtual_fps` | `dict[str, str]` | Map of `{model_name: fingerprint}` computed by `dbt-virtual plan` / `build` (also written to `.dbt_virtual/fingerprints.json`). If omitted (bare `dbt run`), the physical name comes from a pure-Jinja fallback that dbt evaluates at parse time, without upstream fingerprints and with a different hash than the CLI's ([tech debt](../tech_debt/bare_dbt_run_parse_time_fingerprint.md)). |
 | `_dbt_virtual_env` | `str` | Environment being built; set by `dbt-virtual build --env`. Wins over `vars.dbt_virtual.environment`. |
 | `_dbt_virtual_release` | `str` | Release identifier (e.g. `"v2026.10.27"` or git SHA) recorded in `analytics_physical._releases` and `analytics_physical._environments` by `sync_env_view()` and `register_routine_deployment()`. |
-| `_dbt_virtual_start` | `str` | Optional start timestamp/date of an incremental backfill window (`--start`), recorded in `analytics_physical._intervals`. What the run creates is `partial` (see [`complete_build_vars`](#complete_build_vars)). |
-| `_dbt_virtual_end` | `str` | Optional end timestamp/date of an incremental backfill window (`--end`), recorded in `analytics_physical._intervals`. Same effect as `_dbt_virtual_start`. |
+| `_dbt_virtual_start` | `str` | Optional start timestamp/date of an incremental backfill window (`--start`), noted in `analytics_physical._intervals`; it does not set the [`interval_vars`](#interval_vars). What the run creates is `partial` (see [`complete_build_vars`](#complete_build_vars)). |
+| `_dbt_virtual_end` | `str` | Optional end timestamp/date of an incremental backfill window (`--end`), noted in `analytics_physical._intervals`. Same effect as `_dbt_virtual_start`. |
 | `tvf_test_fixtures` | `bool` | When `true`, `{{ dbt_virtual.tvf_test_ref('model') }}` resolves to `<model>__fixture` so BigQuery TVFs can be unit-tested with `ANY TABLE` synthetic CTE inputs. |

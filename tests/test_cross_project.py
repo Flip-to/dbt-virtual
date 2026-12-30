@@ -230,13 +230,14 @@ def test_seeding_reads_base_pointers_from_the_base_location_and_clones_into_ci(c
     h.existing_relations.add(("prod_proj", "phys_prod", "_environments"))
     h.existing_relations.add(("prod_proj", "phys_prod", "events__oldfp"))
     h.existing_relations.add(("ci_proj", "phys_ci", "_releases"))
+    h.existing_relations.add(("ci_proj", "phys_ci", "_intervals"))
     # base registry rows, then registered tables of the CI registry
     h.query_responses.extend([
         FakeResult([("events", "phys_prod.events__oldfp", "oldfp", quality)]),
         FakeResult([]),
     ])
     if columns is not None:
-        current = ["schema_key", "build_quality", "sealed_at"]  # the CI registry needs no migration
+        current = ["schema_key", "build_quality", "sealed_at", "run_id"]  # the CI registry needs no migration
         h.adapter_extras["get_columns_in_relation"] = lambda rel: [
             SimpleNamespace(name=c) for c in (columns if rel.database == "prod_proj" else current)
         ]

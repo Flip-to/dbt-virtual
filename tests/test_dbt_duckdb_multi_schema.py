@@ -94,6 +94,10 @@ def test_registry_without_schema_key_is_migrated(tmp_path: Path) -> None:
         "created_at TIMESTAMP, promoted_at TIMESTAMP, rolled_back_at TIMESTAMP)"
     )
     con.execute(
+        "CREATE TABLE analytics_physical._intervals (model_name VARCHAR, fingerprint VARCHAR, "
+        "physical_identifier VARCHAR, start_ts VARCHAR, end_ts VARCHAR, recorded_at TIMESTAMP)"
+    )
+    con.execute(
         "INSERT INTO analytics_physical._environments VALUES "
         "('prod', 'old_model', 'model', 'abc', 'analytics_physical.old_model__abc', 'r0', CURRENT_TIMESTAMP)"
     )

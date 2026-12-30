@@ -21,14 +21,21 @@
 
 {% macro migrate_registry_if_old(location=none, phys_schema=none) -%}
   {#- Adds the columns a registry written by an older dbt-virtual lacks (`schema_key`, `build_quality`,
-      `sealed_at`). Never creates a missing registry, so read-only commands (`status`) can call it.
-      Idempotent: the ALTERs are `ADD COLUMN IF NOT EXISTS`, and nothing runs for a current registry. -#}
+      `sealed_at`, and `origin`, `table_created_at` and `run_id` in `_intervals`). Never creates a missing registry, so read-only commands (`status`) can call it.
+      Idempotent: the ALTERs are `ADD COLUMN IF NOT EXISTS`, and nothing runs for a current registry, i.e. one
+      with the last column that each table gets. -#}
   {%- if execute -%}
     {%- set phys_schema = phys_schema or dbt_virtual.physical_schema_for(location) -%}
     {%- set releases_rel = adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_releases') -%}
     {%- if releases_rel is not none and adapter.get_columns_in_relation is defined -%}
       {%- set column_names = adapter.get_columns_in_relation(releases_rel) | map(attribute='name') | map('lower') | list -%}
-      {%- if 'schema_key' not in column_names or 'build_quality' not in column_names or 'sealed_at' not in column_names -%}
+      {#- Only with `interval_vars` is anything read from or written to the new columns of `_intervals`. Once per run:
+          this macro also runs for each view and routine. -#}
+      {%- set looked_at = dbt_virtual.this_run().setdefault('intervals_checked', []) -%}
+      {%- set intervals_rel = none if dbt_virtual.interval_var_names() is none or phys_schema in looked_at else adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_intervals') -%}
+      {%- set interval_columns = adapter.get_columns_in_relation(intervals_rel) | map(attribute='name') | map('lower') | list if intervals_rel is not none else ['run_id'] -%}
+      {%- do looked_at.append(phys_schema) -%}
+      {%- if 'schema_key' not in column_names or 'build_quality' not in column_names or 'sealed_at' not in column_names or 'run_id' not in interval_columns -%}
         {%- if model is defined and model and dbt_virtual.node_attr(model, 'resource_type', '') in ['model', 'snapshot', 'seed'] -%}
           {#- Inside a model's hooks dbt commits the transaction itself. (In an operation or an `on-run-end`
               hook `model` is the operation node, so it must be checked by resource type.) -#}
@@ -48,10 +55,14 @@
 
 {% macro on_run_start() -%}
   {#- The package's on-run-start hook: `on-run-start: ["{{ dbt_virtual.on_run_start() }}"]`.
-      Checks `require_cli_fingerprints`, then seeds incremental clones for the selected models. -#}
+      Checks `require_cli_fingerprints`, seeds incremental clones for the selected models, then removes the
+      days this run writes from `_intervals` (only with `interval_vars`). -#}
   {%- do dbt_virtual.assert_cli_fingerprints() -%}
   {%- do dbt_virtual.assert_shared_tables_safe() -%}
-  {{ return(dbt_virtual.seed_incremental_clones()) }}
+  {%- do dbt_virtual.seed_incremental_clones() -%}
+  {%- do dbt_virtual.prepare_intervals() -%}
+  {%- do dbt_virtual.note_interval_parents() -%}
+  {{ return('') }}
 {%- endmacro %}
 
 
@@ -350,6 +361,8 @@
   {%- endif -%}
 
   {%- set created = {} -%}
+  {%- set clones = [] -%}
+  {%- set clone_sources = dbt_virtual.clone_source_days(candidates, seed_info) -%}
   {%- for node in candidates -%}
     {%- set phys_schema = dbt_virtual.physical_schema_for_node(node) -%}
     {%- set base_loc = seed_info[phys_schema]['base_loc'] -%}
@@ -419,6 +432,7 @@
         {#- dbt has already cached the schema listing; register the clone so the materialization
             and `is_incremental()` see it as an existing table. -#}
         {%- do adapter.cache_added(target_rel) -%}
+        {%- do clones.append([node, source_rel.identifier]) -%}
         {%- set cloned = true -%}
       {%- endif -%}
     {%- endif -%}
@@ -440,6 +454,7 @@
       {%- endif -%}
     {%- endif -%}
   {%- endfor -%}
+  {%- do dbt_virtual.inherit_intervals(clones, clone_sources) -%}
   {%- for phys_schema, tables in created.items() -%}
     {%- do dbt_virtual.note_created_tables(phys_schema, tables) -%}
   {%- endfor -%}
@@ -538,17 +553,7 @@
   {%- set env_name = dbt_virtual.get_current_env() -%}
   {%- set schema_key = dbt_virtual.node_schema_key(model) -%}
   {%- set env_schema = dbt_virtual.env_schema_for(env_name, schema_key) -%}
-  {#- Register the fingerprint that is actually in the physical name. Without CLI-precomputed
-      fingerprints, the alias is generated at parse time (`execute` is False, so no parent walk)
-      while `get_fingerprint` at run time walks parents; the two differ for any model with parents. -#}
-  {%- set fp_prefix = model.name ~ '__' -%}
-  {%- if this.identifier.startswith(fp_prefix) and model.name in dbt_virtual.get_precomputed_fps() -%}
-    {%- set fp = this.identifier[(fp_prefix | length):] -%}
-  {%- else -%}
-    {#- Bare run: register the run-time Merkle fingerprint (the alias suffix has no parents in it),
-        so `assert_shared_tables_safe` can tell a rebuild with unchanged parents from one with changed parents. -#}
-    {%- set fp = dbt_virtual.runtime_fingerprint(model) -%}
-  {%- endif -%}
+  {%- set fp = dbt_virtual.node_fingerprint_of_alias(model) -%}
   {%- set release_id = var('_dbt_virtual_release', '') -%}
   {#- `batch` mode: only the view is created here; `flush_registry` (on-run-end) writes the rows. -#}
   {%- set batched = dbt_virtual.use_batched_registry() -%}
@@ -657,7 +662,7 @@
 
     {%- set start_ts = var('_dbt_virtual_start', '') -%}
     {%- set end_ts = var('_dbt_virtual_end', '') -%}
-    {%- if start_ts != '' and end_ts != '' %}
+    {%- if start_ts != '' and end_ts != '' and not dbt_virtual.records_days(model) %}
     INSERT INTO {{ dbt_virtual.registry_relation(phys_schema, '_intervals') }} (
       model_name,
       fingerprint,

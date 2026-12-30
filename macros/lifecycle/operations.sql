@@ -334,18 +334,18 @@
 {%- endmacro %}
 
 
-{% macro virtual_export_state(env='staging', base_env=none) -%}
+{% macro virtual_export_state(env='staging', base_env=none, with_days=true) -%}
   {#-
     Live warehouse state introspection:
     Queries `_environments`, `_intervals`, and physical fingerprint tables, then logs a
     machine-readable `DBT_VIRTUAL_STATE_JSON:{...}` line that `dbt-virtual status` / `plan` can consume.
     With `physical_schemas_by_location` the state of every location's registry is merged.
-    `base_env` defaults to the `base_environment` config.
+    `base_env` defaults to the `base_environment` config. `with_days: false` leaves the recorded days unread.
   -#}
   {%- set base_env = base_env or dbt_virtual.get_config().get('base_environment', 'prod') -%}
   {%- set parts = [] -%}
   {%- for location in dbt_virtual.physical_locations() -%}
-    {%- do parts.append(dbt_virtual.export_state_payload(env, base_env, dbt_virtual.physical_schema_for(location))) -%}
+    {%- do parts.append(dbt_virtual.export_state_payload(env, base_env, dbt_virtual.physical_schema_for(location), with_days)) -%}
   {%- endfor -%}
   {%- set payload = parts[0] -%}
   {%- for part in parts[1:] -%}
@@ -355,6 +355,7 @@
     {%- do payload['registered_physical_tables'].extend(part['registered_physical_tables']) -%}
     {%- do payload['physical_schemas'].extend(part['physical_schemas']) -%}
     {%- do payload['partial_objects'].extend(part['partial_objects']) -%}
+    {%- do payload['intervals'].update(part['intervals']) -%}
     {%- if 'partial_physical_tables' in part -%}
       {%- do payload['partial_physical_tables'].extend(part['partial_physical_tables']) -%}
     {%- endif -%}
@@ -364,11 +365,11 @@
 {%- endmacro %}
 
 
-{% macro export_state_payload(env, base_env, phys_schema) -%}
+{% macro export_state_payload(env, base_env, phys_schema, with_days=true) -%}
   {#- The state of one registry (see `virtual_export_state`). -#}
 
   {%- set env_query -%}
-    SELECT environment, model_name, fingerprint, resource_type, build_quality
+    SELECT environment, model_name, fingerprint, resource_type, build_quality, physical_identifier
     FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments') }}
     WHERE environment IN ('{{ env }}', '{{ base_env }}')
   {%- endset -%}
@@ -387,10 +388,14 @@
   {%- set base_env_state = {} -%}
   {#- Views and routines built over a window: the planner deploys them again in a run without one. -#}
   {%- set partial_objects = [] -%}
+  {%- set tables = {} -%}
   {%- if env_rows -%}
     {%- for r in env_rows.rows -%}
       {%- if r[0] == env -%}
         {%- do env_state.update({r[1]: r[2]}) -%}
+        {%- if r[3] == 'model' and r | length > 5 -%}
+          {%- do tables.update({r[5]: r[1]}) -%}
+        {%- endif -%}
         {%- if r | length > 4 and r[3] != 'model' and r[4] == 'partial' -%}
           {%- do partial_objects.append(r[1]) -%}
         {%- endif -%}
@@ -439,7 +444,27 @@
       {%- endfor -%}
     {%- endif -%}
   {%- endif -%}
+  {#- The days of the tracked tables `env` points at, by model. -#}
+  {%- set intervals = {} -%}
+  {%- if with_days and tables and dbt_virtual.interval_var_names() is not none and dbt_virtual.registry_has_days(phys_schema) -%}
+    {%- set recorded = dbt_virtual.interval_rows(phys_schema, tables.keys() | list) -%}
+    {%- set relations = [] -%}
+    {%- for identifier in recorded -%}
+      {%- do relations.append(api.Relation.create(database=dbt_virtual.active_database(), schema=phys_schema, identifier=identifier.split('.')[-1], type='table')) -%}
+    {%- endfor -%}
+    {%- set times = dbt_virtual.table_times(relations) -%}
+    {%- for identifier, rows in recorded.items() -%}
+      {%- if dbt_virtual.is_tracked(rows) -%}
+        {%- set days = [] -%}
+        {%- for row in dbt_virtual.held_days(rows, times.get(identifier, {}).get('created')) -%}
+          {%- do days.append({'start': row['start'], 'end': row['end'], 'origin': row['origin']}) -%}
+        {%- endfor -%}
+        {%- do intervals.update({tables[identifier]: days}) -%}
+      {%- endif -%}
+    {%- endfor -%}
+  {%- endif -%}
   {%- set payload = {
+    'intervals': intervals,
     'partial_objects': partial_objects,
     'base_physical_tables': base_tables,
     'partial_physical_tables': partial_tables | sort,
@@ -1513,6 +1538,9 @@
       {%- do dbt_virtual.exec_ddl_dml("DROP TABLE IF EXISTS " ~ drop_rel) -%}
     {%- endif -%}
   {%- endfor -%}
+  {%- if not dry_run -%}
+    {%- do dbt_virtual.forget_days(phys_schema, orphan_names) -%}
+  {%- endif -%}
   {#- The state saved for a table (`_companion_state`) goes with the table. -#}
   {%- do dbt_virtual.companion_forget_tables(phys_schema, orphan_names, dry_run) -%}
 {%- endmacro %}

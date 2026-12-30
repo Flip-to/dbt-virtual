@@ -94,13 +94,7 @@
       {%- set node_loc = dbt_virtual.node_location(node) -%}
       {%- set node_phys = dbt_virtual.physical_schema_for(node_loc) -%}
       {%- if mat in ['table', 'incremental'] -%}
-        {#- Same rule as `sync_env_view`: with CLI/env fingerprints, the one in the physical name; on a bare run, the run-time Merkle fingerprint. -#}
-        {%- set fp_prefix = name ~ '__' -%}
-        {%- if alias.startswith(fp_prefix) and name in dbt_virtual.get_precomputed_fps() -%}
-          {%- set fp = alias[(fp_prefix | length):] -%}
-        {%- else -%}
-          {%- set fp = dbt_virtual.runtime_fingerprint(node) -%}
-        {%- endif -%}
+        {%- set fp = dbt_virtual.node_fingerprint_of_alias(node) -%}
         {%- do rows.append({
           'name': name, 'resource_type': 'model', 'fingerprint': fp,
           'physical_identifier': node_phys ~ '.' ~ alias, 'schema_key': schema_key,
@@ -219,7 +213,7 @@
     {%- if start_ts != '' and end_ts != '' -%}
       {%- set interval_values = [] -%}
       {%- for row in chunk -%}
-        {%- if row['resource_type'] == 'model' -%}
+        {%- if row['resource_type'] == 'model' and not (row.get('node') and dbt_virtual.records_days(row['node'])) -%}
           {%- do interval_values.append(
             "(" ~ dbt_virtual.sql_string_literal(row['name']) ~ ", " ~ dbt_virtual.sql_string_literal(row['fingerprint'])
             ~ ", " ~ dbt_virtual.sql_string_literal(row['physical_identifier']) ~ ", " ~ dbt_virtual.sql_string_literal(start_ts)
@@ -291,6 +285,7 @@
       {%- endif -%}
     {%- endfor -%}
     {%- set blocked = dbt_virtual.flush_registry_rows(own_results, complete=(lost | length) == 0, taken=taken) -%}
+    {%- do dbt_virtual.record_intervals(own_results) -%}
     {%- do dbt_virtual.drop_unfinished_tables(mine, results) -%}
     {%- do dbt_virtual.release_build_leases(incrementals) -%}
     {%- do dbt_virtual.this_run().update({'flushed': true}) -%}
@@ -462,7 +457,7 @@
     `_dbt_virtual_seeded` is set, even to an empty list) and syncs the views of REUSE models (`_dbt_virtual_reuse`,
     `{name: fingerprint}`), so `build` needs no separate `dbt run-operation` (each one parses the project).
     With `_dbt_virtual_release` alone (`dbt build` by hand) it only reads the release, for the check at the end
-    (`added_to_promoted_release`). No-op unless one of those vars is set.
+    (`added_to_promoted_release`). No-op unless one of those vars is set, except that `interval_vars` keeps the record of days in `_intervals` in every run.
   -#}
   {%- if not execute or (flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry']) -%}
     {{ return('') }}
@@ -473,10 +468,12 @@
   {%- if var('_dbt_virtual_seeded', none) is not none -%}
     {%- do dbt_virtual.seed_incremental_clones() -%}
   {%- endif -%}
+  {%- do dbt_virtual.prepare_intervals() -%}
   {%- set reuse = var('_dbt_virtual_reuse', {}) -%}
   {%- if reuse -%}
     {%- do dbt_virtual.virtual_sync_reused_views(env=dbt_virtual.get_current_env(), release_id=var('_dbt_virtual_release', ''), models_json=reuse) -%}
   {%- endif -%}
+  {%- do dbt_virtual.note_interval_parents() -%}
   {{ return('') }}
 {%- endmacro %}
 

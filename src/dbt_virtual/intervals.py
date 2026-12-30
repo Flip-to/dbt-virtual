@@ -150,7 +150,7 @@ def _tracked_by_companion_state(node: dict[str, Any], companion_state: Any) -> b
 
 
 def interval_vars(package_vars: dict[str, Any]) -> tuple[str, str] | None:
-    """`vars.dbt_virtual.interval_vars`, checked: the names of the vars that carry the window. Not used yet."""
+    """`vars.dbt_virtual.interval_vars`, checked: the names of the vars that carry the window."""
     declared = package_vars.get("interval_vars")
     if declared is None:
         return None
