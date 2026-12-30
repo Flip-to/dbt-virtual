@@ -284,3 +284,22 @@ def test_run_with_a_start_keeps_a_complete_incremental_and_marks_one_that_is_gon
     _write(proj, f"DROP TABLE {table}", "UPDATE analytics.gate SET stop = 1")
     assert proj.cli("run", "--env", "prod", "--start", "2026-01-08") != 0
     assert _quality(proj, "prod") == {"events": "partial"}
+
+
+def test_a_view_cut_by_the_cli_start_is_partial_although_prod_holds_it_complete(make_project) -> None:  # noqa: F811
+    """The CLI compiles without `--start`, so both views have the same fingerprint."""
+    recent = (
+        "{{ config(materialized='view') }}\n"
+        f"select * from ({DAYS}) where day >= '{{{{ var('_dbt_virtual_start', '2026-01-01') }}}}'\n"
+    )
+    proj = make_project({"recent": recent})
+    assert proj.cli("build", "--env", "prod") == 0
+    assert proj.cli("build", "--env", "staging", "--release", "r1", "--start", "2026-01-08") == 0
+    assert proj.query("SELECT count(DISTINCT fingerprint) FROM analytics_physical._environments") == [(1,)]
+    assert proj.query("SELECT count(*) FROM analytics_staging.recent") == [(3,)]
+    assert _quality(proj, "staging") == {"recent": "partial"}
+    refused = proj.operation(
+        "virtual_promote", {"from_env": "staging", "to_env": "prod", "release_id": "r1"}, expect_ok=False
+    )
+    assert "built partially" in refused.stdout
+    assert proj.query("SELECT count(*) FROM analytics.recent") == [(10,)]

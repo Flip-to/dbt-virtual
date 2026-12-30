@@ -200,7 +200,7 @@
 {% macro registry_before_write(phys_schema, nodes) -%}
   {#-
     What the registry says about `nodes` before this run writes, for `object_build_quality`. Each read is a job on
-    BigQuery, so each is made only when its answer is used: `pointers` (environment rows) with a date in `--vars`,
+    BigQuery, so each is made only when its answer is used: `pointers` (environment rows) with a date window,
     and `tables` ({physical table: latest quality}) when a node appends to its table. A table of
     `note_created_tables` is left out of `tables`: its rows describe the one that was gone.
   -#}
@@ -252,7 +252,8 @@
     With dates in `--vars`, or `--start` / `--end`, an object the run creates is `partial`. It stays `full` when the run only added to a
     complete one: an incremental table that an environment already points at as complete, or a view / routine whose
     fingerprint an environment already holds as complete. Only pointers prove that an object existed: `gc` keeps
-    every table a pointer names, not every table a release row names.
+    every table a pointer names, not every table a release row names. With `--start` / `--end`, every view and
+    routine the run deploys is `partial`.
   -#}
   {%- if (dbt_virtual.build_partial_reasons() | length) > 0 -%}
     {{ return('partial') }}
@@ -265,6 +266,10 @@
     {{ return('full') }}
   {%- endif -%}
   {%- if resource_type == 'model' and not appends -%}
+    {{ return('partial') }}
+  {%- endif -%}
+  {#- The fingerprint is computed without `--start` / `--end`, so a complete view with the same one proves nothing. -#}
+  {%- if resource_type != 'model' and (var('_dbt_virtual_start', none) or var('_dbt_virtual_end', none)) -%}
     {{ return('partial') }}
   {%- endif -%}
   {%- set name = dbt_virtual.node_attr(node, 'name', '') -%}

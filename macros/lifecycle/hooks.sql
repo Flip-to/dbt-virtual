@@ -264,7 +264,7 @@
   {%- set env_name = dbt_virtual.get_current_env() -%}
   {%- set tracked = dbt_virtual.companion_entries() | length > 0 -%}
   {%- set full_builds = [] -%}
-  {%- set loads_part = (dbt_virtual.build_partial_reasons() | length) > 0 or (dbt_virtual.date_window_vars() | length) > 0 -%}
+  {%- set has_window = dbt_virtual.build_has_window() -%}
   {%- if flags.FULL_REFRESH -%}
     {#- `--full-refresh` rebuilds every selected incremental from scratch (unless the model sets
         `full_refresh: false`): nothing is seeded, but companion state must still be checked. -#}
@@ -281,14 +281,13 @@
         {%- do dbt_virtual.raise_companion_full_build(full_builds, env_name) -%}
       {%- endif -%}
     {%- endif -%}
-    {%- if loads_part -%}
+    {%- if has_window -%}
       {%- do dbt_virtual.mark_gone_tables_partial(candidates) -%}
     {%- endif -%}
     {{ return('') }}
   {%- endif -%}
   {#- One registry per location: the base tables and the registered tables of a node are read
       from the registry of its own location. -#}
-  {%- set has_window = dbt_virtual.build_has_window() -%}
   {#- `acquire_run_leases()` above leased the `interval` tables. A run-operation (`model_names`) has no such lease. -#}
   {%- set run_leased = model_names is none and dbt_virtual.build_lease_minutes() > 0 -%}
   {%- set seed_info = {} -%}
@@ -375,7 +374,7 @@
     {%- if existing_target is none and target_rel.identifier in registered -%}
       {%- if registered[target_rel.identifier] == 'partial' and not has_window -%}
         {%- do created.setdefault(phys_schema, []).append(target_rel.identifier) -%}
-      {%- elif registered[target_rel.identifier] != 'partial' and loads_part -%}
+      {%- elif registered[target_rel.identifier] != 'partial' and has_window -%}
         {%- do dbt_virtual.mark_table_partial(phys_schema, target_rel.identifier) -%}
       {%- endif -%}
     {%- endif -%}

@@ -37,7 +37,8 @@ does not: `gc` can drop its table, and a later windowed build would create it ag
 `--start` / `--end` of `dbt-virtual build` and `run` count as a window too, whatever their value (a relative one such as
 `1 week ago` as well). They arrive as `_dbt_virtual_*` vars, which PR 55 exempted, as the spec said, and left as a
 question. The owner answered it on 2026-12-29: count them. A model that reads them holds a window, its fingerprint does
-not change with it, and nothing else kept it out of production.
+not change with it, and nothing else kept it out of production. For the same reason every view and routine such a run
+deploys is `partial`, also when an environment holds the same fingerprint as complete: that one may read other days.
 
 ## Why
 
@@ -69,7 +70,7 @@ costs a rebuild or one line of config.
   production's next run without a window then stops until `--full-refresh`. Who may write into a shared table is
   PR 6 of the spec.
 - Extra registry reads, per location (per model with `registry_write_mode: per_model`): one when the run builds an
-  incremental model, one when it passes dates, and one when an incremental table was `partial` or, with dates,
+  incremental model, one when it has a date window, and one when an incremental table was `partial` or, with a window,
   registered at all. A run that `partial_build_vars` or `--empty` marks reads nothing. Completing a release reads once.
   The quality is written in the rows' own statements, with no `UPDATE` after them.
 - Still not seen: windows given as numbers, environment variables or `dbt_project.yml` vars.

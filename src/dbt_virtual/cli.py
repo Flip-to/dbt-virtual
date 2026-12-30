@@ -1561,8 +1561,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--vars", default=None, help="Extra dbt vars as a YAML or JSON mapping; pass the ones `build` was given."
     )
     p_run.add_argument("--select", default=None, help="Only run the matching models (dbt --select expression).")
-    p_run.add_argument("--start", default=None, help="Interval start; recorded in _intervals and passed as a var.")
-    p_run.add_argument("--end", default=None, help="Interval end; recorded in _intervals and passed as a var.")
+    p_run.add_argument("--start", default=None, help="Interval start, recorded in _intervals. `table` models and new tables become partial.")
+    p_run.add_argument("--end", default=None, help="Interval end, recorded in _intervals. `table` models and new tables become partial.")
     p_run.add_argument("--state-file", default=None, help="Warehouse state JSON (`status --output`); default: query the warehouse.")
     p_run.add_argument(
         "--allow-changes",
