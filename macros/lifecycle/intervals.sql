@@ -717,7 +717,7 @@
   {#- The days of the tables cloned in this run (`clones`: [node, source table name]): those recorded for the source and
       not written since `sources` was read. A source that was never tracked is trusted as complete (it is not
       `partial`, or it would not be cloned) for the days `whole_days` finds. The time the table was last
-      written, where the warehouse gives one, is only an upper bound (rows can have future dates): a promotion, a clone
+      written, where the warehouse gives one, is only an upper bound: a promotion, a clone
       or a new description moves it too. -#}
   {%- set by_schema = {} -%}
   {%- for node, source in clones if dbt_virtual.records_days(node) -%}
@@ -783,15 +783,14 @@
   {%- for sql in dbt_virtual.days_with_rows_sql(nodes) if nodes -%}
     {%- set rows = run_query(sql) -%}
     {%- for r in (rows.rows if rows else []) if r[1] is not none -%}
-      {%- set first = dbt_virtual.parse_day(r[1], false) -%}
+      {#- Rounded up: the session's time zone can put midnight of `start` on the UTC day before. -#}
+      {%- set first = dbt_virtual.parse_day(r[1], true) -%}
       {%- set last = dbt_virtual.parse_day(r[2], false) -%}
+      {%- if first > starts[r[0]] -%}
+        {%- set first = (modules.datetime.date.fromisoformat(first) + modules.datetime.timedelta(days=1)).isoformat() -%}
+      {%- endif -%}
       {%- if first < last -%}
-        {%- if first > starts[r[0]] -%}
-          {%- set first = (modules.datetime.date.fromisoformat(first) + modules.datetime.timedelta(days=1)).isoformat() -%}
-        {%- endif -%}
-        {%- if first < last -%}
-          {%- do found.update({r[0]: [first, last]}) -%}
-        {%- endif -%}
+        {%- do found.update({r[0]: [first, last]}) -%}
       {%- endif -%}
     {%- endfor -%}
   {%- endfor -%}
@@ -800,6 +799,8 @@
 
 
 {% macro days_with_rows_sql(nodes) -%}
+  {#- Statements that return a table and its first and last day with rows, from `start` to the day of the run: a row of the
+      future (9999-12-31, `infinity`) would hide which day was the last one loaded. -#}
   {{ return(adapter.dispatch('days_with_rows_sql', 'dbt_virtual')(nodes)) }}
 {%- endmacro %}
 
@@ -809,7 +810,8 @@
   {%- for node in nodes -%}
     {%- set relation, _ = dbt_virtual.interval_table_of(node) -%}
     {%- do schemas.setdefault((relation.database, relation.schema), []).append("(p.table_name = " ~ dbt_virtual.sql_string_literal(relation.identifier)
-      ~ " AND p.partition_id >= " ~ dbt_virtual.sql_string_literal(dbt_virtual.interval_start(node) | replace('-', '')) ~ ")") -%}
+      ~ " AND p.partition_id >= " ~ dbt_virtual.sql_string_literal(dbt_virtual.interval_start(node) | replace('-', ''))
+      ~ " AND p.partition_id <= " ~ dbt_virtual.sql_string_literal(run_started_at.strftime('%Y%m%d')) ~ ")") -%}
   {%- endfor -%}
   {%- set statements = [] -%}
   {%- for place, tables in schemas.items() -%}
@@ -821,13 +823,15 @@
 {%- endmacro %}
 
 {% macro default__days_with_rows_sql(nodes) -%}
+  {%- set tomorrow = (run_started_at + modules.datetime.timedelta(days=1)).strftime('%Y-%m-%d') -%}
   {%- set selects = [] -%}
   {%- for node in nodes -%}
     {%- set relation, identifier = dbt_virtual.interval_table_of(node) -%}
     {%- set column = dbt_virtual.interval_declaration(node)['column'] -%}
     {%- do selects.append("SELECT " ~ dbt_virtual.sql_string_literal(identifier) ~ " AS physical_identifier, CAST(MIN(" ~ column ~ ") AS " ~ dbt.type_string()
       ~ ") AS first_day, CAST(MAX(" ~ column ~ ") AS " ~ dbt.type_string() ~ ") AS last_day FROM " ~ relation
-      ~ " WHERE " ~ column ~ " >= " ~ dbt_virtual.sql_string_literal(dbt_virtual.interval_start(node))) -%}
+      ~ " WHERE " ~ column ~ " >= " ~ dbt_virtual.sql_string_literal(dbt_virtual.interval_start(node))
+      ~ " AND " ~ column ~ " < " ~ dbt_virtual.sql_string_literal(tomorrow)) -%}
   {%- endfor -%}
   {{ return([selects | join(' UNION ALL ')]) }}
 {%- endmacro %}

@@ -26,9 +26,9 @@ can stop between writing a table and registering it, and hooks run in several se
   counts only when it was complete in both. The first read of the parents comes after the views of reused models are written.
 - A parent counts only when the environment points at the version this project compiles to. `ref()` can read either that
   one or the environment's (`--defer`, `ref_resolution`), so in any other case nothing is recorded.
-- A clone of a table that was never tracked inherits the days between its first and last day with rows, read
-  from the clone. When the table was last written is only an upper bound, on BigQuery and Snowflake, because rows can have
-  future dates: promotions, clones and descriptions move that time too.
+- A clone of a table that was never tracked inherits the days between its first and last day with rows, by the
+  same rule as a run with no window (below), read from the clone. When the table was last written is only an upper bound, on BigQuery and Snowflake, because
+  promotions, clones and descriptions move that time too. Rows after the day of the run are not looked at.
 - A `table` or `view` parent whose code, or that of an ephemeral model in it, reads an interval var can hold only a window, and does not count.
 - A run with no window records only the days between the first and the last one its table has rows for, without those
   two, which can hold a part of the day; a first day that is the declared `start` counts. A model can cut its
@@ -58,17 +58,18 @@ means it as inclusive, which is the safe error. SQLMesh treats a date given as `
 project that sets `interval_vars` must give them defaults, or a run on a tracked table without them is refused. A
 plain `dbt retry` of such a project stops.
 
-Differences from the spec's section 2: an untracked source gives its clone the days it has rows for, not the days up to
+Differences from the spec's section 2: an untracked source gives its clone the days between its first and last day with rows, not the days up to
 its last write, and `recorded_at` is then the end of the range; a parent in another version, and a parent rebuilt from a
-window, record nothing; a run with no window records the days with rows. Also, the column for when a range was built is the existing `recorded_at`, not
+window, record nothing; a run with no window records the days between the first and last day with rows. Also, the column for when a range was built is the existing `recorded_at`, not
 `built_at`, and `promote` into another project does not copy the rows yet (spec PR 5, which is the first to read them).
 
 Statements added per run and registry, whatever the number of models: at the start one look at the columns of `_intervals`, one read, one `DELETE` and one
-`INSERT` per 2000 rows; at the end the same, and on BigQuery and Snowflake one read of the tables' creation times. A run with no
+`INSERT` per 2000 rows; at the end one read, one `DELETE`
+and one `INSERT` per 2000 rows, and on BigQuery and Snowflake one read of the tables' creation times. A run with no
 window reads the days with rows once more at the end. A model with virtual
 parents adds a read of the environment's pointers and one of the parents' days at the end, and both at the start when a
 parent is not in the run (twice when the project calls `on_run_start()` itself and `dbt-virtual build` runs it). A run
-that clones adds up to six, a clone of an untracked table one more, which reads the partition metadata on BigQuery and `interval.column` of the clones elsewhere, and one
+that clones adds up to six and one more look at the columns, a clone of an untracked table one more, which reads the partition metadata on BigQuery and `interval.column` of the clones elsewhere, and one
 that drops an unfinished table one (`tests/test_interval_days.py` counts the start and the
 end for several models; the numbers for clones, outside parents and dropped tables are read from the code).
 

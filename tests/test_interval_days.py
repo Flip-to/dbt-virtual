@@ -299,8 +299,10 @@ def test_the_days_with_rows_come_from_partitions_on_bigquery_and_from_the_column
     node = _node("events")
     (sql,) = Registry(node).h.call_macro("days_with_rows_sql", [node])
     assert "INFORMATION_SCHEMA.PARTITIONS" in sql and "p.partition_id >= '20260101'" in sql
+    assert "p.partition_id <= '20260111'" in sql  # a row dated 9999-12-31 would hide the last day loaded
     (sql,) = Registry(node, _node("other"), adapter_type="snowflake").h.call_macro("days_with_rows_sql", [node, _node("other")])
     assert sql.count("CAST(MAX(day) AS TEXT)") == 2 and sql.count(" UNION ALL ") == 1
+    assert "day >= '2026-01-01' AND day < '2026-01-12'" in sql
 
 
 def test_without_interval_vars_no_run_looks_at_the_intervals_table() -> None:
@@ -364,9 +366,8 @@ def test_a_parent_that_was_partial_when_the_run_started_records_nothing() -> Non
     [("2026-01-01", "2026-01-11", ("01", "11")),
      ("2026-01-08", "2026-01-11", ("09", "11")),  # a start of its own, e.g. var('from_day', none) or '2026-01-08'
      ("2026-01-01", "2026-01-05", ("01", "05")),
-     ("2026-01-01", "9999-12-31", ("01", "11")),
      ("2026-01-04", "2026-01-05", None),
-     ("9999-12-31", "9999-12-31", None),
+     ("2025-12-31 23:00:00+00", "2026-01-05", ("01", "05")),  # midnight of `start` in a session at +01
      (None, None, None)],
 )
 def test_a_run_without_a_window_records_only_the_days_between_its_first_and_last_row(first, last, recorded) -> None:
@@ -420,7 +421,7 @@ def test_a_clone_inherits_only_days_no_run_wrote_while_it_was_made() -> None:
 @pytest.mark.parametrize(
     ("last_day", "modified", "end"),
     [("2026-01-08", UTC, "08"),  # registered, promoted or cloned later: the rows say how far it goes
-     ("2026-03-01", UTC, "11"),  # rows of the future: only days that have ended
+     ("2026-01-11", UTC, "11"),
      ("20260108", UTC, "08"),
      ("2026-01-08", "2026-01-05 00:00:00+00:00", "05"),
      (None, UTC, None)],
