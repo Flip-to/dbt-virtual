@@ -1744,15 +1744,23 @@
     For every current virtual node in `models_json` (`{name: {"materialized": ...}}`) that has no
     row in the release yet, copies the environment's active pointer (and, for routines, the latest
     recorded DDL template for that fingerprint) into `_releases`.
+
+    Then seals it, unless it holds a version marked as failed (`unseal_release`, `clear_failed`). Returns the names
+    that kept it from being sealed.
   -#}
   {%- if release_id == '' -%}
     {{ exceptions.raise_compiler_error("dbt-virtual snapshot-release: release_id is required.") }}
   {%- endif -%}
   {%- if location is none and dbt_virtual.is_multi_location() -%}
+    {%- set blocked = [] -%}
     {%- for loc in dbt_virtual.physical_locations() -%}
-      {%- do dbt_virtual.virtual_snapshot_release(env=env, release_id=release_id, models_json=models_json, location=loc) -%}
+      {%- do blocked.extend(dbt_virtual.virtual_snapshot_release(env=env, release_id=release_id, models_json=models_json, location=loc)) -%}
     {%- endfor -%}
-    {{ return('') }}
+    {#- After the loop: a location with nothing that failed sealed its own rows. -#}
+    {%- if blocked -%}
+      {%- do dbt_virtual.unseal_release(release_id, env) -%}
+    {%- endif -%}
+    {{ return(blocked) }}
   {%- endif -%}
   {%- set cfg = dbt_virtual.get_config() -%}
   {%- set phys_schema = dbt_virtual.physical_schema_for(location) -%}
@@ -1790,6 +1798,7 @@
       build planned stays, or comes from the pointer when a reused object has no row: the newest row can be of a
       build that failed. Rows of a promoted release are kept: they are what a rollback to it restores. -#}
   {%- set superseded = [] -%}
+  {%- set in_release = [] -%}
   {%- for name, rows in own_rows.items() -%}
     {%- set ptr_fp = env_ptrs.get(name, {}).get('fingerprint') -%}
     {%- set current = (models_map.get(name) or {}).get('fingerprint') or ptr_fp -%}
@@ -1798,18 +1807,27 @@
     {%- if current not in recorded and ptr_fp in recorded -%}
       {%- set current = ptr_fp -%}
     {%- endif -%}
-    {%- if current in recorded or current == ptr_fp -%}
+    {#- Failed, and since then deleted from the project or moved to another location: no build can run it here again. -#}
+    {%- set gone = false -%}
+    {%- if 'failed' in (rows | map(attribute=4) | list) -%}
+      {%- set node = dbt_virtual.virtual_node_by_name(name) -%}
+      {%- set gone = node is none or not dbt_virtual.node_in_location(node, location) -%}
+    {%- endif -%}
+    {%- if gone or current in recorded or current == ptr_fp -%}
       {%- set kept = [] -%}
       {%- for row in rows -%}
-        {%- if row[2] == current or (row[4] != 'candidate' and current not in recorded) -%}
+        {%- if (row[2] == current and not gone) or (row[4] not in ['candidate', 'failed'] and current not in recorded) -%}
           {%- do kept.append(row) -%}
-        {%- elif row[4] == 'candidate' -%}
+        {%- elif row[4] in ['candidate', 'failed'] -%}
           {%- do superseded.append("(model_name = '" ~ name ~ "' AND fingerprint = '" ~ row[2] ~ "')") -%}
         {%- endif -%}
       {%- endfor -%}
     {%- else -%}
       {%- set kept = rows -%}
     {%- endif -%}
+    {%- for row in kept -%}
+      {%- do in_release.append(name ~ '|' ~ row[2]) -%}
+    {%- endfor -%}
     {%- if (kept | length) > 0 -%}
       {%- do qualities.update({name: kept | map(attribute=1) | list}) -%}
     {%- else -%}
@@ -1820,8 +1838,8 @@
       of a view or routine can hold the only copy of the DDL of a version that some environment still points at. -#}
   {%- for conditions in superseded | unique | batch(200) -%}
     {%- do dbt_virtual.exec_sql_statement(
-      "UPDATE " ~ releases_rel ~ " SET status = 'expired', release_id = '" ~ release_id ~ ":superseded' WHERE release_id = '"
-      ~ release_id ~ "' AND source_environment = '" ~ env ~ "' AND status = 'candidate' AND (" ~ (conditions | join(' OR ')) ~ ")"
+      "UPDATE " ~ releases_rel ~ " SET status = CASE WHEN status = 'failed' THEN 'failed' ELSE 'expired' END, release_id = '" ~ release_id ~ ":superseded' WHERE release_id = '"
+      ~ release_id ~ "' AND source_environment = '" ~ env ~ "' AND status IN ('candidate', 'failed') AND (" ~ (conditions | join(' OR ')) ~ ")"
     ) -%}
   {%- endfor -%}
   {#- A view (and every object with `registry_write_mode: per_model`) adds a row each time its release is built:
@@ -1833,7 +1851,7 @@
   {%- for names in rebuilt | batch(200) -%}
     {%- do dbt_virtual.exec_sql_statement(
       "DELETE FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND source_environment = '" ~ env
-      ~ "' AND status = 'candidate' AND build_quality = 'partial' AND model_name IN (" ~ (names | join(', ')) ~ ")"
+      ~ "' AND status IN ('candidate', 'failed') AND build_quality = 'partial' AND model_name IN (" ~ (names | join(', ')) ~ ")"
     ) -%}
   {%- endfor -%}
 
@@ -1879,6 +1897,7 @@
       {%- if (info or {}).get('fingerprint') and info.get('fingerprint') != ptr['fingerprint'] -%}
         {{ log("dbt-virtual snapshot-release [" ~ release_id ~ "]: " ~ model_name ~ " in env=" ~ env ~ " is at " ~ ptr['fingerprint'] ~ ", not the planned " ~ info.get('fingerprint') ~ "; recording the environment's version.", info=True) }}
       {%- endif -%}
+      {%- do in_release.append(model_name ~ '|' ~ ptr['fingerprint']) -%}
       {%- do values.append(
         "('" ~ release_id ~ "', '" ~ env ~ "', NULL, '" ~ model_name ~ "', '" ~ rtype ~ "', " ~ tier ~ ", '"
         ~ ptr['fingerprint'] ~ "', '" ~ ptr['physical_identifier'] ~ "', "
@@ -1910,8 +1929,23 @@
     {%- endset -%}
     {%- do dbt_virtual.exec_sql_statement(insert_sql) -%}
   {%- endfor -%}
+  {#- A version that failed, in any release of this environment, and that no build has run successfully since. -#}
+  {%- set blocked = [] -%}
+  {%- set failed_rows = run_query("SELECT DISTINCT model_name, fingerprint FROM " ~ releases_rel ~ " WHERE source_environment = '" ~ env ~ "' AND status = 'failed'") -%}
+  {%- for row in (failed_rows.rows if failed_rows else []) if (row[0] ~ '|' ~ row[1]) in in_release -%}
+    {%- do blocked.append(row[0]) -%}
+  {%- endfor -%}
+  {%- if (blocked | length) > 0 -%}
+    {#- An earlier build can have sealed it, before the version failed in another release. -#}
+    {%- if location is none -%}
+      {%- do dbt_virtual.unseal_release(release_id, env) -%}
+    {%- endif -%}
+    {{ log("dbt-virtual snapshot-release [" ~ release_id ~ "]: not sealed, the last build of " ~ (blocked | sort | join(', ')) ~ " failed.", info=True) }}
+    {{ return(blocked | sort) }}
+  {%- endif -%}
   {#- Every row of the release is in: seal it. Only reached after a successful `dbt build`, so
       `virtual_promote` can tell a finished release from one whose build failed half-way. -#}
   {%- do dbt_virtual.exec_ddl_dml(dbt_virtual.seal_release_sql(phys_schema, release_id)) -%}
   {{ log("dbt-virtual snapshot-release [" ~ release_id ~ "]: added " ~ (values | length) ~ " unchanged object(s) from env=" ~ env ~ ".", info=True) }}
+  {{ return([]) }}
 {%- endmacro %}

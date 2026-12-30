@@ -279,7 +279,7 @@
         {%- do own_results.append(r) -%}
       {%- endif -%}
     {%- endfor -%}
-    {%- do dbt_virtual.flush_registry_rows(own_results, complete=(lost | length) == 0) -%}
+    {%- set blocked = dbt_virtual.flush_registry_rows(own_results, complete=(lost | length) == 0) -%}
     {%- do dbt_virtual.drop_unfinished_tables(mine, results) -%}
     {%- do dbt_virtual.release_build_leases(incrementals) -%}
     {%- do dbt_virtual.this_run().update({'flushed': true}) -%}
@@ -289,6 +289,8 @@
         "dbt-virtual: a newer run took over the table(s) of " ~ (taken | sort | join(', ')) ~ " after this run wrote them. "
         ~ "They were not registered by this run.") }}
     {%- endif -%}
+    {#- Only now: the leases are given back. -#}
+    {%- do dbt_virtual.stop_unsealed(blocked, dbt_virtual.get_current_env(), var('_dbt_virtual_release', '')) -%}
   {%- endif -%}
   {{ return('') }}
 {%- endmacro %}
@@ -324,6 +326,7 @@
     Then, when `dbt-virtual build` asked for it (`_dbt_virtual_snapshot`) and nothing failed, completes
     the release with the objects this run did not build (`virtual_snapshot_release`); never with `complete=false`.
     When `registry_write_mode` is `per_model` the post-hooks have written the rows; the rest is the same.
+    Returns the names that kept the release from being sealed.
   -#}
   {#- Companion state is repaired in both registry write modes. -#}
   {%- do dbt_virtual.companion_repair_failed(results, dbt_virtual.get_current_env()) -%}
@@ -346,13 +349,70 @@
       {%- endif -%}
     {%- endfor -%}
     {%- if (failed | length) > 0 or not complete -%}
-      {%- do dbt_virtual.unseal_release(release_id, env_name) -%}
+      {%- set names = dbt_virtual.failed_objects(failed, results) -%}
+      {%- do dbt_virtual.unseal_release(release_id, env_name, names) -%}
+      {%- do dbt_virtual.clear_failed(dbt_virtual.built_and_tested(results) | reject('in', names) | list, env_name) -%}
+      {#- For `dbt retry`, which starts from this run's vars and may run only the test that failed. -#}
+      {%- if var('_dbt_virtual_failed', none) is not none -%}
+        {%- do var('_dbt_virtual_failed').extend(names) -%}
+      {%- endif -%}
       {{ log("dbt-virtual: " ~ (((failed | length) ~ " node(s) failed") if failed else "a newer run took over a table") ~ "; release " ~ release_id ~ " is not completed, and stays unsealed until a build of it succeeds.", info=True) }}
     {%- else -%}
-      {%- do dbt_virtual.virtual_snapshot_release(env=env_name, release_id=release_id, models_json=dbt_virtual.snapshot_models_map()) -%}
+      {#- What an earlier run failed is in the list: this one retried all of it. -#}
+      {%- set passed = (var('_dbt_virtual_failed', none) or []) | list -%}
+      {%- for r in results if (r.status | string | lower).split('.')[-1] == 'success' -%}
+        {%- do passed.append(dbt_virtual.node_attr(r.node, 'name', '')) -%}
+      {%- endfor -%}
+      {%- do dbt_virtual.clear_failed(passed, env_name) -%}
+      {{ return(dbt_virtual.virtual_snapshot_release(env=env_name, release_id=release_id, models_json=dbt_virtual.snapshot_models_map())) }}
     {%- endif -%}
   {%- endif -%}
-  {{ return('') }}
+  {{ return([]) }}
+{%- endmacro %}
+
+
+{% macro built_and_tested(results) -%}
+  {#- Names of the models this run built and whose tests all passed. A failed run can have skipped some tests. -#}
+  {%- set ok = [] -%}
+  {%- for r in results if (r.status | string | lower).split('.')[-1] in ['success', 'pass', 'warn'] -%}
+    {%- do ok.append(dbt_virtual.node_attr(r.node, 'unique_id', '')) -%}
+  {%- endfor -%}
+  {%- set untested = [] -%}
+  {%- for uid, node in graph.nodes.items() if uid not in ok and (dbt_virtual.node_attr(node, 'resource_type', '') | string) == 'test' -%}
+    {%- do untested.extend(dbt_virtual.node_attr(dbt_virtual.node_attr(node, 'depends_on', {}), 'nodes', []) | list) -%}
+  {%- endfor -%}
+  {%- set names = [] -%}
+  {%- for uid in ok if uid not in untested and uid in graph.nodes
+        and (dbt_virtual.node_attr(graph.nodes[uid], 'resource_type', '') | string) == 'model' -%}
+    {%- do names.append(dbt_virtual.node_attr(graph.nodes[uid], 'name', '')) -%}
+  {%- endfor -%}
+  {{ return(names) }}
+{%- endmacro %}
+
+
+{% macro failed_objects(failed, results) -%}
+  {#- Names of the models that failed or whose tests did. A test of several models counts for those this
+      run built; a retry of only the test, for those the first run counted. -#}
+  {%- set earlier = var('_dbt_virtual_failed', none) or [] -%}
+  {%- set built = [] -%}
+  {%- for r in results if (r.status | string | lower).split('.')[-1] == 'success' -%}
+    {%- do built.append(dbt_virtual.node_attr(r.node, 'unique_id', '')) -%}
+  {%- endfor -%}
+  {%- set names = [] -%}
+  {%- for r in failed -%}
+    {%- if (dbt_virtual.node_attr(r.node, 'resource_type', '') | string) == 'model' -%}
+      {%- do names.append(dbt_virtual.node_attr(r.node, 'name', '')) -%}
+    {%- else -%}
+      {%- set parents = dbt_virtual.node_attr(dbt_virtual.node_attr(r.node, 'depends_on', {}), 'nodes', []) | list -%}
+      {%- set tested = [] -%}
+      {%- for uid in (parents | select('in', built) | list) or parents if uid in graph.nodes -%}
+        {%- do tested.append(dbt_virtual.node_attr(graph.nodes[uid], 'name', '')) -%}
+      {%- endfor -%}
+      {%- set retried = (tested | select('in', earlier) | list) if parents | select('in', built) | list | length == 0 else [] -%}
+      {%- do names.extend(retried or tested) -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {{ return(names | unique | list) }}
 {%- endmacro %}
 
 
@@ -388,6 +448,7 @@
     {%- do dbt_virtual.virtual_sync_reused_views(env=env, release_id=release_id, models_json=reuse) -%}
   {%- endif -%}
   {%- if snapshot and release_id != '' -%}
-    {%- do dbt_virtual.virtual_snapshot_release(env=env, release_id=release_id, models_json=dbt_virtual.snapshot_models_map()) -%}
+    {%- set blocked = dbt_virtual.virtual_snapshot_release(env=env, release_id=release_id, models_json=dbt_virtual.snapshot_models_map()) -%}
+    {%- do dbt_virtual.stop_unsealed(blocked, env, release_id) -%}
   {%- endif -%}
 {%- endmacro %}

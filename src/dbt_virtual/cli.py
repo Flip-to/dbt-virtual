@@ -865,6 +865,7 @@ def cmd_build(ns: argparse.Namespace) -> int:
         # Record every current virtual node in the release, not only what dbt built, so that
         # promote/rollback of this release do not demote REUSE models and unchanged routines.
         dbt_vars["_dbt_virtual_snapshot"] = True
+        dbt_vars["_dbt_virtual_failed"] = []  # on-run-end leaves what failed here for `dbt retry`
 
     # If the plan has nothing to build and no explicit selector overrides it, do not fall through
     # to an unscoped `dbt build` (which would build the whole project). `dbt build` of an empty

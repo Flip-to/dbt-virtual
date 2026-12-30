@@ -378,3 +378,28 @@ def test_a_table_taken_during_the_checks_stops_promote_before_any_location_chang
         harness.call_macro("virtual_promote", **promote)
     views = [q for q in harness.executed_queries if q.startswith("CREATE OR REPLACE VIEW")]
     assert len(views) == (0 if taken else 2)
+
+
+@pytest.mark.parametrize("location", ["US", "EU"])
+def test_a_failed_model_that_moved_to_another_location_leaves_the_release(location: str) -> None:
+    harness = _harness(target_location="EU")
+    harness.graph["nodes"]["model.p.a"] = {**_table_node("a", location), "resource_type": "model"}
+    failed = {
+        "SELECT model_name, build_quality, fingerprint, source_environment": [("a", "full", "fp1", "staging", "failed")],
+        "SELECT DISTINCT model_name, fingerprint": [("a", "fp1")],
+    }
+
+    def answer(sql: str) -> tuple[list[tuple], None]:
+        # Only the EU registry has the row of the failed build.
+        rows = next((r for q, r in failed.items() if sql.strip().startswith(q)), [])
+        return ([] if "rt_virtual_physical_us" in sql else rows), None
+
+    harness.query_executor = answer
+    models = {"a": {"materialized": "table", "fingerprint": "fp1" if location == "EU" else "fp2"}}
+    blocked = harness.call_macro("virtual_snapshot_release", env="staging", release_id="r1", models_json=models)
+    moved = [q for q in harness.executed_queries if "release_id = 'r1:superseded'" in q]
+    assert (blocked, len(moved)) == ((["a"], 0) if location == "EU" else ([], 1))
+    # A seal that one location wrote before the other was refused does not stay.
+    if location == "EU":
+        seals = [q for q in harness.executed_queries if "SET sealed_at" in q]
+        assert "SET sealed_at = NULL" in seals[-1] and "SET sealed_at = NULL" in seals[-2]

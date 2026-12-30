@@ -130,6 +130,55 @@ def test_flush_registry_completes_and_seals_the_release_in_both_modes() -> None:
             assert any(q.startswith("MERGE") for q in harness.executed_queries) is (mode == "batch")
 
 
+def test_a_failed_build_marks_the_versions_that_failed() -> None:
+    fps = {f"m{i}": f"fp{i}" for i in range(4)}
+    harness = _harness(_dbt_virtual_snapshot=True, _dbt_virtual_failed=["earlier"], _dbt_virtual_fps=fps)
+    harness.graph["nodes"].update({f"model.p.m{i}": {"name": f"m{i}", "resource_type": "model"} for i in range(4)})
+
+    def failed_test(*parents: str) -> SimpleNamespace:
+        node = {"name": "t", "resource_type": "test", "depends_on": {"nodes": [f"model.p.{p}" for p in parents]}}
+        return SimpleNamespace(status="fail", node=node)
+
+    built = _model("m0", "fp0")
+    built.node["unique_id"] = "model.p.m0"
+    # m1 was not built by this run: the test it shares with m0 says nothing about it.
+    harness.call_macro("flush_registry", [built, failed_test("m0", "m1"), failed_test("m2"), _model("m3", "fp3", status="error")])
+    marks = [q for q in harness.executed_queries if "SET status = 'failed'" in q]
+    assert len(marks) == 1 and "source_environment = 'staging' AND status = 'candidate'" in marks[0]
+    assert [n for n in fps if f"(model_name = '{n}' AND fingerprint = '{fps[n]}')" in marks[0]] == ["m0", "m2", "m3"]
+    assert harness.vars_dict["_dbt_virtual_failed"] == ["earlier", "m0", "m2", "m3"]
+
+
+def test_a_failed_build_clears_what_it_built_and_tested() -> None:
+    fps = {n: f"fp_{n}" for n in ("passed", "skipped_test", "broken", "reused")}
+    harness = _harness(_dbt_virtual_snapshot=True, _dbt_virtual_failed=[], _dbt_virtual_fps=fps)
+    nodes = {f"model.p.{n}": {"name": n, "resource_type": "model", "unique_id": f"model.p.{n}"} for n in fps}
+    for test, parents in {"t_passed": ["passed"], "t_skipped": ["skipped_test"], "t_shared": ["broken", "reused"]}.items():
+        depends_on = {"nodes": [f"model.p.{p}" for p in parents]}
+        nodes[f"test.p.{test}"] = {"name": test, "resource_type": "test", "unique_id": f"test.p.{test}", "depends_on": depends_on}
+    harness.graph["nodes"].update(nodes)
+
+    def run(**statuses: str) -> list[str]:
+        harness.executed_queries.clear()
+        harness.vars_dict["_dbt_virtual_fps"] = fps
+        harness.graph.pop("_dbt_virtual_this_run", None)
+        found = {uid.split(".")[-1]: node for uid, node in nodes.items()}
+        harness.call_macro("flush_registry_rows", [SimpleNamespace(status=s, node=found[n]) for n, s in statuses.items()])
+        return harness.executed_queries
+
+    def named(queries: list[str], marker: str) -> list[str]:
+        return [n for n in fps if any(marker in q and f"model_name = '{n}' AND" in q for q in queries)]
+
+    built = {"passed": "success", "skipped_test": "success", "broken": "success"}
+    queries = run(**built, t_passed="pass", t_skipped="skipped", t_shared="fail")
+    assert named(queries, "SET status = 'failed'") == ["broken"]
+    assert named(queries, "SET status = CASE") == ["passed"]
+    # `dbt retry` of only the test: `reused` was not built by either run.
+    assert named(run(t_shared="fail"), "SET status = 'failed'") == ["broken"]
+    # The retry passes: everything that failed earlier is cleared.
+    assert named(run(t_shared="pass"), "SET status = CASE") == ["broken"]
+
+
 def _sync_sql(harness: MacroTestHarness) -> str:
     from test_macros_execution import FakeRelation
 

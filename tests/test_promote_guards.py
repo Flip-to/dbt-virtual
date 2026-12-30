@@ -376,8 +376,8 @@ def test_snapshot_release_keeps_one_version_of_each_object() -> None:
     models = {name: {"materialized": "table", "fingerprint": fp} for name, (fp, *_) in cases.items()}
     harness.call_macro("virtual_snapshot_release", env="staging", release_id="r1", models_json=json.dumps(models))
 
-    moved = [q for q in harness.executed_queries if "SET status = 'expired', release_id = 'r1:superseded'" in q]
-    assert len(moved) == 1 and "release_id = 'r1' AND source_environment = 'staging' AND status = 'candidate'" in moved[0]
+    moved = [q for q in harness.executed_queries if "ELSE 'expired' END, release_id = 'r1:superseded'" in q]
+    assert len(moved) == 1 and "release_id = 'r1' AND source_environment = 'staging' AND status IN ('candidate', 'failed')" in moved[0]
     assert re.findall(r"model_name = '(\w+)' AND fingerprint = '(\w+)'", moved[0]) == [
         ("changed", "fp1"), ("reverted", "failed"), ("reused", "failed"), ("promoted_only", "failed"), ("not_selected", "fp0"), ("cut", "fp1"), ("v", "fp1")
     ]  # fmt: skip
@@ -387,6 +387,38 @@ def test_snapshot_release_keeps_one_version_of_each_object() -> None:
     assert harness.executed_queries.index(moved[0]) < harness.executed_queries.index(partial)
     inserted = [q for q in harness.executed_queries if q.startswith("INSERT INTO")]
     assert len(inserted) == 1 and re.findall(r"NULL, '(\w+)', 'model', 2, '(\w+)'", inserted[0]) == [("reused", "fp1")]
+
+
+def test_snapshot_release_does_not_seal_a_version_that_failed() -> None:
+    def snapshot(failed: list[tuple], project: str = "abc") -> tuple[list[str], list[str]]:
+        harness = _harness()
+        for n in project:
+            node = {"name": n, "resource_type": "model", "config": {"materialized": "table", "virtual_env": True}}
+            harness.graph["nodes"][f"model.p.{n}"] = node
+        rows = [("a", "full", "fp1", "staging", "failed"), ("b", "full", "fp1", "staging", "candidate")]
+        answers = {
+            "SELECT model_name, build_quality, fingerprint, source_environment": rows,
+            "SELECT model_name, resource_type, fingerprint, physical_identifier": [
+                (n, "model", "fp1", f"analytics_physical.{n}__fp1", None, "full") for n in "abc"
+            ],
+            "SELECT DISTINCT model_name, fingerprint": failed,
+        }
+        harness.query_executor = lambda sql: (next((r for q, r in answers.items() if sql.strip().startswith(q)), []), None)
+        models = {n: {"materialized": "table", "fingerprint": "fp1"} for n in project}
+        blocked = harness.call_macro("virtual_snapshot_release", env="staging", release_id="r1", models_json=models)
+        return blocked, harness.executed_queries
+
+    # `c` failed in another release and has no row in this one yet. An earlier seal of this one goes too.
+    blocked, queries = snapshot([("a", "fp1"), ("c", "fp1")])
+    assert blocked == ["a", "c"] and not any("SET sealed_at = CURRENT" in q for q in queries)
+    assert any("SET sealed_at = NULL WHERE release_id = 'r1'" in q for q in queries)
+    # Another version of `a` failed, not the one in the release.
+    blocked, queries = snapshot([("a", "fp0")])
+    assert blocked == [] and any("SET sealed_at = CURRENT" in q for q in queries)
+    # `a` failed and was deleted from the project: it leaves the release.
+    blocked, queries = snapshot([("a", "fp1")], project="bc")
+    moved = [q for q in queries if "release_id = 'r1:superseded'" in q]
+    assert blocked == [] and len(moved) == 1 and "(model_name = 'a' AND fingerprint = 'fp1')" in moved[0]
 
 
 def test_snapshot_release_stops_when_only_a_partial_build_recorded_the_ddl() -> None:
