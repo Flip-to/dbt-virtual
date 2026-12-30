@@ -239,6 +239,11 @@
 {%- endmacro %}
 
 
+{% macro release_materializations() -%}
+  {{ return(['table', 'incremental', 'view', 'table_function', 'function', 'virtual_function', 'procedure']) }}
+{%- endmacro %}
+
+
 {% macro snapshot_models_map() -%}
   {#- Current virtual nodes as `{name: {fingerprint, materialized}}`, from the graph and `_dbt_virtual_fps`. -#}
   {%- set fps = dbt_virtual.get_precomputed_fps() -%}
@@ -285,7 +290,7 @@
         {%- do own_results.append(r) -%}
       {%- endif -%}
     {%- endfor -%}
-    {%- set blocked = dbt_virtual.flush_registry_rows(own_results, complete=(lost | length) == 0) -%}
+    {%- set blocked = dbt_virtual.flush_registry_rows(own_results, complete=(lost | length) == 0, taken=taken) -%}
     {%- do dbt_virtual.drop_unfinished_tables(mine, results) -%}
     {%- do dbt_virtual.release_build_leases(incrementals) -%}
     {%- do dbt_virtual.this_run().update({'flushed': true}) -%}
@@ -299,8 +304,8 @@
     {%- set changed = dbt_virtual.this_run().get('left_promoted_release') -%}
     {%- if changed -%}
       {{ exceptions.raise_compiler_error(
-        "dbt-virtual: release " ~ var('_dbt_virtual_release', '') ~ " is promoted with another version of " ~ (changed | join(', '))
-        ~ ", which a rollback to it restores. The version this run built is in the environment, but not in the release. Build it under a new `--release`.") }}
+        "dbt-virtual: release " ~ var('_dbt_virtual_release', '') ~ " is promoted, without the current version of " ~ (changed | join(', '))
+        ~ ". A rollback to it restores what it holds. What this run built is not in the release. Build it under a new `--release`.") }}
     {%- endif -%}
     {%- do dbt_virtual.stop_unsealed(blocked, dbt_virtual.get_current_env(), var('_dbt_virtual_release', '')) -%}
   {%- endif -%}
@@ -331,7 +336,7 @@
 {%- endmacro %}
 
 
-{% macro flush_registry_rows(results=none, complete=true) -%}
+{% macro flush_registry_rows(results=none, complete=true, taken=[]) -%}
   {#-
     Body of `flush_registry`: writes the registry rows of every virtual node that built successfully in ONE `_environments`
     MERGE and one INSERT each for `_releases` and `_intervals`, instead of DML per model post-hook.
@@ -351,43 +356,42 @@
     {%- do dbt_virtual.write_registry_rows(rows, env_name, release_id, var('_dbt_virtual_start', ''), var('_dbt_virtual_end', '')) -%}
   {%- endif -%}
 
-  {#- Promoted since the build started, or a run without the check of `stop_if_promoted` (`dbt build` by hand). -#}
   {%- set built = [] -%}
-  {%- for r in results if (r.status | string | lower).split('.')[-1] == 'success' -%}
-    {%- do built.append(dbt_virtual.node_attr(r.node, 'name', '')) -%}
+  {%- set failed = [] -%}
+  {%- for r in results -%}
+    {%- set status = (r.status | string | lower).split('.')[-1] -%}
+    {%- if status == 'success' -%}
+      {%- do built.append(dbt_virtual.node_attr(r.node, 'name', '')) -%}
+    {#- `partial success`: a microbatch model with failed batches. -#}
+    {%- elif status in ['error', 'fail', 'partial success', 'partialsuccess'] -%}
+      {%- do failed.append(r) -%}
+    {%- endif -%}
   {%- endfor -%}
-  {%- set changed = dbt_virtual.promoted_with_other_version(release_id, built) -%}
+  {%- set names = dbt_virtual.failed_objects(failed, results) if failed else [] -%}
+  {#- Promoted since the build started, or a run without the check of `stop_if_promoted` (`dbt build` by hand). `taken`:
+      a newer run has the table, but the post-hook of this one can have written the row. -#}
+  {%- set changed = dbt_virtual.not_in_promoted_release(release_id, built + names + taken) -%}
   {%- do dbt_virtual.this_run().update({'left_promoted_release': changed}) -%}
+  {%- do dbt_virtual.leave_promoted_release(release_id, env_name, changed) -%}
 
   {%- if var('_dbt_virtual_snapshot', false) and release_id != '' -%}
-    {%- set failed = [] -%}
-    {%- for r in results -%}
-      {%- set status = (r.status | string | lower) -%}
-      {#- `partial success`: a microbatch model with failed batches. -#}
-      {%- if status.split('.')[-1] in ['error', 'fail', 'partial success', 'partialsuccess'] -%}
-        {%- do failed.append(r) -%}
-      {%- endif -%}
-    {%- endfor -%}
     {%- if (failed | length) > 0 or not complete -%}
-      {%- set names = dbt_virtual.failed_objects(failed, results) -%}
-      {%- do dbt_virtual.unseal_release(release_id, env_name, names) -%}
+      {#- What failed and left the release does not touch the versions that it was sealed with. -#}
+      {%- if not changed or (names + taken) | reject('in', changed) | list -%}
+        {%- do dbt_virtual.unseal_release(release_id, env_name, names) -%}
+      {%- endif -%}
       {%- do dbt_virtual.clear_failed(dbt_virtual.built_and_tested(results) | reject('in', names) | list, env_name) -%}
       {#- For `dbt retry`, which starts from this run's vars and may run only the test that failed. -#}
       {%- if var('_dbt_virtual_failed', none) is not none -%}
         {%- do var('_dbt_virtual_failed').extend(names) -%}
       {%- endif -%}
-      {{ log("dbt-virtual: " ~ (((failed | length) ~ " node(s) failed") if failed else "a newer run took over a table") ~ "; release " ~ release_id ~ " is not completed, and stays unsealed until a build of it succeeds.", info=True) }}
+      {{ log("dbt-virtual: " ~ (((failed | length) ~ " node(s) failed") if failed else "a newer run took over a table") ~ "; release " ~ release_id ~ (" was promoted, and does not take what this run changed." if changed else " is not completed, and stays unsealed until a build of it succeeds."), info=True) }}
     {%- elif not changed -%}
       {#- What an earlier run failed is in the list: this one retried all of it. -#}
-      {%- set passed = (var('_dbt_virtual_failed', none) or []) | list -%}
-      {%- for r in results if (r.status | string | lower).split('.')[-1] == 'success' -%}
-        {%- do passed.append(dbt_virtual.node_attr(r.node, 'name', '')) -%}
-      {%- endfor -%}
-      {%- do dbt_virtual.clear_failed(passed, env_name) -%}
+      {%- do dbt_virtual.clear_failed(((var('_dbt_virtual_failed', none) or []) | list) + built, env_name) -%}
       {{ return(dbt_virtual.virtual_snapshot_release(env=env_name, release_id=release_id, models_json=dbt_virtual.snapshot_models_map())) }}
     {%- endif -%}
   {%- endif -%}
-  {%- do dbt_virtual.leave_promoted_release(release_id, env_name, changed) -%}
   {{ return([]) }}
 {%- endmacro %}
 

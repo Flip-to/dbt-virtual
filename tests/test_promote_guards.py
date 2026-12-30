@@ -349,7 +349,8 @@ def test_snapshot_release_drops_the_partial_row_of_an_object_built_again() -> No
     assert len(superseded) == 1 and "model_name IN ('recent')" in superseded[0]
 
 
-def test_snapshot_release_keeps_one_version_of_each_object() -> None:
+@pytest.mark.parametrize("promoted", [False, True])
+def test_snapshot_release_keeps_one_version_of_each_object(promoted: bool) -> None:
     harness = _harness()
 
     def row(name: str, fp: str, env: str = "staging", status: str = "candidate", quality: str = "full") -> tuple:
@@ -371,6 +372,8 @@ def test_snapshot_release_keeps_one_version_of_each_object() -> None:
         "cut": ("fp2", "fp2", [row("cut", "fp1", quality="partial"), row("cut", "fp2", quality="partial"), row("cut", "fp2")]),
         "v": ("fp2", "fp2", [row("v", "fp1"), row("v", "fp2")]),
     }
+    if not promoted:
+        del cases["promoted"], cases["promoted_only"]
     pointers = [(n, "view" if n == "v" else "model", ptr, f"analytics_physical.{n}__{ptr}", None, "full") for n, (_, ptr, _) in cases.items()]
     harness.query_responses.extend([FakeResult([r for *_, rows in cases.values() for r in rows]), FakeResult(pointers)])
     models = {name: {"materialized": "table", "fingerprint": fp} for name, (fp, *_) in cases.items()}
@@ -379,14 +382,16 @@ def test_snapshot_release_keeps_one_version_of_each_object() -> None:
     moved = [q for q in harness.executed_queries if "ELSE 'expired' END, release_id = 'r1:superseded'" in q and "status = 'expired'" not in q]
     assert len(moved) == 1 and "release_id = 'r1' AND source_environment = 'staging' AND status IN ('candidate', 'failed')" in moved[0]
     assert re.findall(r"model_name = '(\w+)' AND fingerprint = '(\w+)'", moved[0]) == [
-        ("changed", "fp1"), ("reverted", "failed"), ("reused", "failed"), ("promoted_only", "failed"), ("not_selected", "fp0"), ("cut", "fp1"), ("v", "fp1")
+        ("changed", "fp1"), ("reverted", "failed"), ("reused", "failed"), *([("promoted_only", "failed")] if promoted else []),
+        ("not_selected", "fp0"), ("cut", "fp1"), ("v", "fp1"),
     ]  # fmt: skip
     # Before the partial rows are deleted: that `DELETE` does not look at the version.
     partial = next(q for q in harness.executed_queries if q.startswith("DELETE") and "build_quality = 'partial'" in q)
     assert "model_name IN ('cut')" in partial
     assert harness.executed_queries.index(moved[0]) < harness.executed_queries.index(partial)
     inserted = [q for q in harness.executed_queries if q.startswith("INSERT INTO")]
-    assert len(inserted) == 1 and re.findall(r"NULL, '(\w+)', 'model', 2, '(\w+)'", inserted[0]) == [("reused", "fp1")]
+    # A promoted release gets no new row: a rollback to it would deploy it.
+    assert [re.findall(r"NULL, '(\w+)', 'model', 2, '(\w+)'", q) for q in inserted] == ([] if promoted else [[("reused", "fp1")]])
 
 
 def test_snapshot_release_does_not_seal_a_version_that_failed() -> None:

@@ -158,25 +158,30 @@ def test_a_build_does_not_change_the_versions_of_a_promoted_release(hook: str) -
         harness.call_macro(hook)
         return [q for q in harness.executed_queries if "'rolled_back'" in q]
 
-    for selected in (None, ["a", "b"]):
-        with pytest.raises(RuntimeError, match="release r1 was already promoted with another version of a,"):
+    # `a` has another version, and the release does not have `c`.
+    for selected, missing in ((None, "a, c"), (["a", "b"], "a"), (["b", "c"], "c")):
+        with pytest.raises(RuntimeError, match=rf"release r1 was already promoted, without the current version of {missing}\."):
             start(selected)
-    assert len(start(["b", "c"])) == 1  # the same version, and a model the release does not have
+    assert len(start(["b"])) == 1
     assert start(None, release="") == start(None, snapshot=False) == []
 
 
 @pytest.mark.parametrize("mode", ["batch", "per_model"])
-@pytest.mark.parametrize("failed", [False, True])
-def test_a_release_promoted_during_the_build_keeps_its_versions(mode: str, failed: bool) -> None:
-    harness = _harness(cfg={"registry_write_mode": mode}, _dbt_virtual_snapshot=True, _dbt_virtual_fps={"a": "a2", "b": "b1"})
+@pytest.mark.parametrize("failed", [None, "c", "b"])
+def test_a_release_promoted_during_the_build_keeps_its_versions(mode: str, failed: str | None) -> None:
+    fps = {"a": "a2", "b": "b1", "c": "c1"}
+    harness = _harness(cfg={"registry_write_mode": mode}, _dbt_virtual_snapshot=True, _dbt_virtual_fps=fps)
     _promoted(harness, [("a", "a1"), ("b", "b1")])
-    results = [_model("a", "a2"), _model("b", "b1")] + ([_model("c", "c1", status="error")] if failed else [])
-    with pytest.raises(RuntimeError, match="release r1 is promoted with another version of a,"):
+    results = [_model(name, fp, **({"status": "error"} if name == failed else {})) for name, fp in fps.items()]
+    with pytest.raises(RuntimeError, match=r"release r1 is promoted, without the current version of a, c\."):
         harness.call_macro("flush_registry", results)
     queries = harness.executed_queries
-    moved = [q for q in queries if "status IN ('candidate', 'failed') AND ((model_name = 'a' AND fingerprint = 'a2'))" in q]
+    left = "status IN ('candidate', 'failed') AND ((model_name = 'a' AND fingerprint = 'a2') OR (model_name = 'c' AND fingerprint = 'c1'))"
+    moved = [q for q in queries if left in q]
     assert len(moved) == 1 and "release_id = 'r1:superseded'" in moved[0]
     assert not any("SET sealed_at = CURRENT" in q for q in queries)
+    # The failure of a version that left the release does not touch what it was sealed with.
+    assert any("SET sealed_at = NULL" in q for q in queries) == (failed == "b")
 
 
 def test_a_failed_build_marks_the_versions_that_failed() -> None:

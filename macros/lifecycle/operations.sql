@@ -1735,7 +1735,7 @@
 {%- endmacro %}
 
 
-{% macro virtual_snapshot_release(env='staging', release_id='', models_json='{}', location=none) -%}
+{% macro virtual_snapshot_release(env='staging', release_id='', models_json='{}', location=none, promoted=none) -%}
   {#-
     Completes `release_id` so it describes the whole environment, not only what this build ran.
     Hooks register a release row only for models dbt built; REUSE tables, unchanged routines and
@@ -1743,7 +1743,8 @@
 
     For every current virtual node in `models_json` (`{name: {"materialized": ...}}`) that has no
     row in the release yet, copies the environment's active pointer (and, for routines, the latest
-    recorded DDL template for that fingerprint) into `_releases`.
+    recorded DDL template for that fingerprint) into `_releases`. A `promoted` release gets no new object: a rollback
+    to it would deploy it.
 
     Then seals it, unless it holds a version marked as failed (`unseal_release`, `clear_failed`). Returns the names
     that kept it from being sealed.
@@ -1753,8 +1754,9 @@
   {%- endif -%}
   {%- if location is none and dbt_virtual.is_multi_location() -%}
     {%- set blocked = [] -%}
+    {%- set promoted = (dbt_virtual.promoted_versions(release_id) | length) > 0 -%}
     {%- for loc in dbt_virtual.physical_locations() -%}
-      {%- do blocked.extend(dbt_virtual.virtual_snapshot_release(env=env, release_id=release_id, models_json=models_json, location=loc)) -%}
+      {%- do blocked.extend(dbt_virtual.virtual_snapshot_release(env=env, release_id=release_id, models_json=models_json, location=loc, promoted=promoted)) -%}
     {%- endfor -%}
     {#- After the loop: a location with nothing that failed sealed its own rows. -#}
     {%- if blocked -%}
@@ -1772,6 +1774,9 @@
   {%- set own_rows = {} -%}
   {%- set rel_rows = run_query("SELECT model_name, build_quality, fingerprint, source_environment, status FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND status != 'expired' ORDER BY created_at ASC") -%}
   {%- if rel_rows -%}
+    {%- if promoted is none -%}
+      {%- set promoted = rel_rows.rows | map(attribute=4) | select('in', ['promoted', 'rolled_back']) | list | length > 0 -%}
+    {%- endif -%}
     {%- for row in rel_rows.rows -%}
       {%- if dbt_virtual.row_value(row, 3) == env -%}
         {%- do own_rows.setdefault(row[0], []).append(row) -%}
@@ -1880,7 +1885,7 @@
   {%- for model_name, info in models_map.items() | sort -%}
     {%- set mat = (info or {}).get('materialized', '') if info is mapping else '' -%}
     {%- set ptr = env_ptrs.get(model_name) -%}
-    {%- if not dbt_virtual.node_in_location(dbt_virtual.virtual_node_by_name(model_name), location) or model_name in qualities or mat not in ['table', 'incremental', 'view', 'table_function', 'function', 'virtual_function', 'procedure'] -%}
+    {%- if not dbt_virtual.node_in_location(dbt_virtual.virtual_node_by_name(model_name), location) or model_name in qualities or promoted or mat not in dbt_virtual.release_materializations() -%}
     {%- elif ptr is none -%}
       {{ log("dbt-virtual snapshot-release [" ~ release_id ~ "]: " ~ model_name ~ " has no pointer in env=" ~ env ~ "; it is not part of the release.", info=True) }}
     {%- else -%}
