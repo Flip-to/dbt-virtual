@@ -380,12 +380,18 @@ def test_a_release_is_complete_and_sealed_in_both_registry_modes(make_project_in
 
 def test_a_release_built_again_holds_one_version_and_a_failed_rebuild_unseals_it(make_project_in_mode) -> None:
     model = "{{{{ config(materialized='table') }}}}\nselect '{0}' as v\n"
-    proj = make_project_in_mode({"a": model.format("a1"), "b": model.format("b")})
+    view = "{{{{ config(materialized='view') }}}}\nselect {0} as v\n"
+    proj = make_project_in_mode({"a": model.format("a1"), "b": model.format("b"), "v": view.format(1)})
     assert proj.cli("build", "--env", "staging", "--release", "r1") == 0
-    proj.write_models({"a": model.format("a2"), "b": model.format("b")})
+    proj.operation("virtual_init_env", {"env": "pr_1", "from_env": "staging"})
+    proj.write_models({"a": model.format("a2"), "v": view.format(2)})
     assert proj.cli("build", "--env", "staging", "--release", "r1") == 0
-    versions = proj.query("SELECT model_name, count(DISTINCT fingerprint) FROM analytics_physical._releases GROUP BY 1 ORDER BY 1")
-    assert versions == [("a", 1), ("b", 1)]
+    versions = proj.query("SELECT model_name, count(DISTINCT fingerprint) FROM analytics_physical._releases WHERE release_id = 'r1' GROUP BY 1 ORDER BY 1")
+    assert versions == [("a", 1), ("b", 1), ("v", 1)]
+    # `pr_1` still has the first version of the view: a release of it finds the DDL.
+    proj.operation("virtual_snapshot_release", {"env": "pr_1", "release_id": "p1", "models_json": json.dumps({"v": {"materialized": "view"}})})
+    ddl = proj.query("SELECT routine_ddl_template FROM analytics_physical._releases WHERE release_id = 'p1'")
+    assert len(ddl) == 1 and "select 1 as v" in ddl[0][0]
 
     (proj.dir / "tests").mkdir(exist_ok=True)
     (proj.dir / "tests" / "a_is_empty.sql").write_text("select * from {{ ref('a') }}", encoding="utf-8")

@@ -347,7 +347,7 @@
     {%- endfor -%}
     {%- if (failed | length) > 0 or not complete -%}
       {%- do dbt_virtual.unseal_release(release_id, env_name) -%}
-      {{ log("dbt-virtual: " ~ (failed | length) ~ " node(s) failed; release " ~ release_id ~ " is not completed.", info=True) }}
+      {{ log("dbt-virtual: " ~ (((failed | length) ~ " node(s) failed") if failed else "a newer run took over a table") ~ "; release " ~ release_id ~ " is not completed, and stays unsealed until a build of it succeeds.", info=True) }}
     {%- else -%}
       {%- do dbt_virtual.virtual_snapshot_release(env=env_name, release_id=release_id, models_json=dbt_virtual.snapshot_models_map()) -%}
     {%- endif -%}

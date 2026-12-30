@@ -1789,15 +1789,23 @@
   {#- A release built again can hold several versions of an object, and all of them would be promoted. The one this
       build planned stays, or comes from the pointer when a reused object has no row: the newest row can be of a
       build that failed. Rows of a promoted release are kept: they are what a rollback to it restores. -#}
-  {%- set superseded = {} -%}
+  {%- set superseded = {'model': [], 'other': []} -%}
   {%- for name, rows in own_rows.items() -%}
     {%- set ptr_fp = env_ptrs.get(name, {}).get('fingerprint') -%}
-    {%- set planned = (models_map.get(name) or {}).get('fingerprint') or ptr_fp -%}
-    {%- set kept = rows | selectattr(2, 'equalto', planned) | list -%}
-    {%- set settled = rows | rejectattr(4, 'equalto', 'candidate') | list -%}
-    {%- if (kept | length) > 0 or (planned == ptr_fp and (settled | length) == 0) -%}
-      {%- for row in rows if row[2] != planned and row[4] == 'candidate' -%}
-        {%- do superseded.update({(name, row[2]): row[5]}) -%}
+    {%- set current = (models_map.get(name) or {}).get('fingerprint') or ptr_fp -%}
+    {%- set recorded = rows | map(attribute=2) | list -%}
+    {#- Changed code that this build did not select: the environment still has the version before it. -#}
+    {%- if current not in recorded and ptr_fp in recorded -%}
+      {%- set current = ptr_fp -%}
+    {%- endif -%}
+    {%- if current in recorded or current == ptr_fp -%}
+      {%- set kept = [] -%}
+      {%- for row in rows -%}
+        {%- if row[2] == current or (row[4] != 'candidate' and current not in recorded) -%}
+          {%- do kept.append(row) -%}
+        {%- elif row[4] == 'candidate' -%}
+          {%- do superseded['model' if row[5] == 'model' else 'other'].append("(model_name = '" ~ name ~ "' AND fingerprint = '" ~ row[2] ~ "')") -%}
+        {%- endif -%}
       {%- endfor -%}
     {%- else -%}
       {%- set kept = rows -%}
@@ -1877,23 +1885,18 @@
     {{ exceptions.raise_compiler_error("dbt-virtual snapshot-release [" ~ release_id ~ "]: only a partial build recorded the DDL of " ~ (no_ddl | join(', ')) ~ ", which can hold its window. Run `dbt-virtual build --env " ~ env ~ " --release " ~ release_id ~ " --select " ~ (no_ddl | join(' ')) ~ "` without a window and without `--state-file`.") }}
   {%- endif -%}
 
-  {#- Deleted only now, because their DDL templates were read above. A view or routine version that another environment
-      still points at stays: its row can hold the only copy of the DDL. -#}
-  {%- if superseded.values() | reject('equalto', 'model') | list | length > 0 -%}
-    {%- set in_use = run_query("SELECT model_name, fingerprint FROM " ~ dbt_virtual.registry_relation(phys_schema, '_environments') ~ " WHERE environment != '" ~ env ~ "' AND resource_type != 'model'") -%}
-    {%- for row in (in_use.rows if in_use else []) -%}
-      {%- do superseded.pop((row[0], row[1]), none) -%}
+  {#- Only now, because the DDL templates were read above. The row of a view or routine leaves the release but stays in
+      the table: it can hold the only copy of the DDL of a version that some environment still points at. -#}
+  {%- for kind, change in {
+    'model': 'DELETE FROM ' ~ releases_rel,
+    'other': 'UPDATE ' ~ releases_rel ~ " SET status = 'expired', release_id = '" ~ release_id ~ ":superseded'"
+  }.items() -%}
+    {%- for conditions in superseded[kind] | unique | batch(200) -%}
+      {%- do dbt_virtual.exec_sql_statement(
+        change ~ " WHERE release_id = '" ~ release_id ~ "' AND source_environment = '" ~ env
+        ~ "' AND status = 'candidate' AND (" ~ (conditions | join(' OR ')) ~ ")"
+      ) -%}
     {%- endfor -%}
-  {%- endif -%}
-  {%- for versions in superseded | list | batch(200) -%}
-    {%- set conditions = [] -%}
-    {%- for name, fp in versions -%}
-      {%- do conditions.append("(model_name = '" ~ name ~ "' AND fingerprint = '" ~ fp ~ "')") -%}
-    {%- endfor -%}
-    {%- do dbt_virtual.exec_sql_statement(
-      "DELETE FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND source_environment = '" ~ env
-      ~ "' AND status = 'candidate' AND (" ~ (conditions | join(' OR ')) ~ ")"
-    ) -%}
   {%- endfor -%}
   {#- Rows `drop-env` expired: this build reopened the environment under the same release. Deleted only now, too. -#}
   {%- do dbt_virtual.exec_sql_statement(

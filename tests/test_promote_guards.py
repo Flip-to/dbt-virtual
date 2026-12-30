@@ -349,38 +349,43 @@ def test_snapshot_release_drops_the_partial_row_of_an_object_built_again() -> No
     assert len(superseded) == 1 and "model_name IN ('recent')" in superseded[0]
 
 
-def test_snapshot_release_keeps_the_planned_version_of_each_object() -> None:
-    """Rows: model, quality, fingerprint, source environment, status, type."""
+def test_snapshot_release_keeps_one_version_of_each_object() -> None:
     harness = _harness()
 
     def row(name: str, fp: str, env: str = "staging", status: str = "candidate", rtype: str = "model") -> tuple:
         return (name, "full", fp, env, status, rtype)
 
-    rows = [
-        row("changed", "fp1"), row("changed", "fp2"),
-        row("reverted", "fp1"), row("reverted", "failed"),
-        row("reused", "failed"),  # its row at fp1 was replaced by a failed build, the pointer is back at fp1
-        row("other_env", "fp1", env="pr_1"), row("other_env", "fp2"),
-        row("promoted", "fp1", status="promoted"), row("promoted", "fp2"),
-        row("promoted_only", "fp1", status="promoted"),
-        row("moved_on", "fp1"),  # another release moved the pointer while this one was built
-        row("v", "fp1", rtype="view"), row("v", "fp2", rtype="view"),
-        row("v_in_use", "fp1", rtype="view"), row("v_in_use", "fp2", rtype="view"),
-    ]  # fmt: skip
-    planned = {name: "fp2" for name in ("changed", "other_env", "promoted", "promoted_only", "v", "v_in_use")}
-    planned |= {"reverted": "fp1", "reused": "fp1", "moved_on": "fp1"}
-    pointers = [
-        (name, "view" if name[0] == "v" else "model", "fp9" if name == "moved_on" else fp, f"analytics_physical.{name}__{fp}", None, "full")
-        for name, fp in planned.items()
-    ]
-    no_rows = FakeResult([])
-    harness.query_responses.extend([FakeResult(rows), FakeResult(pointers), no_rows, no_rows, FakeResult([("v_in_use", "fp1")])])
-    models = {name: {"materialized": "table", "fingerprint": fp} for name, fp in planned.items()}
+    # {name: (planned fingerprint, the pointer's, rows of the release)}
+    cases = {
+        "changed": ("fp2", "fp2", [row("changed", "fp1"), row("changed", "fp2")]),
+        "reverted": ("fp1", "fp1", [row("reverted", "fp1"), row("reverted", "failed")]),
+        # Its row at fp1 was replaced by a failed build, the pointer is back at fp1.
+        "reused": ("fp1", "fp1", [row("reused", "failed")]),
+        "other_env": ("fp2", "fp2", [row("other_env", "fp1", env="pr_1"), row("other_env", "fp2")]),
+        "promoted": ("fp2", "fp2", [row("promoted", "fp1", status="promoted"), row("promoted", "fp2")]),
+        "promoted_only": ("fp3", "fp3", [row("promoted_only", "fp1", status="promoted"), row("promoted_only", "failed")]),
+        # Another release moved the pointer while this one was built.
+        "moved_on": ("fp1", "fp9", [row("moved_on", "fp1")]),
+        "moved_far": ("fp2", "fp9", [row("moved_far", "fp1")]),
+        "not_selected": ("fp2", "fp1", [row("not_selected", "fp0"), row("not_selected", "fp1")]),
+        "v": ("fp2", "fp2", [row("v", "fp1", rtype="view"), row("v", "fp2", rtype="view")]),
+    }
+    pointers = [(n, "view" if n == "v" else "model", ptr, f"analytics_physical.{n}__{ptr}", None, "full") for n, (_, ptr, _) in cases.items()]
+    harness.query_responses.extend([FakeResult([r for *_, rows in cases.values() for r in rows]), FakeResult(pointers)])
+    models = {name: {"materialized": "table", "fingerprint": fp} for name, (fp, *_) in cases.items()}
     harness.call_macro("virtual_snapshot_release", env="staging", release_id="r1", models_json=json.dumps(models))
-    deletes = [q for q in harness.executed_queries if q.startswith("DELETE") and "AND fingerprint = " in q]
-    assert len(deletes) == 1 and "source_environment = 'staging' AND status = 'candidate'" in deletes[0]
-    gone = re.findall(r"model_name = '(\w+)' AND fingerprint = '(\w+)'", deletes[0])
-    assert gone == [("changed", "fp1"), ("reverted", "failed"), ("reused", "failed"), ("v", "fp1")]
+
+    def versions(prefix: str) -> list[tuple[str, str]]:
+        found = [q for q in harness.executed_queries if q.startswith(prefix) and "AND fingerprint = " in q]
+        assert len(found) == 1 and "release_id = 'r1' AND source_environment = 'staging' AND status = 'candidate'" in found[0]
+        return re.findall(r"model_name = '(\w+)' AND fingerprint = '(\w+)'", found[0])
+
+    assert versions("DELETE") == [
+        ("changed", "fp1"), ("reverted", "failed"), ("reused", "failed"), ("promoted_only", "failed"), ("not_selected", "fp0")
+    ]  # fmt: skip
+    # The DDL of a view stays readable, outside the release.
+    assert versions("UPDATE") == [("v", "fp1")]
+    assert any("SET status = 'expired', release_id = 'r1:superseded'" in q for q in harness.executed_queries)
     inserted = [q for q in harness.executed_queries if q.startswith("INSERT INTO")]
     assert len(inserted) == 1 and re.findall(r"NULL, '(\w+)', 'model', 2, '(\w+)'", inserted[0]) == [("reused", "fp1")]
 
