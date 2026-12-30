@@ -400,11 +400,44 @@ def test_a_release_built_again_holds_one_version_and_a_failed_rebuild_unseals_it
     refused = proj.operation("virtual_promote", {"from_env": "staging", "to_env": "prod", "release_id": "r1"}, expect_ok=False)
     assert "release r1 is not sealed" in refused.stdout
 
+    # A build that does not run `a` again seals no release with the version that failed.
+    state = proj.dir / "state.json"
+    assert proj.cli("status", "--env", "staging", "--output", str(state)) == 0
+    assert proj.cli("build", "--env", "staging", "--release", "r1", "--select", "b") != 0
+    assert proj.cli("build", "--env", "staging", "--release", "r2", "--state-file", str(state)) != 0
+    sealed = "SELECT DISTINCT release_id FROM analytics_physical._releases WHERE sealed_at IS NOT NULL AND release_id IN ('r1', 'r2')"
+    assert proj.query(sealed) == []
+
     # The code goes back to the version that passed. It is reused, so the newest row of `a` is the failed one.
     (proj.dir / "tests" / "a_is_empty.sql").unlink()
     proj.write_models({"a": model.format("a2"), "b": model.format("b")})
-    state = proj.dir / "state.json"
     assert proj.cli("status", "--env", "staging", "--output", str(state)) == 0
     assert proj.cli("build", "--env", "staging", "--release", "r1", "--state-file", str(state)) == 0
     proj.operation("virtual_promote", {"from_env": "staging", "to_env": "prod", "release_id": "r1"})
     assert proj.query("SELECT v FROM analytics.a") == [("a2",)]
+
+
+def test_what_failed_is_sealed_once_it_passes(make_project_in_mode) -> None:
+    model = "{{{{ config(materialized='table') }}}}\nselect '{0}' as v\n"
+    proj = make_project_in_mode({"a": model.format("a"), "b": model.format("b")})
+    (proj.dir / "tests").mkdir(exist_ok=True)
+    test = proj.dir / "tests" / "a_is_empty.sql"
+
+    def sealed(release: str) -> bool:
+        return proj.query(f"SELECT count(*) > 0 FROM analytics_physical._releases WHERE release_id = '{release}' AND sealed_at IS NOT NULL") == [(True,)]
+
+    # `dbt retry` runs only the test.
+    test.write_text("select * from {{ ref('a') }}", encoding="utf-8")
+    assert proj.cli("build", "--env", "staging", "--release", "r1") != 0
+    test.write_text("select * from {{ ref('a') }} where false", encoding="utf-8")
+    proj.dbt("retry", "--target", "staging")
+    assert sealed("r1")
+
+    # A build of the same code.
+    test.write_text("select * from {{ ref('a') }}", encoding="utf-8")
+    assert proj.cli("build", "--env", "staging", "--release", "r2") != 0
+    assert not sealed("r2")
+    test.write_text("select * from {{ ref('a') }} where false", encoding="utf-8")
+    assert proj.cli("build", "--env", "staging", "--release", "r2", "--select", "a") == 0
+    assert sealed("r2")
+    assert proj.query("SELECT count(*) FROM analytics_physical._releases WHERE status = 'failed'") == [(0,)]

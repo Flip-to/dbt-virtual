@@ -319,8 +319,15 @@
 {%- endmacro %}
 
 
-{% macro unseal_release(release_id, env) -%}
-  {#- A failed rebuild of a sealed release: the seal of the earlier build does not cover what this one changed. -#}
+{% macro unseal_release(release_id, env, failed=[]) -%}
+  {#- After a failed build: the seal of an earlier build does not cover what this one changed. The version of each
+      object in `failed` gets the status `failed`: `virtual_snapshot_release` seals no release with it until a build
+      runs it successfully. -#}
+  {%- set fps = dbt_virtual.get_precomputed_fps() -%}
+  {%- set conditions = [] -%}
+  {%- for name in failed if fps.get(name) -%}
+    {%- do conditions.append("(model_name = '" ~ name ~ "' AND fingerprint = '" ~ fps[name] ~ "')") -%}
+  {%- endfor -%}
   {%- for location in dbt_virtual.physical_locations() -%}
     {%- do dbt_virtual.ensure_registry(location) -%}
     {%- do dbt_virtual.exec_sql_statement(
@@ -328,7 +335,25 @@
       ~ " SET sealed_at = NULL WHERE release_id = " ~ dbt_virtual.sql_string_literal(release_id)
       ~ " AND source_environment = " ~ dbt_virtual.sql_string_literal(env) ~ " AND sealed_at IS NOT NULL"
     ) -%}
+    {%- for versions in conditions | batch(200) -%}
+      {%- do dbt_virtual.exec_sql_statement(
+        "UPDATE " ~ dbt_virtual.registry_relation(dbt_virtual.physical_schema_for(location), '_releases')
+        ~ " SET status = 'failed' WHERE release_id = " ~ dbt_virtual.sql_string_literal(release_id)
+        ~ " AND source_environment = " ~ dbt_virtual.sql_string_literal(env)
+        ~ " AND status = 'candidate' AND (" ~ (versions | join(' OR ')) ~ ")"
+      ) -%}
+    {%- endfor -%}
   {%- endfor -%}
+{%- endmacro %}
+
+
+{% macro stop_unsealed(blocked, env, release_id) -%}
+  {#- Fails the build of a release that `virtual_snapshot_release` did not seal. -#}
+  {%- if blocked -%}
+    {{ exceptions.raise_compiler_error(
+      "dbt-virtual: release " ~ release_id ~ " is not sealed. The last build of " ~ (blocked | join(', ')) ~ " failed, and this one did not run it again. Run `dbt-virtual build --env "
+      ~ env ~ " --release " ~ release_id ~ " --select " ~ (blocked | join(' ')) ~ "` without `--state-file`.") }}
+  {%- endif -%}
 {%- endmacro %}
 
 
