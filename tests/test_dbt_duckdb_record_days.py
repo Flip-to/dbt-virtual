@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
+import duckdb
 import pytest
 
 from tests.test_dbt_duckdb_regressions import PROJECT_YML, Project
@@ -19,9 +20,9 @@ CONFIG = (
     "    meta={'dbt_virtual': {'interval': {'column': 'day', 'start': '2026-01-01'%s}}}) }}\n"
 )
 DAYS = (
-    "select cast(range as date) as day from range(date '2026-01-01', date '2026-01-11', interval 1 day)\n"
-    "where range >= cast('{{ var('from_day', '2026-01-01') }}' as date)\n"
-    "  and range < cast('{{ var('to_day', '2026-01-11') }}' as date)\n"
+    "select cast(range as date) as day from range(date '2026-01-01', current_date + 1, interval 1 day)\n"
+    "where range >= cast('{{ var('from_day', none) or '2026-01-01' }}' as date)\n"
+    "  and range < cast('{{ var('to_day', none) or '9999-01-01' }}' as date)\n"
 )
 PARENT = CONFIG % "" + DAYS
 CHILD = CONFIG % ", 'lookback': 2" + "select * from {{ ref('parent') }}\n" + DAYS.split("\n", 1)[1].replace("where range", "where day").replace("and range", "and day")
@@ -81,11 +82,34 @@ def test_a_child_records_only_days_its_parent_held_with_the_lookback(project) ->
     assert _days(p, "child") == [("06", "08", "built")]
 
 
+def test_a_changed_child_of_a_reused_parent_records_its_days(project) -> None:
+    p = project({"parent": PARENT, "child": CHILD})
+    _run(p, p.fingerprints("prod"), env="prod")
+    today = datetime.now(timezone.utc).strftime("%d")
+    p.write_models({"parent": PARENT, "child": CHILD + "  and true\n"})
+    fps = p.fingerprints("staging")
+    # The first build of the environment: its pointer to the parent is written in this run's on-run-start.
+    _run(p, fps, "03", "05", "staging", "--select", "child",
+         _dbt_virtual_reuse={"parent": fps["parent"]}, _dbt_virtual_seeded=[])
+    assert _days(p, "child") == [("01", "03", "inherited"), ("03", "05", "built"), ("05", today, "inherited")]
+
+
+def test_a_clone_of_an_untracked_table_inherits_as_far_as_its_rows_go(project) -> None:
+    p = project({"parent": PARENT})
+    _run(p, p.fingerprints("prod"), "01", "09", env="prod")
+    with duckdb.connect(p.db_path) as con:
+        con.execute("delete from analytics_physical._intervals")
+        con.execute("update analytics_physical._environments set build_quality = 'full'")
+    p.write_models({"parent": PARENT + "  and true\n"})
+    _run(p, p.fingerprints("staging"), "05", "06")
+    assert _days(p, "parent") == [("01", "05", "inherited"), ("05", "06", "built"), ("06", "08", "inherited")]
+
+
 def test_empty_removes_the_days_it_writes_and_a_failed_run_records_none(project) -> None:
     p = project({"parent": PARENT})
     fps = p.fingerprints("staging")
     _run(p, fps, "01", "06")
-    _run(p, fps, "02", "03", _dbt_virtual_partial=True)
+    _run(p, fps, "02", "03", "staging", "--empty")
     assert _days(p, "parent") == [("01", "02", "built"), ("03", "06", "built")]
     p.write_models({"parent": PARENT + "  and error('boom') is null\n"})
     with pytest.raises(AssertionError):

@@ -447,10 +447,16 @@
   {#- The days of the tracked tables `env` points at, by model. -#}
   {%- set intervals = {} -%}
   {%- if tables and dbt_virtual.interval_var_names() is not none and dbt_virtual.registry_has_days(phys_schema) -%}
-    {%- for identifier, rows in dbt_virtual.interval_rows(phys_schema, tables.keys() | list).items() -%}
+    {%- set recorded = dbt_virtual.interval_rows(phys_schema, tables.keys() | list) -%}
+    {%- set relations = [] -%}
+    {%- for identifier in recorded -%}
+      {%- do relations.append(api.Relation.create(database=dbt_virtual.active_database(), schema=phys_schema, identifier=identifier.split('.')[-1], type='table')) -%}
+    {%- endfor -%}
+    {%- set times = dbt_virtual.table_times(relations) -%}
+    {%- for identifier, rows in recorded.items() -%}
       {%- if dbt_virtual.is_tracked(rows) -%}
         {%- set days = [] -%}
-        {%- for row in rows if row['origin'] in ['built', 'inherited'] -%}
+        {%- for row in dbt_virtual.held_days(rows, times.get(identifier, {}).get('created')) -%}
           {%- do days.append({'start': row['start'], 'end': row['end'], 'origin': row['origin']}) -%}
         {%- endfor -%}
         {%- do intervals.update({tables[identifier]: days}) -%}

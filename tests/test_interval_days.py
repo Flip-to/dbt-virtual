@@ -49,6 +49,8 @@ class Registry:
         self.days: list[tuple] = []  # physical_identifier, origin, start, end, recorded_at, created_at, run_id
         self.pointers = {n["name"]: "full" for n in nodes}
         self.created: dict[str, str] = {}
+        self.tables: dict[str, str] = {}  # the table a pointer names, when not the current version's
+        self.last_day: str | None = None
         h.query_executor = self._answer
         for n in nodes:
             h.existing_relations.add(("proj", "phys", n["alias"]))
@@ -62,7 +64,9 @@ class Registry:
         if "__TABLES__" in sql:
             return [(t, c, UTC) for t, c in self.created.items() if t in named], None
         if re.match(r"\s*SELECT model_name, physical_identifier, build_quality", sql):
-            return [(n, f"phys.{n}__fp", q) for n, q in self.pointers.items() if n in named], None
+            return [(n, self.tables.get(n, f"phys.{n}__fp"), q) for n, q in self.pointers.items() if n in named], None
+        if "AS last_day" in sql:
+            return [("phys.events__fp", self.last_day)], None
         return [], None
 
     def track(self, name: str, *ranges: tuple[str, str], at: str = "t1", created: str | None = None) -> None:
@@ -93,7 +97,7 @@ class Registry:
 
     def read_parents(self, *names: str) -> None:
         nodes = [self.h.graph["nodes"][f"model.p.{n}"] for n in names]
-        self.h.call_macro("this_run")["interval_parents"] = self.h.call_macro("interval_state", [], nodes)
+        self.h.call_macro("this_run")["interval_parents"] = self.h.call_macro("parents_as_read", nodes)
 
 
 @pytest.mark.parametrize("parents", [("far", "near"), ("near", "far")])
@@ -170,6 +174,21 @@ def test_rows_that_stay_are_never_deleted_and_each_registry_gets_two_statements(
     assert len(r.h.executed_queries) == before
 
 
+def test_a_killed_run_leaves_its_days_missing_and_the_next_one_clears_its_note() -> None:
+    r = Registry(_node("events"), from_day="2026-01-05", to_day="2026-01-07")
+    r.track("events", ("01", "03"))
+    r.days.append(("phys.events__fp", "pending", "2026-01-03", "2026-01-05", "t2", None, "killed"))
+    r.h.call_macro("prepare_intervals")
+    assert "origin = 'pending'" in r.dml("DELETE")[0]
+    assert r.written() == [("events", "pending", "05", "07")]
+
+
+def test_many_rows_are_inserted_in_chunks() -> None:
+    r = Registry(_node("events"))
+    r.h.call_macro("write_interval_rows", "phys", "", ["(1)"] * 4001)
+    assert [q.count("(1)") for q in r.dml("INSERT")] == [2000, 2000, 1]
+
+
 def test_recording_takes_the_same_statements_for_any_number_of_models() -> None:
     def queries(count: int) -> int:
         names = [f"m{i}" for i in range(count)]
@@ -179,7 +198,7 @@ def test_recording_takes_the_same_statements_for_any_number_of_models() -> None:
         assert r.record(*names) == [(n, "01", "11") for n in names]
         return len(r.h.executed_queries)
 
-    assert queries(1) + 1 == queries(2) == queries(6)  # a parent adds the read of the pointers
+    assert queries(1) + 2 == queries(2) == queries(6)  # parents add a read of their pointers and one of their days
 
 
 @pytest.mark.parametrize(
@@ -236,6 +255,50 @@ def test_days_of_a_parent_that_was_created_again_do_not_count() -> None:
     assert r.record("child") == []
 
 
+def test_a_parent_whose_pointer_names_another_version_records_nothing() -> None:
+    # With `--defer` or `ref_resolution: physical` the child can have read the compiled version instead.
+    r = Registry(_node("parent"), _node("child", "parent"))
+    r.track("parent", ("01", "06"))
+    r.track("child")
+    r.days += [("phys.parent__old", o, "2026-01-01", "2026-01-11", "t1", None, None) for o in ("tracked", "built")]
+    r.tables["parent"] = "phys.parent__old"
+    r.read_parents("parent")
+    assert r.record("child") == []
+    # Also when it moved to the compiled version during the run.
+    r.tables.clear()
+    assert r.record("child") == []
+
+
+def test_a_parent_that_was_partial_when_the_run_started_records_nothing() -> None:
+    r = Registry(_node("dim", interval=False), _node("child", "dim"))
+    r.track("child")
+    r.pointers["dim"] = "partial"
+    r.read_parents("dim")
+    r.pointers["dim"] = "full"
+    assert r.record("child") == []
+    r.read_parents("dim")
+    assert r.record("child") == [("child", "01", "11")]
+
+
+@pytest.mark.parametrize(
+    ("code", "refused"),
+    [("var('from_day', '2026-01-08')", True), ('var( "to_day" ,\n modules.datetime.date.today())', True),
+     ("var('from_day', none)", False), ("var('from_day', '')", False), ("var('from_day')", False), ("var('other', 1)", False)],
+)
+def test_a_window_var_with_a_default_in_the_model_is_refused_without_a_window(code, refused) -> None:
+    node = _node("events") | {"raw_code": "select * from t where day >= '{{ " + code + " }}'"}
+    r = Registry(node)
+    r.h.existing_relations.clear()
+    if refused:
+        with pytest.raises(RuntimeError, match="default of its own"):
+            r.h.call_macro("prepare_intervals")
+        assert r.dml("INSERT") == []
+    else:
+        r.h.call_macro("prepare_intervals")
+    r = Registry(node, from_day="2026-01-05", to_day="2026-01-07")
+    r.h.call_macro("prepare_intervals")
+
+
 def test_a_failed_model_and_a_partial_parent_record_nothing() -> None:
     r = Registry(_node("events"))
     r.track("events")
@@ -243,7 +306,7 @@ def test_a_failed_model_and_a_partial_parent_record_nothing() -> None:
     r = Registry(_node("dim", interval=False), _node("child", "dim"))
     r.track("child")
     r.pointers["dim"] = "partial"
-    assert r.record("child") == []
+    assert r.record("dim", "child") == []
 
 
 def _inherit(r: Registry, change=lambda: None, has_days: bool = True) -> list[tuple]:
@@ -252,7 +315,7 @@ def _inherit(r: Registry, change=lambda: None, has_days: bool = True) -> list[tu
     node = r.h.graph["nodes"]["model.p.events"]
     info = {"phys": {"registered": {}, "base_map": {"events": "phys.events__old"},
                      "base_loc": {"cross": False, "schema": "phys", "database": "proj"}}}
-    sources = r.h.call_macro("clone_source_days", [node], info, "prod")
+    sources = r.h.call_macro("clone_source_days", [node], info)
     change()
     r.h.call_macro("inherit_intervals", [[node, "events__old"]], sources)
     return [row[1:] for row in r.written() if row[1] != "tracked"]
@@ -270,19 +333,21 @@ def test_a_clone_inherits_only_days_no_run_wrote_while_it_was_made() -> None:
     assert _inherit(r, write) == [("inherited", "01", "05")]
 
 
-def test_a_clone_of_a_table_without_days_inherits_up_to_its_last_write() -> None:
+@pytest.mark.parametrize(
+    ("last_day", "modified", "end"),
+    [("2026-01-08", UTC, "08"),  # registered, promoted or cloned later: the rows say how far it goes
+     ("2026-03-01", UTC, "11"),  # rows of the future: only days that have ended
+     ("2026-01-08 05:00:00+00", UTC, "08"),
+     ("2026-01-08", "2026-01-05 00:00:00+00:00", "05"),
+     (None, UTC, None)],
+)
+def test_a_clone_of_a_table_without_days_inherits_up_to_the_last_day_it_has_rows_for(last_day, modified, end) -> None:
     r = Registry(_node("events"))
-    r.created = {"events__old": "1700", "events__fp": "1800"}
-    assert _inherit(r, has_days=False) == [("inherited", "01", "20")]
-    (insert,) = r.dml("INSERT")
-    assert "'1800'" in insert and f"CAST('{UTC}' AS TIMESTAMP)" in insert
-
-
-def test_where_the_warehouse_has_no_times_the_registry_says_when_a_source_was_written() -> None:
-    r = Registry(_node("events"), adapter_type="duckdb")
+    r.created, r.last_day = {"events__old": "1700", "events__fp": "1800"}, last_day
     answer = r.h.query_executor
-    r.h.query_executor = lambda sql: ([("phys.events__old", datetime(2026, 1, 9, 3))], None) if "MAX(updated_at)" in sql else answer(sql)
-    assert _inherit(r) == [("inherited", "01", "09")]
+    r.h.query_executor = lambda sql: ([(t, c, modified) for t, c in r.created.items()], None) if "__TABLES__" in sql else answer(sql)
+    assert _inherit(r, has_days=False) == ([("inherited", "01", end)] if end else [])
+    assert "'1800'" in r.dml("INSERT")[0] or not end
 
 
 def test_snowflake_reads_table_times_in_utc() -> None:
@@ -290,7 +355,8 @@ def test_snowflake_reads_table_times_in_utc() -> None:
     sql = r.h.call_macro("table_times_sql", "db", "phys", ["Events__fp"])
     assert "CONVERT_TIMEZONE('UTC', created)" in sql and "LOWER(table_name) IN ('events__fp')" in sql
     r.h.query_executor = lambda sql: ([("EVENTS__FP", "2026-01-01 00:00:00.000", None)], None)
-    assert r.h.call_macro("table_created_at", FakeRelation("db", "phys", "Events__fp")) == "2026-01-01 00:00:00.000"
+    times = r.h.call_macro("table_times", [FakeRelation("db", "phys", "Events__fp")])
+    assert times["phys.Events__fp"]["created"] == "2026-01-01 00:00:00.000"
 
 
 def test_state_export_reads_no_days_without_interval_vars() -> None:

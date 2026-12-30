@@ -94,13 +94,7 @@
       {%- set node_loc = dbt_virtual.node_location(node) -%}
       {%- set node_phys = dbt_virtual.physical_schema_for(node_loc) -%}
       {%- if mat in ['table', 'incremental'] -%}
-        {#- Same rule as `sync_env_view`: with CLI/env fingerprints, the one in the physical name; on a bare run, the run-time Merkle fingerprint. -#}
-        {%- set fp_prefix = name ~ '__' -%}
-        {%- if alias.startswith(fp_prefix) and name in dbt_virtual.get_precomputed_fps() -%}
-          {%- set fp = alias[(fp_prefix | length):] -%}
-        {%- else -%}
-          {%- set fp = dbt_virtual.runtime_fingerprint(node) -%}
-        {%- endif -%}
+        {%- set fp = dbt_virtual.node_fingerprint_of_alias(node) -%}
         {%- do rows.append({
           'name': name, 'resource_type': 'model', 'fingerprint': fp,
           'physical_identifier': node_phys ~ '.' ~ alias, 'schema_key': schema_key,
@@ -479,6 +473,7 @@
   {%- if reuse -%}
     {%- do dbt_virtual.virtual_sync_reused_views(env=dbt_virtual.get_current_env(), release_id=var('_dbt_virtual_release', ''), models_json=reuse) -%}
   {%- endif -%}
+  {%- do dbt_virtual.note_interval_parents() -%}
   {{ return('') }}
 {%- endmacro %}
 

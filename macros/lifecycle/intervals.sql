@@ -270,12 +270,16 @@
       created again since. With `before`, an earlier read of the same rows: only the days that no run wrote in between,
       which are those still under the same `recorded_at`. -#}
   {%- set held = [] -%}
+  {%- set earlier = {} -%}
+  {%- for old in before or [] -%}
+    {%- do earlier.setdefault((old['origin'], old['recorded_at']), []).append(old) -%}
+  {%- endfor -%}
   {%- for row in rows if row['origin'] in ['built', 'inherited']
         and not (created_at and row['created_at'] and row['created_at'] != created_at) -%}
     {%- if before is none -%}
       {%- do held.append(row) -%}
     {%- else -%}
-      {%- for old in before if old['origin'] == row['origin'] and old['recorded_at'] == row['recorded_at'] -%}
+      {%- for old in earlier.get((row['origin'], row['recorded_at']), []) -%}
         {%- set start = [old['start'], row['start']] | max -%}
         {%- set end = [old['end'], row['end']] | min -%}
         {%- if start < end -%}{%- do held.append(dict(row, start=start, end=end)) -%}{%- endif -%}
@@ -305,11 +309,12 @@
   {%- if delete_where -%}
     {%- do statements.append("DELETE FROM " ~ table ~ " WHERE " ~ delete_where) -%}
   {%- endif -%}
-  {%- if values -%}
+  {#- In chunks: BigQuery refuses a query text over 1 MB, and one table can have a row per day. -#}
+  {%- for chunk in values | batch(2000) -%}
     {%- do statements.append(
       "INSERT INTO " ~ table ~ " (model_name, fingerprint, physical_identifier, start_ts, end_ts, recorded_at, origin, table_created_at, run_id) VALUES\n"
-      ~ (values | join(',\n'))) -%}
-  {%- endif -%}
+      ~ (chunk | join(',\n'))) -%}
+  {%- endfor -%}
   {%- if statements -%}
     {%- do dbt_virtual.exec_atomic(statements) -%}
   {%- endif -%}
@@ -342,39 +347,100 @@
 
 
 {% macro node_fingerprint_of_alias(node) -%}
+  {#- The fingerprint the registry holds for this table: with CLI/env fingerprints, the one in the physical name; on a
+      bare run, the run-time Merkle fingerprint, as `sync_env_view` does. -#}
   {%- set name = dbt_virtual.node_attr(node, 'name', '') -%}
   {%- set alias = dbt_virtual.node_attr(node, 'alias', name) -%}
-  {{ return(alias[((name ~ '__') | length):] if alias.startswith(name ~ '__') else '') }}
+  {%- if alias.startswith(name ~ '__') and name in dbt_virtual.get_precomputed_fps() -%}
+    {{ return(alias[((name ~ '__') | length):]) }}
+  {%- endif -%}
+  {{ return(dbt_virtual.runtime_fingerprint(node)) }}
 {%- endmacro %}
 
 
-{% macro interval_state(nodes, parents) -%}
-  {#- {'rows': the recorded rows per table, 'pointers': [table, quality] per parent}: for the tables this run writes
-      for `nodes` and for those that `parents` have in this environment. Two statements per registry. -#}
-  {%- set tables = {} -%}
+{% macro check_interval_inputs(nodes) -%}
+  {#- Stops the run before it leases or writes anything when the window or a `start` cannot be read, or when a model
+      has its own default for a window var: only that model sees it, so the run would look like one over every day. -#}
+  {%- set names = dbt_virtual.interval_var_names() -%}
+  {%- if names is none -%}
+    {{ return('') }}
+  {%- endif -%}
+  {%- set window = dbt_virtual.interval_window() -%}
+  {%- set defaulted = [] -%}
+  {%- for node in nodes if dbt_virtual.records_days(node) -%}
+    {%- do dbt_virtual.interval_start(node) -%}
+    {%- set code = dbt_virtual.node_attr(node, 'raw_code', '') or '' -%}
+    {%- if window is none and modules.re.search(
+          'var[(] *["\'](' ~ modules.re.escape(names['start']) ~ '|' ~ modules.re.escape(names['end'])
+          ~ ')["\'] *,(?! *(?:none|None|""|\'\') *[)])', modules.re.sub('[ \t\r\n]+', ' ', code)) -%}
+      {%- do defaulted.append(dbt_virtual.node_attr(node, 'name', '')) -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {%- if defaulted -%}
+    {{ exceptions.raise_compiler_error(
+      "dbt-virtual: no window is set, and " ~ (defaulted | sort | join(', ')) ~ " give(s) var('" ~ names['start'] ~ "') or var('" ~ names['end']
+      ~ "') a default of its own, which only that model sees. Nothing was written. Set the default at the top level of `vars:` in "
+      ~ "dbt_project.yml instead (`none` in the model is fine).") }}
+  {%- endif -%}
+{%- endmacro %}
+
+
+{% macro parents_as_read(parents) -%}
+  {#- {unique_id: {'table', 'quality', 'rows'}} of the virtual `parents` that this environment has now, in the version this
+      project compiles to. A parent in another version is left out: `ref()` can read either one (`--defer`,
+      `ref_resolution`), and the child's own version stands for the other one anyway. Two statements per registry. -#}
   {%- set names = {} -%}
-  {%- for node in nodes -%}
-    {%- do tables.setdefault(dbt_virtual.physical_schema_for_node(node), []).append(dbt_virtual.interval_table_of(node)[1]) -%}
-  {%- endfor -%}
   {%- for parent in parents -%}
-    {%- do names.setdefault(dbt_virtual.physical_schema_for_node(parent), {}).update(
-      {dbt_virtual.node_attr(parent, 'name', ''): dbt_virtual.node_attr(parent, 'unique_id', '')}) -%}
+    {%- do names.setdefault(dbt_virtual.physical_schema_for_node(parent), {}).update({dbt_virtual.node_attr(parent, 'name', ''): parent}) -%}
   {%- endfor -%}
-  {%- set state = {'rows': {}, 'pointers': {}} -%}
-  {%- for phys_schema, uids in names.items() -%}
-    {%- set found = run_query("SELECT model_name, physical_identifier, build_quality FROM "
+  {%- set found = {} -%}
+  {%- for phys_schema, by_name in names.items() -%}
+    {%- set pointers = run_query("SELECT model_name, physical_identifier, build_quality FROM "
       ~ dbt_virtual.registry_relation(phys_schema, '_environments')
       ~ " WHERE environment = " ~ dbt_virtual.sql_string_literal(dbt_virtual.get_current_env())
-      ~ " AND model_name IN (" ~ dbt_virtual.lease_literals(uids) ~ ")") -%}
-    {%- for r in (found.rows if found else []) -%}
-      {%- do state['pointers'].update({uids[r[0]]: [r[1], r[2]]}) -%}
-      {%- do tables.setdefault(phys_schema, []).append(r[1]) -%}
+      ~ " AND model_name IN (" ~ dbt_virtual.lease_literals(by_name) ~ ")") -%}
+    {%- set tables = [] -%}
+    {%- for r in (pointers.rows if pointers else []) -%}
+      {%- set parent = by_name[r[0]] -%}
+      {%- set is_table = dbt_virtual.node_attr(dbt_virtual.node_attr(parent, 'config', {}), 'materialized', '') in ['table', 'incremental'] -%}
+      {%- if not is_table or r[1] == dbt_virtual.interval_table_of(parent)[1] -%}
+        {%- do found.update({dbt_virtual.node_attr(parent, 'unique_id', ''): {'table': r[1], 'quality': r[2], 'rows': []}}) -%}
+        {%- if dbt_virtual.records_days(parent) -%}
+          {%- do tables.append(r[1]) -%}
+        {%- endif -%}
+      {%- endif -%}
+    {%- endfor -%}
+    {%- set rows = dbt_virtual.interval_rows(phys_schema, tables) -%}
+    {%- for read in found.values() if read['table'] in rows -%}
+      {%- do read.update({'rows': rows[read['table']]}) -%}
     {%- endfor -%}
   {%- endfor -%}
-  {%- for phys_schema, identifiers in tables.items() -%}
-    {%- do state['rows'].update(dbt_virtual.interval_rows(phys_schema, identifiers)) -%}
+  {{ return(found) }}
+{%- endmacro %}
+
+
+{% macro note_interval_parents() -%}
+  {#- on-run-start, once the views of reused models are in place: what the parents that this run does not build hold
+      before the models read them. Another run can write them meanwhile, so `record_intervals` reads them again. -#}
+  {%- set writing = dbt_virtual.this_run().get('interval_writing') -%}
+  {%- if not writing -%}
+    {{ return('') }}
+  {%- endif -%}
+  {%- set others = {} -%}
+  {%- for node in writing -%}
+    {%- for parent in dbt_virtual.virtual_ancestors(node)['virtual']
+          if selected_resources is not defined or dbt_virtual.node_attr(parent, 'unique_id', '') not in selected_resources -%}
+      {%- do others.update({dbt_virtual.node_attr(parent, 'unique_id', ''): parent}) -%}
+    {%- endfor -%}
   {%- endfor -%}
-  {{ return(state) }}
+  {%- set locations = {} -%}
+  {%- for parent in others.values() -%}
+    {%- do locations.update({dbt_virtual.physical_schema_for_node(parent): dbt_virtual.node_location(parent)}) -%}
+  {%- endfor -%}
+  {%- for location in locations.values() -%}
+    {%- do dbt_virtual.ensure_registry(location) -%}
+  {%- endfor -%}
+  {%- do dbt_virtual.this_run().update({'interval_parents': dbt_virtual.parents_as_read(others.values() | list)}) -%}
 {%- endmacro %}
 
 
@@ -394,45 +460,39 @@
     {%- endfor -%}
   {%- endif -%}
   {%- set selected = dbt_virtual.selected_virtual_incrementals() -%}
+  {%- do dbt_virtual.check_interval_inputs(selected) -%}
+  {%- set writing = [] -%}
   {%- set by_schema = {} -%}
-  {%- set writing = {} -%}
-  {%- set others = {} -%}
   {%- for node in selected if dbt_virtual.records_days(node) -%}
-    {%- do by_schema.setdefault(dbt_virtual.physical_schema_for_node(node), []).append(node) -%}
-    {%- do writing.update({dbt_virtual.node_attr(node, 'unique_id', ''): node}) -%}
+    {%- set phys_schema = dbt_virtual.physical_schema_for_node(node) -%}
+    {%- if phys_schema not in by_schema -%}
+      {%- do dbt_virtual.ensure_registry(dbt_virtual.node_location(node)) -%}
+    {%- endif -%}
+    {%- do by_schema.setdefault(phys_schema, []).append(node) -%}
+    {%- do writing.append(node) -%}
   {%- endfor -%}
   {%- if not writing -%}
     {{ return('') }}
   {%- endif -%}
-  {#- Another run can write these while this one reads them; the lease keeps the tables of this run. -#}
-  {%- for node in writing.values() -%}
-    {%- for parent in dbt_virtual.virtual_ancestors(node)['virtual'] if dbt_virtual.records_days(parent)
-          and dbt_virtual.node_attr(parent, 'unique_id', '') not in writing -%}
-      {%- do others.update({dbt_virtual.node_attr(parent, 'unique_id', ''): parent}) -%}
-    {%- endfor -%}
-  {%- endfor -%}
-  {%- set locations = {} -%}
-  {%- for node in (writing.values() | list) + (others.values() | list) -%}
-    {%- do locations.update({dbt_virtual.physical_schema_for_node(node): dbt_virtual.node_location(node)}) -%}
-  {%- endfor -%}
-  {%- for location in locations.values() -%}
-    {%- do dbt_virtual.ensure_registry(location) -%}
-  {%- endfor -%}
   {%- set run = dbt_virtual.interval_run() -%}
   {%- set window = run['window'] -%}
   {%- set today = run_started_at.strftime('%Y-%m-%d') -%}
-  {%- set state = dbt_virtual.interval_state(writing.values() | list, others.values() | list) -%}
 
   {%- set writes = [] -%}
   {%- set unknown = [] -%}
   {%- for phys_schema, nodes in by_schema.items() -%}
+    {%- set identifiers = [] -%}
+    {%- for node in nodes -%}
+      {%- do identifiers.append(dbt_virtual.interval_table_of(node)[1]) -%}
+    {%- endfor -%}
+    {%- set recorded = dbt_virtual.interval_rows(phys_schema, identifiers) -%}
     {%- set values = [] -%}
     {%- set removed = {'pending': [], 'replaced': [], 'rewritten': []} -%}
     {%- for node in nodes -%}
       {%- set relation, identifier = dbt_virtual.interval_table_of(node) -%}
       {%- set name = dbt_virtual.node_attr(node, 'name', '') -%}
       {%- set fp = dbt_virtual.node_fingerprint_of_alias(node) -%}
-      {%- set rows = state['rows'].get(identifier, []) -%}
+      {%- set rows = recorded.get(identifier, []) -%}
       {%- set held = dbt_virtual.held_days(rows) -%}
       {%- set exists = adapter.get_relation(database=relation.database, schema=relation.schema, identifier=relation.identifier) is not none -%}
       {%- set replaces = not exists or not dbt_virtual.appends_to_table(node) -%}
@@ -496,7 +556,7 @@
   {%- for write in writes -%}
     {%- do dbt_virtual.write_interval_rows(write[0], write[1], write[2]) -%}
   {%- endfor -%}
-  {%- do dbt_virtual.this_run().update({'interval_run': run, 'interval_parents': state}) -%}
+  {%- do dbt_virtual.this_run().update({'interval_run': run, 'interval_writing': writing}) -%}
 {%- endmacro %}
 
 
@@ -508,6 +568,10 @@
   {%- endif -%}
   {%- set ran = {} -%}
   {%- set parents = {} -%}
+  {%- set built_here = [] -%}
+  {%- for r in results -%}
+    {%- do built_here.append(dbt_virtual.node_attr(r.node, 'unique_id', '')) -%}
+  {%- endfor -%}
   {%- for r in results if dbt_virtual.records_days(r.node) -%}
     {%- do ran.update({dbt_virtual.node_attr(r.node, 'unique_id', ''): r}) -%}
     {%- for parent in dbt_virtual.virtual_ancestors(r.node)['virtual'] -%}
@@ -517,13 +581,19 @@
   {%- if not ran -%}
     {{ return('') }}
   {%- endif -%}
-  {%- set nodes = ran.values() | map(attribute='node') | list -%}
-  {%- set state = dbt_virtual.interval_state(nodes, parents.values() | list) -%}
+  {%- set by_schema = {} -%}
+  {%- for r in ran.values() -%}
+    {%- do by_schema.setdefault(dbt_virtual.physical_schema_for_node(r.node), []).append(dbt_virtual.interval_table_of(r.node)[1]) -%}
+  {%- endfor -%}
+  {%- set recorded = {} -%}
+  {%- for phys_schema, identifiers in by_schema.items() -%}
+    {%- do recorded.update(dbt_virtual.interval_rows(phys_schema, identifiers)) -%}
+  {%- endfor -%}
   {%- set pending = {} -%}
   {%- set relations = [] -%}
   {%- for uid, r in ran.items() -%}
     {%- set relation, identifier = dbt_virtual.interval_table_of(r.node) -%}
-    {%- for row in state['rows'].get(identifier, []) if row['origin'] == 'pending' and row['run_id'] == invocation_id -%}
+    {%- for row in recorded.get(identifier, []) if row['origin'] == 'pending' and row['run_id'] == invocation_id -%}
       {%- do pending.update({uid: row}) -%}
       {%- do relations.append(relation) -%}
     {%- endfor -%}
@@ -531,14 +601,13 @@
   {%- if not pending -%}
     {{ return('') }}
   {%- endif -%}
-  {%- for uid, parent in parents.items() if uid in state['pointers'] and dbt_virtual.records_days(parent) -%}
-    {%- set relation = dbt_virtual.interval_table_of(parent)[0] -%}
-    {%- do relations.append(api.Relation.create(database=relation.database, schema=relation.schema,
-      identifier=state['pointers'][uid][0].split('.')[-1], type='table')) -%}
+  {%- set now = dbt_virtual.parents_as_read(parents.values() | list) -%}
+  {%- for uid, parent in parents.items() if uid in now and dbt_virtual.records_days(parent) -%}
+    {%- do relations.append(dbt_virtual.interval_table_of(parent)[0]) -%}
   {%- endfor -%}
   {%- set times = dbt_virtual.table_times(relations) -%}
   {%- set checked = dbt_virtual.this_run().get('interval_models', []) -%}
-  {%- set before = dbt_virtual.this_run().get('interval_parents', {'rows': {}, 'pointers': {}}) -%}
+  {%- set before = dbt_virtual.this_run().get('interval_parents', {}) -%}
   {%- set writes = {} -%}
   {#- Parents first, so a child sees what this run recorded for them. -#}
   {%- set left = pending.keys() | list -%}
@@ -555,19 +624,18 @@
           {%- set lookback = dbt_virtual.interval_declaration(node).get('lookback', 0) | int -%}
           {%- for parent in ancestors -%}
             {%- set parent_uid = dbt_virtual.node_attr(parent, 'unique_id', '') -%}
-            {%- set table, quality = state['pointers'].get(parent_uid, [none, none]) -%}
-            {%- set rows = state['rows'].get(table, []) if dbt_virtual.records_days(parent) else [] -%}
-            {%- if table is none -%}
+            {%- set read = now.get(parent_uid) -%}
+            {%- set first = read if parent_uid in built_here else before.get(parent_uid) -%}
+            {%- if not read or not first or read['table'] != first['table'] -%}
               {%- set built.days = [] -%}
-            {%- elif dbt_virtual.is_tracked(rows) -%}
-              {%- set first_read = none if parent_uid in ran else before['rows'].get(table, []) -%}
+            {%- elif dbt_virtual.is_tracked(read['rows']) -%}
               {%- set held = [] -%}
-              {%- for r in dbt_virtual.held_days(rows, times.get(table, {}).get('created'), first_read) -%}
+              {%- for r in dbt_virtual.held_days(read['rows'], times.get(read['table'], {}).get('created'), none if parent_uid in built_here else first['rows']) -%}
                 {%- do held.append([r['start'], r['end']]) -%}
               {%- endfor -%}
               {%- set built.days = dbt_virtual.intersect_days(built.days,
                 dbt_virtual.days_a_child_can_use(held, dbt_virtual.interval_start(parent), lookback)) -%}
-            {%- elif quality == 'partial' -%}
+            {%- elif 'partial' in [read['quality'], first['quality']] -%}
               {%- set built.days = [] -%}
             {%- endif -%}
           {%- endfor -%}
@@ -577,7 +645,9 @@
         {%- for day in built.days -%}
           {%- set new = {'origin': 'built', 'start': day[0], 'end': day[1], 'created_at': times.get(identifier, {}).get('created')} -%}
           {%- do write['values'].append(dbt_virtual.interval_value_sql(row['model'], row['fingerprint'], identifier, new)) -%}
-          {%- do state['rows'][identifier].append(new) -%}
+          {%- if uid in now -%}
+            {%- do now[uid]['rows'].append(new) -%}
+          {%- endif -%}
         {%- endfor -%}
         {%- do left.remove(uid) -%}
       {%- endif -%}
@@ -591,7 +661,7 @@
 {%- endmacro %}
 
 
-{% macro clone_source_days(nodes, seed_info, base_env) -%}
+{% macro clone_source_days(nodes, seed_info) -%}
   {#- What the registry and the warehouse say about the tables that `nodes` may be cloned from, per physical schema.
       Read before the first clone: a run can write a source while it is being cloned. -#}
   {%- set found = {} -%}
@@ -618,20 +688,7 @@
     {%- endfor -%}
     {%- set has_days = dbt_virtual.registry_has_days(schema, database) -%}
     {%- set rows = dbt_virtual.interval_rows(schema, identifiers, database) if has_days else {} -%}
-    {%- set times = dbt_virtual.table_times(relations) -%}
-    {%- set written = {} -%}
-    {%- for identifier in identifiers if times.get(identifier, {}).get('modified') -%}
-      {%- do written.update({identifier: times[identifier]['modified']}) -%}
-    {%- endfor -%}
-    {%- if not times -%}
-      {%- set last = run_query("SELECT physical_identifier, MAX(updated_at) FROM " ~ dbt_virtual.registry_relation(schema, '_environments', database)
-        ~ " WHERE environment = " ~ dbt_virtual.sql_string_literal(base_env) ~ " AND " ~ dbt_virtual.identifiers_sql(identifiers)
-        ~ " GROUP BY physical_identifier") -%}
-      {%- for r in (last.rows if last else []) if r[1] is not none -%}
-        {%- do written.update({r[0]: r[1] | string}) -%}
-      {%- endfor -%}
-    {%- endif -%}
-    {%- do found.update({phys_schema: {'schema': schema, 'database': database, 'has_days': has_days, 'rows': rows, 'times': times, 'written': written}}) -%}
+    {%- do found.update({phys_schema: {'schema': schema, 'database': database, 'has_days': has_days, 'rows': rows, 'times': dbt_virtual.table_times(relations)}}) -%}
   {%- endfor -%}
   {{ return(found) }}
 {%- endmacro %}
@@ -639,9 +696,9 @@
 
 {% macro inherit_intervals(clones, sources) -%}
   {#- The days of the tables cloned in this run (`clones`: [node, source table name]): those recorded for the source and
-      not written since `sources` was read, or, for a source that was never tracked (it is not `partial`, or it would
-      not be cloned), every day from `start` that had ended when the warehouse last wrote it (DuckDB, PostgreSQL,
-      Databricks: when the base environment last registered it). -#}
+      not written since `sources` was read. A source that was never tracked is trusted as complete (it is not
+      `partial`, or it would not be cloned) from `start` to the day before the last one the clone has rows for. The time
+      a table was written or registered would not do: a promotion, a clone or a new description moves it too. -#}
   {%- set by_schema = {} -%}
   {%- for node, source in clones if dbt_virtual.records_days(node) -%}
     {%- do by_schema.setdefault(dbt_virtual.physical_schema_for_node(node), []).append([node, source]) -%}
@@ -656,6 +713,11 @@
     {%- endfor -%}
     {%- set now = dbt_virtual.interval_rows(read['schema'], identifiers, read['database']) if read['has_days'] else {} -%}
     {%- set times = dbt_virtual.table_times(relations) -%}
+    {%- set untracked = [] -%}
+    {%- for node, source in pairs if not dbt_virtual.is_tracked(now.get(read['schema'] ~ '.' ~ source, [])) -%}
+      {%- do untracked.append(node) -%}
+    {%- endfor -%}
+    {%- set last_days = dbt_virtual.last_days_of(untracked) -%}
     {%- set values = [] -%}
     {%- set tables = [] -%}
     {%- for node, source_table in pairs -%}
@@ -671,17 +733,41 @@
           {%- do values.append(dbt_virtual.interval_value_sql(name, fp, identifier, {'origin': 'inherited',
             'start': row['start'], 'end': row['end'], 'recorded_at': row['recorded_at'], 'created_at': created_at})) -%}
         {%- endfor -%}
-      {%- elif source in read['written'] -%}
+      {%- elif identifier in last_days -%}
         {%- set start = dbt_virtual.interval_start(node) -%}
-        {%- set last = dbt_virtual.parse_day(read['written'][source], false) -%}
-        {%- if start < last -%}
+        {%- set end = [last_days[identifier], run_started_at.strftime('%Y-%m-%d')] | min -%}
+        {%- set modified = read['times'].get(source, {}).get('modified') -%}
+        {%- if modified -%}
+          {%- set end = [end, dbt_virtual.parse_day(modified, false)] | min -%}
+        {%- endif -%}
+        {%- if start < end -%}
           {%- do values.append(dbt_virtual.interval_value_sql(name, fp, identifier, {'origin': 'inherited',
-            'start': start, 'end': last, 'recorded_at': read['written'][source], 'created_at': created_at})) -%}
+            'start': start, 'end': end, 'recorded_at': end, 'created_at': created_at})) -%}
         {%- endif -%}
       {%- endif -%}
     {%- endfor -%}
     {%- do dbt_virtual.write_interval_rows(phys_schema, dbt_virtual.identifiers_sql(tables) ~ " AND origin IS NOT NULL", values) -%}
   {%- endfor -%}
+{%- endmacro %}
+
+
+{% macro last_days_of(nodes) -%}
+  {#- {`schema.table`: the last day of `interval.column` in the table}, in one statement. The filter also serves
+      `require_partition_filter`. -#}
+  {%- set selects = [] -%}
+  {%- for node in nodes -%}
+    {%- set relation, identifier = dbt_virtual.interval_table_of(node) -%}
+    {%- set column = dbt_virtual.interval_declaration(node)['column'] -%}
+    {%- do selects.append("SELECT " ~ dbt_virtual.sql_string_literal(identifier) ~ " AS physical_identifier, CAST(MAX(" ~ column ~ ") AS "
+      ~ ('STRING' if target.type in ['bigquery', 'databricks'] else 'VARCHAR') ~ ") AS last_day FROM " ~ relation
+      ~ " WHERE " ~ column ~ " >= " ~ dbt_virtual.sql_string_literal(dbt_virtual.interval_start(node))) -%}
+  {%- endfor -%}
+  {%- set found = {} -%}
+  {%- set rows = run_query(selects | join(' UNION ALL ')) if selects else none -%}
+  {%- for r in (rows.rows if rows else []) if r[1] is not none -%}
+    {%- do found.update({r[0]: dbt_virtual.parse_day(r[1], false)}) -%}
+  {%- endfor -%}
+  {{ return(found) }}
 {%- endmacro %}
 
 
@@ -705,11 +791,6 @@
     {%- endif -%}
   {%- endfor -%}
   {{ return(found) }}
-{%- endmacro %}
-
-
-{% macro table_created_at(relation) -%}
-  {{ return(dbt_virtual.table_times([relation]).get(relation.schema ~ '.' ~ relation.identifier, {}).get('created')) }}
 {%- endmacro %}
 
 

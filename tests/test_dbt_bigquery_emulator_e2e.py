@@ -713,9 +713,9 @@ def test_interval_days_are_recorded_and_inherited(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    def run(env: str, fingerprint: str, window: dict) -> None:
+    def run(env: str, fingerprint: str, window: dict, *args: str) -> None:
         dbt_vars = {"_dbt_virtual_env": env, "_dbt_virtual_fps": {"events": fingerprint}, **window}
-        p.dbt("run", "--target", env, "--vars", json.dumps(dbt_vars))
+        p.dbt("run", "--target", env, "--vars", json.dumps(dbt_vars), *args)
 
     days = (
         f"select i.start_ts, i.end_ts, i.origin from `{PROJECT}.{p.physical}._intervals` as i "
@@ -739,5 +739,27 @@ def test_interval_days_are_recorded_and_inherited(tmp_path: Path) -> None:
             "where i.physical_identifier like '%bbbbbbbbbbbb' and i.origin != 'tracked'"
         )
         assert len(made) == 1 and made[0][0]
+        # `--full-refresh` over a window starts the record over, for a table with another creation time.
+        run("staging", "bbbbbbbbbbbb", {"from_day": "2026-01-05", "to_day": "2026-01-08"}, "--full-refresh")
+        assert p.query(days.format(env="staging")) == [("2026-01-05", "2026-01-08", "built")]
+        ((again,),) = p.query(
+            f"select distinct i.table_created_at from `{PROJECT}.{p.physical}._intervals` as i "
+            "where i.physical_identifier like '%bbbbbbbbbbbb' and i.origin = 'built'"
+        )
+        assert again and again != made[0][0]
+        # `--empty` removes the days it writes.
+        run("staging", "bbbbbbbbbbbb", {"from_day": "2026-01-06", "to_day": "2026-01-07"}, "--empty")
+        assert p.query(days.format(env="staging")) == [
+            ("2026-01-05", "2026-01-06", "built"),
+            ("2026-01-07", "2026-01-08", "built"),
+        ]
+        # A clone of a table without recorded days inherits up to the last day it has rows for.
+        p.query(f"delete from `{PROJECT}.{p.physical}._intervals` where true")
+        run("staging", "cccccccccccc", {"from_day": "2026-01-02", "to_day": "2026-01-03"})
+        assert p.query(days.format(env="staging")) == [
+            ("2026-01-01", "2026-01-02", "inherited"),
+            ("2026-01-02", "2026-01-03", "built"),
+            ("2026-01-03", "2026-01-09", "inherited"),
+        ]
     finally:
         p.drop_everything()

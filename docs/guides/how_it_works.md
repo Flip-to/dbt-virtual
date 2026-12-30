@@ -170,7 +170,7 @@ TTL-backed concurrency lease table (`environment`, `owner`, `acquired_at`, `expi
 Holds two kinds of rows, told apart by `origin`:
 
 - **Days of `interval` tables** (`origin` set), when [`interval_vars`](configuration_reference.md#interval_vars) is configured. One `tracked` row says that the days of `physical_identifier` are recorded. Each `built` or `inherited` row is a continuous range `[start_ts, end_ts)` of UTC days, with `recorded_at` (when it was built) and `table_created_at` (the table it was built in; empty on DuckDB, PostgreSQL and Databricks). A `pending` row holds the days that the run `run_id` is writing.
-- **Notes of `--start` / `--end`** (`origin` empty): what was passed to `dbt-virtual build`, for any model. Nothing reads them.
+- **Notes of `--start` / `--end`** (`origin` empty): written when both are passed, for `table` and `incremental` models whose days are not recorded. Nothing reads them.
 
 ---
 

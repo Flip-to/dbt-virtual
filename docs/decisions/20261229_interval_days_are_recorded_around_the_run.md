@@ -22,10 +22,18 @@ can stop between writing a table and registering it, and hooks run in several se
 - A day that the window covers only in part is removed and not added. A run cut by anything but the window (`--sample`,
   `--start` / `--end`, a second date var) removes days and adds none.
 - What the run did not build itself is read twice, a parent of another run at the start and at the end, a clone's
-  source before and after the clone. Only days under the same `recorded_at` in both reads count.
+  source before and after the clone. Only days under the same `recorded_at` in both reads count, and a parent without days
+  counts only when it was complete in both. The first read of the parents comes after the views of reused models are written.
+- A parent counts only when the environment points at the version this project compiles to. `ref()` can read either that
+  one or the environment's (`--defer`, `ref_resolution`), so in any other case nothing is recorded.
+- A clone of a table that was never tracked inherits up to the day before the last one it has rows for, read from the
+  clone. When the table was registered or changed says nothing: promotions, clones and descriptions move those times too.
+- With no window set, a model that gives a window var its own default is refused: the hook cannot see that default.
 - The lease pre-hook compares the window the model sees with the one on-run-start saw, and stops the model when they
   differ: dbt hides vars under a project's name from the hooks of a package (`VarProvider.vars_for`, dbt-core 1.12).
 - Rows that stay are never deleted and inserted again, because on BigQuery those are two jobs.
+- A table that was replaced is recognized by its creation time. The BigQuery emulator test checks that a
+  `--full-refresh` changes it; not verified on real BigQuery or Snowflake.
 - Rows share `_intervals` with the older `--start` / `--end` notes and are told apart by the new `origin` column.
 
 ## Why
@@ -43,16 +51,17 @@ means it as inclusive, which is the safe error. SQLMesh treats a date given as `
 
 `_intervals` gains `origin`, `table_created_at` and `run_id`; older registries are migrated by `ADD COLUMN`. A
 project that sets `interval_vars` must give them defaults, or a run on a tracked table without them is refused. A
-plain `dbt retry` of such a project stops. Where the warehouse has no modification time (DuckDB, PostgreSQL), the
-history inherited from an untracked table ends at the base environment's last registration of it.
+plain `dbt retry` of such a project stops.
 
 Differences from the spec's section 2: the column for when a range was built is the existing `recorded_at`, not
 `built_at`, and `promote` into another project does not copy the rows yet (spec PR 5, which is the first to read them).
 
 Statements added per run and registry, whatever the number of models: at the start one read, one `DELETE` and one
 `INSERT`; at the end the same, and on BigQuery and Snowflake one read of the tables' creation times. A model with virtual
-parents adds a read of the environment's pointers at the end, and at the start when an `interval` parent is not in the
-run. A run that clones adds up to six (`tests/test_interval_days.py`,
+parents adds a read of the environment's pointers and one of the parents' days at the end, and both at the start when a
+parent is not in the run (twice when the project calls `on_run_start()` itself and `dbt-virtual build` runs it). A run
+that clones adds up to six, a clone of an untracked table one more, which reads `interval.column` of the clones, and one
+that drops an unfinished table one (`tests/test_interval_days.py`,
 `test_recording_takes_the_same_statements_for_any_number_of_models`).
 
 ## Who

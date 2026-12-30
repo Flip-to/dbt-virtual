@@ -306,12 +306,7 @@
   {#- What refuses the run comes first: an on-run-start error after the lease would leave it behind. -#}
   {%- do dbt_virtual.assert_cli_fingerprints() -%}
   {%- do dbt_virtual.assert_shared_tables_safe() -%}
-  {%- if dbt_virtual.interval_var_names() is not none -%}
-    {%- do dbt_virtual.interval_window() -%}
-    {%- for node in dbt_virtual.selected_virtual_incrementals() if dbt_virtual.records_days(node) -%}
-      {%- do dbt_virtual.interval_start(node) -%}
-    {%- endfor -%}
-  {%- endif -%}
+  {%- do dbt_virtual.check_interval_inputs(dbt_virtual.selected_virtual_incrementals()) -%}
   {#- Every table before the first takeover: a run that cannot start must not stop an earlier one. -#}
   {%- for phys_schema, identifiers in tables.items() -%}
     {%- do dbt_virtual.ensure_registry(locations[phys_schema]) -%}

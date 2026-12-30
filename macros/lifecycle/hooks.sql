@@ -55,6 +55,7 @@
   {%- do dbt_virtual.assert_shared_tables_safe() -%}
   {%- do dbt_virtual.seed_incremental_clones() -%}
   {%- do dbt_virtual.prepare_intervals() -%}
+  {%- do dbt_virtual.note_interval_parents() -%}
   {{ return('') }}
 {%- endmacro %}
 
@@ -355,7 +356,7 @@
 
   {%- set created = {} -%}
   {%- set clones = [] -%}
-  {%- set clone_sources = dbt_virtual.clone_source_days(candidates, seed_info, base_env) -%}
+  {%- set clone_sources = dbt_virtual.clone_source_days(candidates, seed_info) -%}
   {%- for node in candidates -%}
     {%- set phys_schema = dbt_virtual.physical_schema_for_node(node) -%}
     {%- set base_loc = seed_info[phys_schema]['base_loc'] -%}
