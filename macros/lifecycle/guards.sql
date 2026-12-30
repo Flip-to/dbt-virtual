@@ -330,18 +330,20 @@
 {%- endmacro %}
 
 
-{% macro unseal_release(release_id, env, failed=[]) -%}
+{% macro unseal_release(release_id, env, failed=[], unseal=true) -%}
   {#- After a failed build: the seal of an earlier build does not cover what this one changed. The version of each
       object in `failed` gets the status `failed`: `virtual_snapshot_release` seals no release with it until a build
-      runs it successfully. -#}
+      runs it successfully. `unseal=false` only marks. -#}
   {%- set conditions = dbt_virtual.current_version_conditions(failed) -%}
   {%- for location in dbt_virtual.physical_locations() -%}
     {%- do dbt_virtual.ensure_registry(location) -%}
-    {%- do dbt_virtual.exec_sql_statement(
-      "UPDATE " ~ dbt_virtual.registry_relation(dbt_virtual.physical_schema_for(location), '_releases')
-      ~ " SET sealed_at = NULL WHERE release_id = " ~ dbt_virtual.sql_string_literal(release_id)
-      ~ " AND source_environment = " ~ dbt_virtual.sql_string_literal(env) ~ " AND sealed_at IS NOT NULL"
-    ) -%}
+    {%- if unseal -%}
+      {%- do dbt_virtual.exec_sql_statement(
+        "UPDATE " ~ dbt_virtual.registry_relation(dbt_virtual.physical_schema_for(location), '_releases')
+        ~ " SET sealed_at = NULL WHERE release_id = " ~ dbt_virtual.sql_string_literal(release_id)
+        ~ " AND source_environment = " ~ dbt_virtual.sql_string_literal(env) ~ " AND sealed_at IS NOT NULL"
+      ) -%}
+    {%- endif -%}
     {%- for versions in conditions | batch(200) -%}
       {%- do dbt_virtual.exec_sql_statement(
         "UPDATE " ~ dbt_virtual.registry_relation(dbt_virtual.physical_schema_for(location), '_releases')

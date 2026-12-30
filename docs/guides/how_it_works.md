@@ -114,7 +114,7 @@ The planner only knows what exists in the warehouse through the state file writt
 ## 4. Releases, Promotion & Rollback
 
 ### What a release contains
-`dbt-virtual build --release R` records release `R` in `_releases`. Hooks add a row for every model and routine dbt built; at the end, `virtual_snapshot_release` adds the environment's current pointer for every other virtual node in the project (REUSE tables, unchanged routines, models outside `--select`). A release therefore describes the **whole environment**, and promoting or rolling back to it does not drop unchanged objects (`tests/test_dbt_duckdb_regressions.py::test_partial_release_promote_and_rollback_keep_unchanged_models`).
+`dbt-virtual build --release R` records release `R` in `_releases`. Hooks add a row for every model and routine dbt built; at the end, `virtual_snapshot_release` adds the environment's current pointer for every other virtual node in the project (REUSE tables, unchanged routines, models outside `--select`). A release therefore describes the **whole environment** (one that was already promoted gets no new object), and promoting or rolling back to it does not drop unchanged objects (`tests/test_dbt_duckdb_regressions.py::test_partial_release_promote_and_rollback_keep_unchanged_models`).
 
 ### Promotion order
 `virtual_promote` deploys the release in this order:

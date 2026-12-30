@@ -48,14 +48,14 @@ What it runs, in order. Every dbt call gets `--target <env>` and the same `--var
 2. In dbt's `on-run-start`, with `--release`: stops when the release was already promoted without the current version of a selected object. Then incremental seeding: leases the new incremental tables and clones the base environment's table for every selected new incremental that has a complete one there. That includes a model planned as `FULL_BUILD` only because there was no `--state-file`; `--full-refresh` clones nothing, and on BigQuery a model whose partitioning or clustering changed is built in full. The build stops here, before any view changes, when another environment is building one of those tables (see [`build_lease_minutes`](configuration_reference.md#build_lease_minutes)), or when it has no window and would only add to a `partial` incremental table (see [`complete_build_vars`](configuration_reference.md#complete_build_vars)).
 3. View sync for `REUSE` tables, also in `on-run-start`: re-points their environment views and pointers.
 4. `dbt build --select <models to build>`; steps 2, 3 and 5 are hooks of this one call. Your `--select` / `--exclude` only narrow the planned models.
-5. Release snapshot, in `on-run-end`, when `--release` is set and no node failed: adds every other virtual node's current pointer to the release, so the release describes the whole environment.
+5. Release snapshot, in `on-run-end`, when `--release` is set and no node failed: adds every other virtual node's current pointer to the release, so the release describes the whole environment. A release that was already promoted gets no new object.
 
 If nothing needs building, there is no `dbt build`: `dbt run-operation virtual_finalize_plan` does the release check of step 2, and steps 3 and 5.
 
 | Flag | Default | Description |
 |---|---|---|
 | `--env` | `"staging"` | Target virtual environment to build (also used as the dbt `--target`). |
-| `--release` | `""` | Release identifier recorded in `_releases` and `_environments`. Changed code needs a new one once the release was promoted. |
+| `--release` | `""` | Release identifier recorded in `_releases` and `_environments`. Changed code or a new object needs a new one once the release was promoted. |
 | `--state-file` | `None` | Warehouse state from `dbt-virtual status --output`, used to skip `REUSE` models. |
 | `--select` | `None` | dbt `--select` expression that narrows the plan: only planned models it matches are built. State selectors (`state:modified+`) work with `--state`. |
 | `--exclude` | none | Repeatable. dbt `--exclude` expression, removed from the plan the same way and passed to `dbt build`, so it can also leave out tests. |

@@ -167,12 +167,16 @@ def test_a_build_does_not_change_the_versions_of_a_promoted_release(hook: str) -
 
 
 @pytest.mark.parametrize("mode", ["batch", "per_model"])
-@pytest.mark.parametrize("failed", [None, "c", "b"])
+@pytest.mark.parametrize("failed", [None, "a", "b", "not_virtual"])
 def test_a_release_promoted_during_the_build_keeps_its_versions(mode: str, failed: str | None) -> None:
     fps = {"a": "a2", "b": "b1", "c": "c1"}
     harness = _harness(cfg={"registry_write_mode": mode}, _dbt_virtual_snapshot=True, _dbt_virtual_fps=fps)
     _promoted(harness, [("a", "a1"), ("b", "b1")])
-    results = [_model(name, fp, **({"status": "error"} if name == failed else {})) for name, fp in fps.items()]
+    results = [_model(name, fp) for name, fp in fps.items()]
+    if failed:  # `a`, `b`: their test failed
+        harness.graph["nodes"][f"model.p.{failed}"] = {"name": failed, "resource_type": "model"}
+        node = {"name": "t", "resource_type": "test", "depends_on": {"nodes": [f"model.p.{failed}"]}}
+        results.append(SimpleNamespace(status="fail", node=node))
     with pytest.raises(RuntimeError, match=r"release r1 is promoted, without the current version of a, c\."):
         harness.call_macro("flush_registry", results)
     queries = harness.executed_queries
@@ -182,6 +186,12 @@ def test_a_release_promoted_during_the_build_keeps_its_versions(mode: str, faile
     assert not any("SET sealed_at = CURRENT" in q for q in queries)
     # The failure of a version that left the release does not touch what it was sealed with.
     assert any("SET sealed_at = NULL" in q for q in queries) == (failed == "b")
+    marks = [q for q in queries if "SET status = 'failed'" in q]
+    assert len(marks) == (failed in ("a", "b"))
+    if failed == "a":  # marked first, so it keeps the mark where it goes
+        assert "model_name = 'a' AND fingerprint = 'a2'" in marks[0] and queries.index(marks[0]) < queries.index(moved[0])
+    if failed is None:  # what a failed build of another release marked passed now
+        assert any("AND status = 'failed' AND ((model_name = 'a'" in q for q in queries)
 
 
 def test_a_failed_build_marks_the_versions_that_failed() -> None:

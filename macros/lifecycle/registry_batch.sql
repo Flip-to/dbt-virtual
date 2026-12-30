@@ -305,7 +305,7 @@
     {%- if changed -%}
       {{ exceptions.raise_compiler_error(
         "dbt-virtual: release " ~ var('_dbt_virtual_release', '') ~ " is promoted, without the current version of " ~ (changed | join(', '))
-        ~ ". A rollback to it restores what it holds. What this run built is not in the release. Build it under a new `--release`.") }}
+        ~ ". A rollback to it restores what it holds. Those versions are not in the release. Build them under a new `--release`.") }}
     {%- endif -%}
     {%- do dbt_virtual.stop_unsealed(blocked, dbt_virtual.get_current_env(), var('_dbt_virtual_release', '')) -%}
   {%- endif -%}
@@ -372,26 +372,28 @@
       a newer run has the table, but the post-hook of this one can have written the row. -#}
   {%- set changed = dbt_virtual.not_in_promoted_release(release_id, built + names + taken) -%}
   {%- do dbt_virtual.this_run().update({'left_promoted_release': changed}) -%}
-  {%- do dbt_virtual.leave_promoted_release(release_id, env_name, changed) -%}
 
   {%- if var('_dbt_virtual_snapshot', false) and release_id != '' -%}
     {%- if (failed | length) > 0 or not complete -%}
-      {#- What failed and left the release does not touch the versions that it was sealed with. -#}
-      {%- if not changed or (names + taken) | reject('in', changed) | list -%}
-        {%- do dbt_virtual.unseal_release(release_id, env_name, names) -%}
-      {%- endif -%}
+      {#- What leaves a promoted release does not touch the versions that it was sealed with. -#}
+      {%- set held = (names + taken) | select('in', dbt_virtual.get_precomputed_fps()) | reject('in', changed) | list -%}
+      {%- do dbt_virtual.unseal_release(release_id, env_name, names, unseal=(not changed or (held | length) > 0)) -%}
       {%- do dbt_virtual.clear_failed(dbt_virtual.built_and_tested(results) | reject('in', names) | list, env_name) -%}
       {#- For `dbt retry`, which starts from this run's vars and may run only the test that failed. -#}
       {%- if var('_dbt_virtual_failed', none) is not none -%}
         {%- do var('_dbt_virtual_failed').extend(names) -%}
       {%- endif -%}
       {{ log("dbt-virtual: " ~ (((failed | length) ~ " node(s) failed") if failed else "a newer run took over a table") ~ "; release " ~ release_id ~ (" was promoted, and does not take what this run changed." if changed else " is not completed, and stays unsealed until a build of it succeeds."), info=True) }}
-    {%- elif not changed -%}
+    {%- else -%}
       {#- What an earlier run failed is in the list: this one retried all of it. -#}
       {%- do dbt_virtual.clear_failed(((var('_dbt_virtual_failed', none) or []) | list) + built, env_name) -%}
-      {{ return(dbt_virtual.virtual_snapshot_release(env=env_name, release_id=release_id, models_json=dbt_virtual.snapshot_models_map())) }}
+      {%- if not changed -%}
+        {{ return(dbt_virtual.virtual_snapshot_release(env=env_name, release_id=release_id, models_json=dbt_virtual.snapshot_models_map())) }}
+      {%- endif -%}
     {%- endif -%}
   {%- endif -%}
+  {#- Last: a version marked `failed` keeps the mark under `<release>:superseded`, so no other release is sealed with it. -#}
+  {%- do dbt_virtual.leave_promoted_release(release_id, env_name, changed) -%}
   {{ return([]) }}
 {%- endmacro %}
 
@@ -443,7 +445,7 @@
 
 {% macro run_start() -%}
   {#-
-    `on-run-start` hook for the CLI: refuses changed code for a promoted release (`stop_if_promoted`, when
+    `on-run-start` hook for the CLI: refuses changed code or a new object for a promoted release (`stop_if_promoted`, when
     `_dbt_virtual_snapshot` is set), then leases and seeds the selected new incremental models (when
     `_dbt_virtual_seeded` is set, even to an empty list) and syncs the views of REUSE models (`_dbt_virtual_reuse`,
     `{name: fingerprint}`), so `build` needs no separate `dbt run-operation` (each one parses the project).
@@ -471,7 +473,7 @@
 {% macro virtual_finalize_plan(env='staging', release_id='', reuse={}, snapshot=false) -%}
   {#-
     run-operation for a plan with nothing to build (`dbt build` of an empty selection parses the
-    project and then runs no hooks): refuses changed code for a promoted release, syncs REUSE views, then completes
+    project and then runs no hooks): refuses changed code or a new object for a promoted release, syncs REUSE views, then completes
     the release.
   -#}
   {%- if snapshot -%}
