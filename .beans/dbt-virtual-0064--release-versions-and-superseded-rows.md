@@ -16,7 +16,7 @@ on DuckDB and PostgreSQL never dropped their tables, and the DDL of a replaced r
 | Step | Who | Why | Evidence | When |
 |---|---|---|---|---|
 | Asked | Developer: Yuri Olive | the points left open after PR #65 | chat answer after PR #67 | 2026-12-30 |
-| Built | Agent: Claude (session 063ef052-160e-4993-bb03-b089ee12c219), approved by Yuri Olive | refuse the build of a promoted release before it starts; move the replaced rows to `<id>:superseded` | pending | |
+| Built | Agent: Claude (session 063ef052-160e-4993-bb03-b089ee12c219), approved by Yuri Olive | refuse the build of a promoted release before it starts; move the replaced rows to `<id>:superseded` | PR #68 | 2026-12-30 |
 | Proven | pending | | | |
 | Reviewed | pending | | | |
 | Shipped | pending | | | |

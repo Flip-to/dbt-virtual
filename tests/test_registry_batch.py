@@ -138,30 +138,45 @@ def test_flush_registry_moves_other_versions_out_of_the_release() -> None:
         harness.call_macro("flush_registry", [_model("a", "fp2"), _model("b", "fp3")])
         queries = harness.executed_queries
         moved = next(q for q in queries if "release_id = 'r1:superseded'" in q)
-        assert "status IN ('candidate', 'expired') AND model_name IN ('a', 'b')" in moved
-        assert "NOT ((model_name = 'a' AND fingerprint = 'fp2') OR (model_name = 'b' AND fingerprint = 'fp3'))" in moved
+        assert "status IN ('candidate', 'expired') AND ((model_name = 'a' AND fingerprint != 'fp2') OR (model_name = 'b' AND fingerprint != 'fp3'))" in moved
         # First: the `DELETE` does not look at the version.
         assert queries.index(moved) < next(i for i, q in enumerate(queries) if q.startswith("DELETE") and "_releases" in q)
 
 
-def test_a_build_does_not_change_the_versions_of_a_promoted_release() -> None:
-    nodes = {f"model.p.{n}": {**_model(n, "x").node, "unique_id": f"model.p.{n}"} for n in ("a", "b", "c")}
+def _promoted(harness: MacroTestHarness, rows: list[tuple]) -> None:
+    harness.query_executor = lambda sql: (rows if "status IN ('promoted', 'rolled_back')" in sql else [], None)
 
-    def start(selected: list[str], release: str = "r1", reuse: dict | None = None) -> list[str]:
-        extra = {"_dbt_virtual_reuse": reuse} if reuse else {}
-        harness = _harness(_dbt_virtual_release=release, _dbt_virtual_fps={"a": "a2", "b": "b1", "c": "c1"}, **extra)
-        harness.graph["nodes"].update(nodes)
-        harness.context_extras["selected_resources"] = [f"model.p.{n}" for n in selected]
-        harness.query_executor = lambda sql: ([("a", "a1"), ("b", "b1")] if "status IN ('promoted', 'rolled_back')" in sql else [], None)
-        harness.call_macro("run_start")
-        return harness.executed_queries
 
-    with pytest.raises(RuntimeError, match="release r1 was already promoted with another version of a,"):
-        start(["a", "b"])
-    with pytest.raises(RuntimeError, match="already promoted"):
-        start(["b"], reuse={"a": "a2"})
-    start(["b", "c"])  # the same version, and a model the release does not have
-    assert not any("'rolled_back'" in q for q in start(["a"], release=""))
+@pytest.mark.parametrize("hook", ["run_start", "seed_incremental_clones"])  # the second one is listed by the project
+def test_a_build_does_not_change_the_versions_of_a_promoted_release(hook: str) -> None:
+    def start(selected: list[str] | None, release: str = "r1", snapshot: bool = True) -> list[str]:
+        extra = {} if selected is None else {"_dbt_virtual_selected": selected}
+        harness = _harness(
+            _dbt_virtual_release=release, _dbt_virtual_snapshot=snapshot, _dbt_virtual_fps={"a": "a2", "b": "b1", "c": "c1"}, **extra
+        )
+        _promoted(harness, [("a", "a1"), ("b", "b1")])
+        harness.call_macro(hook)
+        return [q for q in harness.executed_queries if "'rolled_back'" in q]
+
+    for selected in (None, ["a", "b"]):
+        with pytest.raises(RuntimeError, match="release r1 was already promoted with another version of a,"):
+            start(selected)
+    assert len(start(["b", "c"])) == 1  # the same version, and a model the release does not have
+    assert start(None, release="") == start(None, snapshot=False) == []
+
+
+@pytest.mark.parametrize("mode", ["batch", "per_model"])
+@pytest.mark.parametrize("failed", [False, True])
+def test_a_release_promoted_during_the_build_keeps_its_versions(mode: str, failed: bool) -> None:
+    harness = _harness(cfg={"registry_write_mode": mode}, _dbt_virtual_snapshot=True, _dbt_virtual_fps={"a": "a2", "b": "b1"})
+    _promoted(harness, [("a", "a1"), ("b", "b1")])
+    results = [_model("a", "a2"), _model("b", "b1")] + ([_model("c", "c1", status="error")] if failed else [])
+    with pytest.raises(RuntimeError, match="release r1 is promoted with another version of a,"):
+        harness.call_macro("flush_registry", results)
+    queries = harness.executed_queries
+    moved = [q for q in queries if "status IN ('candidate', 'failed') AND ((model_name = 'a' AND fingerprint = 'a2'))" in q]
+    assert len(moved) == 1 and "release_id = 'r1:superseded'" in moved[0]
+    assert not any("SET sealed_at = CURRENT" in q for q in queries)
 
 
 def test_a_failed_build_marks_the_versions_that_failed() -> None:

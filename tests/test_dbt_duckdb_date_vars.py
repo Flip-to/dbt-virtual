@@ -441,6 +441,12 @@ def test_a_promoted_release_keeps_its_versions(make_project_in_mode) -> None:
     state = proj.dir / "state.json"
     assert proj.cli("status", "--env", "staging", "--output", str(state)) == 0
     assert proj.cli("build", "--env", "staging", "--release", "r1", "--state-file", str(state)) != 0
+    assert proj.cli("build", "--env", "staging", "--release", "r1", "--select", "b", "--state-file", str(state)) == 0
+    # By hand, without the check at the start: the version leaves the release at the end.
+    by_hand = {"_dbt_virtual_fps": proj.fingerprints("staging"), "_dbt_virtual_env": "staging", "_dbt_virtual_release": "r1"}
+    late = proj.dbt("build", "--target", "staging", "--vars", json.dumps(by_hand), expect_ok=False)
+    assert late.returncode != 0 and "release r1 is promoted with another version of a" in late.stdout
+    assert proj.query(rows) == [("a", 1), ("b", 1)]
     proj.operation("virtual_promote", {"from_env": "staging", "to_env": "prod", "release_id": "r2"})
     assert proj.query("SELECT v FROM analytics.a") == [("a2",)]
     assert proj.cli("rollback", "--env", "prod", "--to-release", "r1") == 0

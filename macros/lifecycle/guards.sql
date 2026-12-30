@@ -377,23 +377,12 @@
 {%- endmacro %}
 
 
-{% macro selected_virtual_names() -%}
-  {#- Names of the virtual models this run selected; none under `dbt retry`, which gives hooks an empty selection. -#}
-  {%- set names = [] -%}
-  {%- for uid in (selected_resources if selected_resources is defined else []) if uid in graph.nodes
-        and (dbt_virtual.node_attr(graph.nodes[uid], 'resource_type', '') | string) == 'model' and dbt_virtual.is_virtual_node(graph.nodes[uid]) -%}
-    {%- do names.append(dbt_virtual.node_attr(graph.nodes[uid], 'name', '')) -%}
-  {%- endfor -%}
-  {{ return(names) }}
-{%- endmacro %}
-
-
-{% macro stop_if_promoted(release_id, names) -%}
+{% macro promoted_with_other_version(release_id, names) -%}
   {#- DECISION(promotion_guards): a promoted release is what a rollback to it restores, so no build gives it another
-      version of an object. Stops before anything is built. `names`: the objects this run builds or reuses. -#}
+      version of an object. Returns the `names` whose current version it does not record, but another one it does. -#}
   {%- set fps = dbt_virtual.get_precomputed_fps() -%}
   {%- if release_id == '' or not fps or (names | length) == 0 -%}
-    {{ return('') }}
+    {{ return([]) }}
   {%- endif -%}
   {%- set recorded = {} -%}
   {%- for location in dbt_virtual.physical_locations() -%}
@@ -410,11 +399,41 @@
   {%- for name in names | unique if name in recorded and fps.get(name) and fps[name] not in recorded[name] -%}
     {%- do changed.append(name) -%}
   {%- endfor -%}
-  {%- if (changed | length) > 0 -%}
+  {{ return(changed | sort) }}
+{%- endmacro %}
+
+
+{% macro stop_if_promoted(release_id) -%}
+  {#- Stops `dbt-virtual build --release` before it leases, clones or builds anything. The CLI puts what its
+      `--select` / `--exclude` match in `_dbt_virtual_selected`; without a selector every object counts. -#}
+  {%- if dbt_virtual.this_run().get('promoted_checked') -%}
+    {{ return('') }}
+  {%- endif -%}
+  {%- do dbt_virtual.this_run().update({'promoted_checked': true}) -%}
+  {%- set selected = var('_dbt_virtual_selected', none) -%}
+  {%- set changed = dbt_virtual.promoted_with_other_version(release_id, selected if selected is not none else dbt_virtual.get_precomputed_fps() | list) -%}
+  {%- if changed -%}
     {{ exceptions.raise_compiler_error(
-      "dbt-virtual: release " ~ release_id ~ " was already promoted with another version of " ~ (changed | sort | join(', '))
+      "dbt-virtual: release " ~ release_id ~ " was already promoted with another version of " ~ (changed | join(', '))
       ~ ", which a rollback to it restores. Nothing was built. Build the changed code under a new `--release`.") }}
   {%- endif -%}
+{%- endmacro %}
+
+
+{% macro leave_promoted_release(release_id, env, changed) -%}
+  {#- Takes the versions this run built of `changed` out of a release that was promoted with other ones. -#}
+  {%- set fps = dbt_virtual.get_precomputed_fps() -%}
+  {%- set versions = [] -%}
+  {%- for name in changed -%}
+    {%- do versions.append("(model_name = " ~ dbt_virtual.sql_string_literal(name) ~ " AND fingerprint = " ~ dbt_virtual.sql_string_literal(fps[name]) ~ ")") -%}
+  {%- endfor -%}
+  {%- for location in dbt_virtual.physical_locations() if versions -%}
+    {%- for some in versions | batch(200) -%}
+      {%- do dbt_virtual.exec_sql_statement(dbt_virtual.supersede_rows_sql(
+        dbt_virtual.physical_schema_for(location), release_id, env, "status IN ('candidate', 'failed') AND (" ~ (some | join(' OR ')) ~ ")"
+      )) -%}
+    {%- endfor -%}
+  {%- endfor -%}
 {%- endmacro %}
 
 

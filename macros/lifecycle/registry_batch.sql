@@ -199,15 +199,15 @@
           their other versions leave the release (`supersede_rows_sql`).
           `expired` rows are those of an environment `drop-env` removed and this build reopened. -#}
       {%- set names = [] -%}
-      {%- set versions = [] -%}
+      {%- set other_versions = [] -%}
       {%- for row in chunk -%}
         {%- set name = dbt_virtual.sql_string_literal(row['name']) -%}
         {%- do names.append(name) -%}
-        {%- do versions.append("(model_name = " ~ name ~ " AND fingerprint = " ~ dbt_virtual.sql_string_literal(row['fingerprint']) ~ ")") -%}
+        {%- do other_versions.append("(model_name = " ~ name ~ " AND fingerprint != " ~ dbt_virtual.sql_string_literal(row['fingerprint']) ~ ")") -%}
       {%- endfor -%}
       {%- do dbt_virtual.exec_atomic([
         dbt_virtual.supersede_rows_sql(phys_schema, release_id, env_name,
-          "status IN ('candidate', 'expired') AND model_name IN (" ~ (names | join(', ')) ~ ") AND NOT (" ~ (versions | join(' OR ')) ~ ")"),
+          "status IN ('candidate', 'expired') AND (" ~ (other_versions | join(' OR ')) ~ ")"),
         "DELETE FROM " ~ dbt_virtual.registry_relation(phys_schema, '_releases')
         ~ " WHERE release_id = " ~ dbt_virtual.sql_string_literal(release_id)
         ~ " AND source_environment = " ~ dbt_virtual.sql_string_literal(env_name)
@@ -296,6 +296,12 @@
         ~ "They were not registered by this run.") }}
     {%- endif -%}
     {#- Only now: the leases are given back. -#}
+    {%- set changed = dbt_virtual.this_run().get('left_promoted_release') -%}
+    {%- if changed -%}
+      {{ exceptions.raise_compiler_error(
+        "dbt-virtual: release " ~ var('_dbt_virtual_release', '') ~ " is promoted with another version of " ~ (changed | join(', '))
+        ~ ", which a rollback to it restores. The version this run built is in the environment, but not in the release. Build it under a new `--release`.") }}
+    {%- endif -%}
     {%- do dbt_virtual.stop_unsealed(blocked, dbt_virtual.get_current_env(), var('_dbt_virtual_release', '')) -%}
   {%- endif -%}
   {{ return('') }}
@@ -345,6 +351,14 @@
     {%- do dbt_virtual.write_registry_rows(rows, env_name, release_id, var('_dbt_virtual_start', ''), var('_dbt_virtual_end', '')) -%}
   {%- endif -%}
 
+  {#- Promoted since the build started, or a run without the check of `stop_if_promoted` (`dbt build` by hand). -#}
+  {%- set built = [] -%}
+  {%- for r in results if (r.status | string | lower).split('.')[-1] == 'success' -%}
+    {%- do built.append(dbt_virtual.node_attr(r.node, 'name', '')) -%}
+  {%- endfor -%}
+  {%- set changed = dbt_virtual.promoted_with_other_version(release_id, built) -%}
+  {%- do dbt_virtual.this_run().update({'left_promoted_release': changed}) -%}
+
   {%- if var('_dbt_virtual_snapshot', false) and release_id != '' -%}
     {%- set failed = [] -%}
     {%- for r in results -%}
@@ -363,7 +377,7 @@
         {%- do var('_dbt_virtual_failed').extend(names) -%}
       {%- endif -%}
       {{ log("dbt-virtual: " ~ (((failed | length) ~ " node(s) failed") if failed else "a newer run took over a table") ~ "; release " ~ release_id ~ " is not completed, and stays unsealed until a build of it succeeds.", info=True) }}
-    {%- else -%}
+    {%- elif not changed -%}
       {#- What an earlier run failed is in the list: this one retried all of it. -#}
       {%- set passed = (var('_dbt_virtual_failed', none) or []) | list -%}
       {%- for r in results if (r.status | string | lower).split('.')[-1] == 'success' -%}
@@ -373,6 +387,7 @@
       {{ return(dbt_virtual.virtual_snapshot_release(env=env_name, release_id=release_id, models_json=dbt_virtual.snapshot_models_map())) }}
     {%- endif -%}
   {%- endif -%}
+  {%- do dbt_virtual.leave_promoted_release(release_id, env_name, changed) -%}
   {{ return([]) }}
 {%- endmacro %}
 
@@ -424,7 +439,8 @@
 
 {% macro run_start() -%}
   {#-
-    `on-run-start` hook for the CLI: leases and seeds the selected new incremental models (when
+    `on-run-start` hook for the CLI: refuses changed code for a promoted release (`stop_if_promoted`, when
+    `_dbt_virtual_snapshot` is set), then leases and seeds the selected new incremental models (when
     `_dbt_virtual_seeded` is set, even to an empty list) and syncs the views of REUSE models (`_dbt_virtual_reuse`,
     `{name: fingerprint}`), so `build` needs no separate `dbt run-operation` (each one parses the project).
     No-op unless those vars are set.
@@ -432,13 +448,15 @@
   {%- if not execute or (flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry']) -%}
     {{ return('') }}
   {%- endif -%}
-  {%- set reuse = var('_dbt_virtual_reuse', {}) -%}
-  {%- do dbt_virtual.stop_if_promoted(var('_dbt_virtual_release', ''), dbt_virtual.selected_virtual_names() + (reuse | list)) -%}
+  {%- if var('_dbt_virtual_snapshot', false) -%}
+    {%- do dbt_virtual.stop_if_promoted(var('_dbt_virtual_release', '')) -%}
+  {%- endif -%}
   {%- do dbt_virtual.acquire_run_leases() -%}
   {#- Seeding first, for every selected incremental and not only the planned ones: it stops the run when another build holds a table, before any view is re-pointed. -#}
   {%- if var('_dbt_virtual_seeded', none) is not none -%}
     {%- do dbt_virtual.seed_incremental_clones() -%}
   {%- endif -%}
+  {%- set reuse = var('_dbt_virtual_reuse', {}) -%}
   {%- if reuse -%}
     {%- do dbt_virtual.virtual_sync_reused_views(env=dbt_virtual.get_current_env(), release_id=var('_dbt_virtual_release', ''), models_json=reuse) -%}
   {%- endif -%}
@@ -449,9 +467,12 @@
 {% macro virtual_finalize_plan(env='staging', release_id='', reuse={}, snapshot=false) -%}
   {#-
     run-operation for a plan with nothing to build (`dbt build` of an empty selection parses the
-    project and then runs no hooks): syncs REUSE views, then completes the release.
+    project and then runs no hooks): refuses changed code for a promoted release, syncs REUSE views, then completes
+    the release.
   -#}
-  {%- do dbt_virtual.stop_if_promoted(release_id, reuse | list) -%}
+  {%- if snapshot -%}
+    {%- do dbt_virtual.stop_if_promoted(release_id) -%}
+  {%- endif -%}
   {%- if reuse -%}
     {%- do dbt_virtual.virtual_sync_reused_views(env=env, release_id=release_id, models_json=reuse) -%}
   {%- endif -%}
