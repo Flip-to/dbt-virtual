@@ -361,10 +361,10 @@ def test_snapshot_release_keeps_one_version_of_each_object(promoted: bool) -> No
         "changed": ("fp2", "fp2", [row("changed", "fp1"), row("changed", "fp2")]),
         "reverted": ("fp1", "fp1", [row("reverted", "fp1"), row("reverted", "failed")]),
         # Its row at fp1 was replaced by a failed build, the pointer is back at fp1.
-        "reused": ("fp1", "fp1", [row("reused", "failed")]),
+        "reused": ("fp1", "fp1", [row("reused", "failed", status="failed")]),
         "other_env": ("fp2", "fp2", [row("other_env", "fp1", env="pr_1"), row("other_env", "fp2")]),
         "promoted": ("fp2", "fp2", [row("promoted", "fp1", status="promoted"), row("promoted", "fp2")]),
-        "promoted_only": ("fp3", "fp3", [row("promoted_only", "fp1", status="promoted"), row("promoted_only", "failed")]),
+        "promoted_only": ("fp3", "fp3", [row("promoted_only", "fp1", status="promoted"), row("promoted_only", "failed", status="failed")]),
         # Another release moved the pointer while this one was built.
         "moved_on": ("fp1", "fp9", [row("moved_on", "fp1")]),
         "moved_far": ("fp2", "fp9", [row("moved_far", "fp1")]),
@@ -372,7 +372,9 @@ def test_snapshot_release_keeps_one_version_of_each_object(promoted: bool) -> No
         "cut": ("fp2", "fp2", [row("cut", "fp1", quality="partial"), row("cut", "fp2", quality="partial"), row("cut", "fp2")]),
         "v": ("fp2", "fp2", [row("v", "fp1"), row("v", "fp2")]),
     }
-    if not promoted:
+    if promoted:  # in one location, and this one still has the candidate: it stays, although the environment moved on
+        cases["half"] = ("fp2", "fp2", [row("half", "fp1")])
+    else:
         del cases["promoted"], cases["promoted_only"]
     pointers = [(n, "view" if n == "v" else "model", ptr, f"analytics_physical.{n}__{ptr}", None, "full") for n, (_, ptr, _) in cases.items()]
     harness.query_responses.extend([FakeResult([r for *_, rows in cases.values() for r in rows]), FakeResult(pointers)])

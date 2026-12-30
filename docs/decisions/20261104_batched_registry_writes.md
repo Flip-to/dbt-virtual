@@ -41,7 +41,8 @@ contention).
 - `flush_registry` is idempotent for `_releases`: it first removes the release's `candidate` rows
   for the same objects, so a second hook (a project that also lists it) does not duplicate rows.
   Amended 2026-12-30: it removes only the rows of the same version. The rows of other versions move to
-  the release id `<id>:superseded` (`20261104_promotion_guards.md`, item 3).
+  the release id `<id>:superseded` (`20261104_promotion_guards.md`, item 3). A release that was already promoted keeps its rows, and the
+  versions that the run added move there instead.
 - `virtual_sync_reused_views`, `virtual_promote`, `virtual_rollback` stay run-operations.
 
 ## Why

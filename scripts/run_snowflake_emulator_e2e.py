@@ -282,10 +282,11 @@ def run_snowflake_emulator_e2e(endpoint: str) -> None:
             }
         }
     }
+    harness.query_responses.append(FakeResult([]))  # the rows of release v2, read before anything is built
     harness.query_responses.append(FakeResult([("orders_metrics", f"analytics_physical.{phys_v1}")]))
     harness.executed_queries.clear()
     harness.call_macro("seed_incremental_clones")
-    for q_str in harness.executed_queries[1:]:  # skip the base-pointer SELECT answered above
+    for q_str in harness.executed_queries[2:]:  # skip the two SELECTs answered above
         sf_exec(q_str)
     sf_exec(f"INSERT INTO analytics_physical.{phys_v2} VALUES ('store_3', 40)")
     sf_exec(harness.call_macro("sync_env_view"))
@@ -433,10 +434,11 @@ def run_postgres_e2e(dsn: str) -> None:
                 }
             }
         }
+        harness.query_responses.append(FakeResult([]))  # the rows of release v2, read before anything is built
         harness.query_responses.append(FakeResult([("orders_metrics", f"analytics_physical.{phys_v1}")]))
         harness.executed_queries.clear()
         harness.call_macro("seed_incremental_clones")
-        for q_str in harness.executed_queries[1:]:  # skip the base-pointer SELECT answered above
+        for q_str in harness.executed_queries[2:]:  # skip the two SELECTs answered above
             pg_exec(q_str)
         pg_exec(f"INSERT INTO analytics_physical.{phys_v2} VALUES ('store_3', 40)")
         pg_exec(harness.call_macro("sync_env_view"))

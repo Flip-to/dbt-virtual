@@ -1801,7 +1801,8 @@
 
   {#- A release built again can hold several versions of an object, and all of them would be promoted. The one this
       build planned stays, or comes from the pointer when a reused object has no row: the newest row can be of a
-      build that failed. Rows of a promoted release are kept: they are what a rollback to it restores. -#}
+      build that failed. Rows of a promoted release are kept: they are what a rollback to it restores. So are the candidates of a
+      location that its promotion has not reached. -#}
   {%- set superseded = [] -%}
   {%- set in_release = [] -%}
   {%- for name, rows in own_rows.items() -%}
@@ -1821,7 +1822,7 @@
     {%- if gone or current in recorded or current == ptr_fp -%}
       {%- set kept = [] -%}
       {%- for row in rows -%}
-        {%- if (row[2] == current and not gone) or (row[4] not in ['candidate', 'failed'] and current not in recorded) -%}
+        {%- if (row[2] == current and not gone) or (row[4] not in (['failed'] if promoted else ['candidate', 'failed']) and current not in recorded) -%}
           {%- do kept.append(row) -%}
         {%- elif row[4] in ['candidate', 'failed'] -%}
           {%- do superseded.append("(model_name = '" ~ name ~ "' AND fingerprint = '" ~ row[2] ~ "')") -%}
