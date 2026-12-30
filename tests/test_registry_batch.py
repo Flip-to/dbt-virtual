@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 from test_cli_and_macros import _sample_manifest
 from test_macros_execution import MacroTestHarness
 
@@ -89,9 +90,10 @@ def test_flush_registry_writes_all_successful_nodes_in_one_merge() -> None:
     assert "CREATE OR REPLACE TABLE FUNCTION" in releases[0]
     # Intervals are recorded for tables only.
     assert intervals[0].count("'2026-10-01'") == 5
-    # Two UPDATEs (every earlier row of these tables is partial now), MERGE (with build_quality), DELETE (idempotency), INSERT releases, INSERT intervals. `--start` makes tables and
+    # Two UPDATEs (every earlier row of these tables is partial now), MERGE (with build_quality), UPDATE (other versions leave the release),
+    # DELETE (idempotency), INSERT releases, INSERT intervals. `--start` makes tables and
     # routines `partial` without reading what already existed.
-    assert len(queries) == 6
+    assert len(queries) == 7
     assert merges[0].count("'partial'") == 6 and "'full'" not in merges[0]
 
 
@@ -128,6 +130,38 @@ def test_flush_registry_completes_and_seals_the_release_in_both_modes() -> None:
             assert ("sealed_at = NULL" in seals[0] and "source_environment = 'staging'" in seals[0]) is bool(failed)
             # The post-hooks wrote the rows in `per_model` mode: they are not written again.
             assert any(q.startswith("MERGE") for q in harness.executed_queries) is (mode == "batch")
+
+
+def test_flush_registry_moves_other_versions_out_of_the_release() -> None:
+    for adapter_type in ("bigquery", "duckdb"):
+        harness = _harness(adapter_type, _dbt_virtual_fps={"a": "fp2", "b": "fp3"})
+        harness.call_macro("flush_registry", [_model("a", "fp2"), _model("b", "fp3")])
+        queries = harness.executed_queries
+        moved = next(q for q in queries if "release_id = 'r1:superseded'" in q)
+        assert "status IN ('candidate', 'expired') AND model_name IN ('a', 'b')" in moved
+        assert "NOT ((model_name = 'a' AND fingerprint = 'fp2') OR (model_name = 'b' AND fingerprint = 'fp3'))" in moved
+        # First: the `DELETE` does not look at the version.
+        assert queries.index(moved) < next(i for i, q in enumerate(queries) if q.startswith("DELETE") and "_releases" in q)
+
+
+def test_a_build_does_not_change_the_versions_of_a_promoted_release() -> None:
+    nodes = {f"model.p.{n}": {**_model(n, "x").node, "unique_id": f"model.p.{n}"} for n in ("a", "b", "c")}
+
+    def start(selected: list[str], release: str = "r1", reuse: dict | None = None) -> list[str]:
+        extra = {"_dbt_virtual_reuse": reuse} if reuse else {}
+        harness = _harness(_dbt_virtual_release=release, _dbt_virtual_fps={"a": "a2", "b": "b1", "c": "c1"}, **extra)
+        harness.graph["nodes"].update(nodes)
+        harness.context_extras["selected_resources"] = [f"model.p.{n}" for n in selected]
+        harness.query_executor = lambda sql: ([("a", "a1"), ("b", "b1")] if "status IN ('promoted', 'rolled_back')" in sql else [], None)
+        harness.call_macro("run_start")
+        return harness.executed_queries
+
+    with pytest.raises(RuntimeError, match="release r1 was already promoted with another version of a,"):
+        start(["a", "b"])
+    with pytest.raises(RuntimeError, match="already promoted"):
+        start(["b"], reuse={"a": "a2"})
+    start(["b", "c"])  # the same version, and a model the release does not have
+    assert not any("'rolled_back'" in q for q in start(["a"], release=""))
 
 
 def test_a_failed_build_marks_the_versions_that_failed() -> None:

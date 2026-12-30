@@ -1834,13 +1834,10 @@
       {%- do qualities.pop(name, none) -%}
     {%- endif -%}
   {%- endfor -%}
-  {#- Superseded rows leave the release but stay in the table: `virtual_gc` finds an old table by its row, and the row
-      of a view or routine can hold the only copy of the DDL of a version that some environment still points at. -#}
   {%- for conditions in superseded | unique | batch(200) -%}
-    {%- do dbt_virtual.exec_sql_statement(
-      "UPDATE " ~ releases_rel ~ " SET status = CASE WHEN status = 'failed' THEN 'failed' ELSE 'expired' END, release_id = '" ~ release_id ~ ":superseded' WHERE release_id = '"
-      ~ release_id ~ "' AND source_environment = '" ~ env ~ "' AND status IN ('candidate', 'failed') AND (" ~ (conditions | join(' OR ')) ~ ")"
-    ) -%}
+    {%- do dbt_virtual.exec_sql_statement(dbt_virtual.supersede_rows_sql(
+      phys_schema, release_id, env, "status IN ('candidate', 'failed') AND (" ~ (conditions | join(' OR ')) ~ ")"
+    )) -%}
   {%- endfor -%}
   {#- A view (and every object with `registry_write_mode: per_model`) adds a row each time its release is built:
       the row of an earlier partial build would have the release refused after a complete one. -#}
@@ -1912,12 +1909,8 @@
     {{ exceptions.raise_compiler_error("dbt-virtual snapshot-release [" ~ release_id ~ "]: only a partial build recorded the DDL of " ~ (no_ddl | join(', ')) ~ ", which can hold its window. Run `dbt-virtual build --env " ~ env ~ " --release " ~ release_id ~ " --select " ~ (no_ddl | join(' ')) ~ "` without a window and without `--state-file`.") }}
   {%- endif -%}
 
-  {#- Rows `drop-env` expired: this build reopened the environment under the same release. Deleted only now, because
-      their DDL templates were read above. -#}
-  {%- do dbt_virtual.exec_sql_statement(
-    "DELETE FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND source_environment = '" ~ env
-    ~ "' AND status = 'expired'"
-  ) -%}
+  {#- Rows `drop-env` expired: this build reopened the environment under the same release. -#}
+  {%- do dbt_virtual.exec_sql_statement(dbt_virtual.supersede_rows_sql(phys_schema, release_id, env, "status = 'expired'")) -%}
   {%- for batch in values | batch(200) -%}
     {%- set insert_sql -%}
       INSERT INTO {{ releases_rel }} (

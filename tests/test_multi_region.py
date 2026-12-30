@@ -397,7 +397,7 @@ def test_a_failed_model_that_moved_to_another_location_leaves_the_release(locati
     harness.query_executor = answer
     models = {"a": {"materialized": "table", "fingerprint": "fp1" if location == "EU" else "fp2"}}
     blocked = harness.call_macro("virtual_snapshot_release", env="staging", release_id="r1", models_json=models)
-    moved = [q for q in harness.executed_queries if "release_id = 'r1:superseded'" in q]
+    moved = [q for q in harness.executed_queries if "release_id = 'r1:superseded'" in q and "status IN ('candidate', 'failed')" in q]
     assert (blocked, len(moved)) == ((["a"], 0) if location == "EU" else ([], 1))
     # A seal that one location wrote before the other was refused does not stay.
     if location == "EU":

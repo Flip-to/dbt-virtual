@@ -376,7 +376,7 @@ def test_snapshot_release_keeps_one_version_of_each_object() -> None:
     models = {name: {"materialized": "table", "fingerprint": fp} for name, (fp, *_) in cases.items()}
     harness.call_macro("virtual_snapshot_release", env="staging", release_id="r1", models_json=json.dumps(models))
 
-    moved = [q for q in harness.executed_queries if "ELSE 'expired' END, release_id = 'r1:superseded'" in q]
+    moved = [q for q in harness.executed_queries if "ELSE 'expired' END, release_id = 'r1:superseded'" in q and "status = 'expired'" not in q]
     assert len(moved) == 1 and "release_id = 'r1' AND source_environment = 'staging' AND status IN ('candidate', 'failed')" in moved[0]
     assert re.findall(r"model_name = '(\w+)' AND fingerprint = '(\w+)'", moved[0]) == [
         ("changed", "fp1"), ("reverted", "failed"), ("reused", "failed"), ("promoted_only", "failed"), ("not_selected", "fp0"), ("cut", "fp1"), ("v", "fp1")
@@ -417,7 +417,7 @@ def test_snapshot_release_does_not_seal_a_version_that_failed() -> None:
     assert blocked == [] and any("SET sealed_at = CURRENT" in q for q in queries)
     # `a` failed and was deleted from the project: it leaves the release.
     blocked, queries = snapshot([("a", "fp1")], project="bc")
-    moved = [q for q in queries if "release_id = 'r1:superseded'" in q]
+    moved = [q for q in queries if "release_id = 'r1:superseded'" in q and "status IN ('candidate', 'failed')" in q]
     assert blocked == [] and len(moved) == 1 and "(model_name = 'a' AND fingerprint = 'fp1')" in moved[0]
 
 

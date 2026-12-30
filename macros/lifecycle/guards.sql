@@ -377,6 +377,57 @@
 {%- endmacro %}
 
 
+{% macro selected_virtual_names() -%}
+  {#- Names of the virtual models this run selected; none under `dbt retry`, which gives hooks an empty selection. -#}
+  {%- set names = [] -%}
+  {%- for uid in (selected_resources if selected_resources is defined else []) if uid in graph.nodes
+        and (dbt_virtual.node_attr(graph.nodes[uid], 'resource_type', '') | string) == 'model' and dbt_virtual.is_virtual_node(graph.nodes[uid]) -%}
+    {%- do names.append(dbt_virtual.node_attr(graph.nodes[uid], 'name', '')) -%}
+  {%- endfor -%}
+  {{ return(names) }}
+{%- endmacro %}
+
+
+{% macro stop_if_promoted(release_id, names) -%}
+  {#- DECISION(promotion_guards): a promoted release is what a rollback to it restores, so no build gives it another
+      version of an object. Stops before anything is built. `names`: the objects this run builds or reuses. -#}
+  {%- set fps = dbt_virtual.get_precomputed_fps() -%}
+  {%- if release_id == '' or not fps or (names | length) == 0 -%}
+    {{ return('') }}
+  {%- endif -%}
+  {%- set recorded = {} -%}
+  {%- for location in dbt_virtual.physical_locations() -%}
+    {%- do dbt_virtual.ensure_registry(location) -%}
+    {%- set rows = run_query(
+      "SELECT DISTINCT model_name, fingerprint FROM " ~ dbt_virtual.registry_relation(dbt_virtual.physical_schema_for(location), '_releases')
+      ~ " WHERE release_id = " ~ dbt_virtual.sql_string_literal(release_id) ~ " AND status IN ('promoted', 'rolled_back')"
+    ) -%}
+    {%- for row in (rows.rows if rows else []) -%}
+      {%- do recorded.setdefault(row[0], []).append(row[1]) -%}
+    {%- endfor -%}
+  {%- endfor -%}
+  {%- set changed = [] -%}
+  {%- for name in names | unique if name in recorded and fps.get(name) and fps[name] not in recorded[name] -%}
+    {%- do changed.append(name) -%}
+  {%- endfor -%}
+  {%- if (changed | length) > 0 -%}
+    {{ exceptions.raise_compiler_error(
+      "dbt-virtual: release " ~ release_id ~ " was already promoted with another version of " ~ (changed | sort | join(', '))
+      ~ ", which a rollback to it restores. Nothing was built. Build the changed code under a new `--release`.") }}
+  {%- endif -%}
+{%- endmacro %}
+
+
+{% macro supersede_rows_sql(physical_schema, release_id, env, condition) -%}
+  {#- Takes rows of `env` out of a release but keeps them in the table: `virtual_gc` finds an old table by its row on
+      DuckDB and PostgreSQL, and the row of a view or routine can hold the only copy of the DDL of a version that some
+      environment still points at. Nothing promotes or rolls back to `<release_id>:superseded`. -#}
+  UPDATE {{ dbt_virtual.registry_relation(physical_schema, '_releases') }}
+  SET status = CASE WHEN status = 'failed' THEN 'failed' ELSE 'expired' END, release_id = {{ dbt_virtual.sql_string_literal(release_id ~ ':superseded') }}
+  WHERE release_id = {{ dbt_virtual.sql_string_literal(release_id) }} AND source_environment = {{ dbt_virtual.sql_string_literal(env) }} AND {{ condition }}
+{%- endmacro %}
+
+
 {% macro virtual_seal_release(release_id='') -%}
   {#- Manually seals a release, e.g. one created before sealing existed after you verified its tables:
       `dbt run-operation virtual_seal_release --args '{release_id: v1}'`. -#}

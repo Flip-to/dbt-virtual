@@ -419,6 +419,51 @@ def test_a_release_built_again_holds_one_version_and_a_failed_rebuild_unseals_it
     assert proj.query("SELECT v FROM analytics.a") == [("a2",)]
 
 
+def test_a_promoted_release_keeps_its_versions(make_project_in_mode) -> None:
+    model = "{{{{ config(materialized='table') }}}}\nselect '{0}' as v\n"
+    proj = make_project_in_mode({"a": model.format("a1"), "b": model.format("b")})
+    assert proj.cli("build", "--env", "staging", "--release", "r1") == 0
+    proj.operation("virtual_promote", {"from_env": "staging", "to_env": "prod", "release_id": "r1"})
+    rows = "SELECT model_name, count(DISTINCT fingerprint) FROM analytics_physical._releases WHERE release_id = 'r1' GROUP BY 1 ORDER BY 1"
+    tables = proj.relations("analytics_physical")
+
+    proj.write_models({"a": model.format("a2")})
+    assert proj.cli("build", "--env", "staging", "--release", "r1") != 0
+    assert proj.relations("analytics_physical") == tables  # stopped before it built anything
+    assert proj.query("SELECT v FROM analytics_staging.a") == [("a1",)]
+
+    # The same code, or changed code that is not selected, gives the release no other version.
+    assert proj.cli("build", "--env", "staging", "--release", "r1", "--select", "b") == 0
+    assert proj.query(rows) == [("a", 1), ("b", 1)]
+
+    assert proj.cli("build", "--env", "staging", "--release", "r2") == 0
+    # `a` is reused now: the plan has nothing to build, and the release must not take it either.
+    state = proj.dir / "state.json"
+    assert proj.cli("status", "--env", "staging", "--output", str(state)) == 0
+    assert proj.cli("build", "--env", "staging", "--release", "r1", "--state-file", str(state)) != 0
+    proj.operation("virtual_promote", {"from_env": "staging", "to_env": "prod", "release_id": "r2"})
+    assert proj.query("SELECT v FROM analytics.a") == [("a2",)]
+    assert proj.cli("rollback", "--env", "prod", "--to-release", "r1") == 0
+    assert proj.query("SELECT v FROM analytics.a") == [("a1",)]
+    assert proj.query(rows) == [("a", 1), ("b", 1)]
+
+
+def test_gc_finds_the_table_of_a_version_its_release_no_longer_has(make_project_in_mode) -> None:
+    model = "{{{{ config(materialized='table') }}}}\nselect '{0}' as v\n"
+    proj = make_project_in_mode({"a": model.format("a1")})
+    assert proj.cli("build", "--env", "staging", "--release", "r1") == 0
+    proj.write_models({"a": model.format("a2")})
+    assert proj.cli("build", "--env", "staging", "--release", "r1") == 0
+
+    def tables() -> list[str]:
+        return [v for (t,) in proj.query("SELECT table_name FROM information_schema.tables WHERE table_name LIKE 'a\\_\\_%' ESCAPE '\\'")
+                for (v,) in proj.query(f"SELECT v FROM analytics_physical.{t}")]  # fmt: skip
+
+    assert sorted(tables()) == ["a1", "a2"]
+    assert proj.cli("gc", "--retention-days", "0") == 0
+    assert tables() == ["a2"]
+
+
 def test_what_failed_is_sealed_once_it_passes(make_project_in_mode) -> None:
     model = "{{{{ config(materialized='table') }}}}\nselect '{0}' as v\n"
     proj = make_project_in_mode({"a": model.format("a"), "b": model.format("b")})

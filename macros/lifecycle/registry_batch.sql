@@ -195,13 +195,19 @@
         ) -%}
       {%- endfor -%}
       {#- Idempotent: a re-run (or a project that also lists `flush_registry` in its own on-run-end)
-          replaces this release's still-`candidate` rows for these objects instead of duplicating them.
+          replaces this release's still-`candidate` rows for these versions instead of duplicating them. The rows of
+          their other versions leave the release (`supersede_rows_sql`).
           `expired` rows are those of an environment `drop-env` removed and this build reopened. -#}
       {%- set names = [] -%}
+      {%- set versions = [] -%}
       {%- for row in chunk -%}
-        {%- do names.append(dbt_virtual.sql_string_literal(row['name'])) -%}
+        {%- set name = dbt_virtual.sql_string_literal(row['name']) -%}
+        {%- do names.append(name) -%}
+        {%- do versions.append("(model_name = " ~ name ~ " AND fingerprint = " ~ dbt_virtual.sql_string_literal(row['fingerprint']) ~ ")") -%}
       {%- endfor -%}
       {%- do dbt_virtual.exec_atomic([
+        dbt_virtual.supersede_rows_sql(phys_schema, release_id, env_name,
+          "status IN ('candidate', 'expired') AND model_name IN (" ~ (names | join(', ')) ~ ") AND NOT (" ~ (versions | join(' OR ')) ~ ")"),
         "DELETE FROM " ~ dbt_virtual.registry_relation(phys_schema, '_releases')
         ~ " WHERE release_id = " ~ dbt_virtual.sql_string_literal(release_id)
         ~ " AND source_environment = " ~ dbt_virtual.sql_string_literal(env_name)
@@ -426,12 +432,13 @@
   {%- if not execute or (flags.WHICH is defined and flags.WHICH not in ['run', 'build', 'retry']) -%}
     {{ return('') }}
   {%- endif -%}
+  {%- set reuse = var('_dbt_virtual_reuse', {}) -%}
+  {%- do dbt_virtual.stop_if_promoted(var('_dbt_virtual_release', ''), dbt_virtual.selected_virtual_names() + (reuse | list)) -%}
   {%- do dbt_virtual.acquire_run_leases() -%}
   {#- Seeding first, for every selected incremental and not only the planned ones: it stops the run when another build holds a table, before any view is re-pointed. -#}
   {%- if var('_dbt_virtual_seeded', none) is not none -%}
     {%- do dbt_virtual.seed_incremental_clones() -%}
   {%- endif -%}
-  {%- set reuse = var('_dbt_virtual_reuse', {}) -%}
   {%- if reuse -%}
     {%- do dbt_virtual.virtual_sync_reused_views(env=dbt_virtual.get_current_env(), release_id=var('_dbt_virtual_release', ''), models_json=reuse) -%}
   {%- endif -%}
@@ -444,6 +451,7 @@
     run-operation for a plan with nothing to build (`dbt build` of an empty selection parses the
     project and then runs no hooks): syncs REUSE views, then completes the release.
   -#}
+  {%- do dbt_virtual.stop_if_promoted(release_id, reuse | list) -%}
   {%- if reuse -%}
     {%- do dbt_virtual.virtual_sync_reused_views(env=env, release_id=release_id, models_json=reuse) -%}
   {%- endif -%}
