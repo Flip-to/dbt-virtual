@@ -259,6 +259,12 @@ vars:
     interval_vars: {start: backfill_start, end: backfill_end}
 ```
 
+### `fingerprint_without_interval_vars`
+- **Type**: `boolean`
+- **Default**: `false`
+- **Description**:
+  Takes the window out of the name of `interval` models: they are hashed from their SQL compiled with two fixed dates and built with the real ones, so there is one table per code, whatever the window, and PR environments fill it together. Needs `interval_vars`. `plan`, `build`, `run`, `promote`, `adopt` and `dbt-virtual dbt` run one more `dbt compile`. Turning it on renames once every `interval` table whose SQL holds the window. Every other kind keeps its name, so an `interval` model below any model that renders the window (a view, a table) still has one table per window; so does one below an ephemeral model that renders it. Below a model that dbt-virtual does not build, the dates stay.
+
 ### `interval_writers`
 - **Type**: list of environment names
 - **Default**: the base environment, then the other environments of `env_schemas` in their order

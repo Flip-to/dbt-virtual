@@ -66,6 +66,50 @@ def _fingerprints(manifest: dict, ns: argparse.Namespace) -> dict:
         raise SystemExit(f"dbt-virtual: {exc}") from exc
 
 
+# The two dates an `interval` model is hashed with (`fingerprint_without_interval_vars`). Any pair works, as long as
+# it never changes: a change renames every such table.
+_NEUTRAL_DATES = ("2000-01-01", "2000-01-02")
+
+
+def _without_interval_dates(
+    manifest: dict, project_dir: Path, compile_args: list[str], user_vars: dict[str, object]
+) -> tuple[dict, set[str]]:
+    """`manifest` as the fingerprints read it, and the `interval` models whose dates it leaves out
+    (DECISION(interval_models_are_hashed_with_fixed_dates)).
+
+    With `fingerprint_without_interval_vars` those models get the SQL of a second compile with two fixed dates, so
+    the window that a run is given does not change their table. Below a model that is not virtual, `interval` has
+    no effect and the dates stay.
+    """
+    package_vars = _effective_package_vars(project_dir, user_vars)
+    switch = package_vars.get("fingerprint_without_interval_vars")
+    if str(switch).strip().lower() not in ("true", "1", "yes"):
+        return manifest, set()
+    try:
+        names = interval_vars(package_vars)
+        kinds = fill_kinds(manifest, companion_state=package_vars.get("companion_state"))
+    except IntervalConfigError as exc:
+        raise SystemExit(f"dbt-virtual: {exc}") from exc
+    if names is None:
+        raise SystemExit("dbt-virtual: fingerprint_without_interval_vars needs vars.dbt_virtual.interval_vars.")
+    outside = _not_virtual(manifest, {uid: None for uid, node in manifest["nodes"].items() if is_virtual_node(node)})
+    dateless = {uid for uid, kind in kinds.items() if kind == INTERVAL and not _ancestors(manifest, uid) & outside}
+    if not dateless:
+        return manifest, set()
+    neutral_vars = {**user_vars, **dict(zip(names, _NEUTRAL_DATES, strict=True))}
+    args = _strip_option(compile_args, "--vars")
+    target_path = project_dir / ".dbt_virtual" / "neutral"
+    rc = _compile_quietly([*args, "--vars", json.dumps(neutral_vars), "--target-path", str(target_path)], project_dir)
+    if rc != 0:
+        raise SystemExit(rc)
+    neutral = json.loads((target_path / "manifest.json").read_text(encoding="utf-8"))["nodes"]
+    nodes = dict(manifest["nodes"])
+    for uid in dateless:
+        code = neutral[uid].get("compiled_code") or neutral[uid].get("compiled_sql")
+        nodes[uid] = {**nodes[uid], "compiled_code": code, "compiled_sql": code}
+    return {**manifest, "nodes": nodes}, dateless
+
+
 def _load_state_file(
     state_path: str | None,
 ) -> tuple[dict[str, str], dict[str, str], set[str] | None, set[str] | None]:
@@ -207,6 +251,8 @@ def _plan(
     fps: dict[str, NodeFingerprint],
     window: dict[str, str] | None,
     selected: set[str] | None = None,
+    *,
+    dateless: set[str] = frozenset(),
 ) -> tuple[dict[str, NodeFingerprint], dict[str, NodePlanAction]]:
     """The action per node, with the fingerprints it is planned for. `selected`: model names, None for all.
 
@@ -217,6 +263,11 @@ def _plan(
     partial = _load_state_names(ns.state_file, "partial_physical_tables")
     base_tables = _load_base_tables(ns.state_file)
     partial_objects = set() if _has_window(ns, project_dir) else _load_state_names(ns.state_file, "partial_objects")
+    # The base environment's table of an `interval` model without dates in its name is that environment's to fill
+    # (DECISION(one_writer_per_interval_table)), so no other environment builds into it: it is reused as it is.
+    partial -= {
+        fps[uid].physical_identifier for uid in dateless if base_env_state.get(fps[uid].name) == fps[uid].fingerprint
+    }
 
     def classify(fps: dict[str, NodeFingerprint], same_window: set[str]) -> dict[str, NodePlanAction]:
         return classify_plan_actions(
@@ -238,7 +289,7 @@ def _plan(
     keys: dict[str, tuple[str, ...]] = {
         uid: (window_key,)
         for uid, fp in fps.items()
-        if fp.materialized in _TABLE_TYPES and actions[uid].action != "REUSE"
+        if fp.materialized in _TABLE_TYPES and actions[uid].action != "REUSE" and uid not in dateless
     }
     named = _rename_nodes(manifest, fps, keys)
     same_window = {named[uid].physical_identifier for uid in keys}
@@ -247,7 +298,7 @@ def _plan(
     built = {uid for uid in stale if selected is None or fps[uid].name in selected}
     own = _built_from_other_data(manifest, fps, built, stale)
     if own:
-        keys.update(dict.fromkeys(own, (window_key, ns.env)))
+        keys.update({uid: ((ns.env,) if uid in dateless else (window_key, ns.env)) for uid in own})
         named = _rename_nodes(manifest, fps, keys)
         actions = classify(named, same_window)
     return named, actions
@@ -661,7 +712,8 @@ def _compute_fingerprints(
     if rc != 0:
         raise SystemExit(rc)
     manifest = _load_manifest(project_dir)
-    fps = compute_manifest_fingerprints(manifest, known_schemas=[])
+    hashed, _ = _without_interval_dates(manifest, project_dir, compile_args, user_vars)
+    fps = compute_manifest_fingerprints(hashed, known_schemas=[])
     write_fingerprints_file(
         fps, out_file, cache={"inputs": inputs, "manifest": _manifest_checksum(manifest), "target": target}
     )
@@ -738,6 +790,7 @@ def cmd_plan(ns: argparse.Namespace) -> int:
             return rc
 
     manifest = _load_manifest(project_dir)
+    manifest, dateless = _without_interval_dates(manifest, project_dir, _compile_args(ns), _user_vars(ns))
     if ns.explain_fingerprint:
         try:
             print(
@@ -768,7 +821,7 @@ def cmd_plan(ns: argparse.Namespace) -> int:
         print(json.dumps(_fps_by_name(fps), separators=(",", ":"), sort_keys=True))
         return 0
 
-    fps, actions = _plan(ns, project_dir, manifest, fps, _build_window(ns, project_dir))
+    fps, actions = _plan(ns, project_dir, manifest, fps, _build_window(ns, project_dir), dateless=dateless)
     write_fingerprints_file(fps, out_file)
     # Nothing here knows which days a model that is not virtual holds, so `interval` has no effect below one.
     not_virtual = _not_virtual(manifest, fps)
@@ -823,6 +876,7 @@ def cmd_build(ns: argparse.Namespace) -> int:
             return rc
 
     manifest = _load_manifest(project_dir)
+    manifest, dateless = _without_interval_dates(manifest, project_dir, _compile_args(ns), _user_vars(ns))
     fps = _fingerprints(manifest, ns)
     out_file = project_dir / ".dbt_virtual" / "fingerprints.json"
     selected: set[str] | None = None
@@ -838,7 +892,7 @@ def cmd_build(ns: argparse.Namespace) -> int:
         if selected is None:
             return 1
     window = _build_window(ns, project_dir)
-    fps, actions = _plan(ns, project_dir, manifest, fps, window, selected)
+    fps, actions = _plan(ns, project_dir, manifest, fps, window, selected, dateless=dateless)
     write_fingerprints_file(fps, out_file)
     models_to_build, reused_models = compute_dbt_select_for_build(actions)
 
@@ -1017,12 +1071,17 @@ def cmd_run(ns: argparse.Namespace) -> int:
             return rc
 
     manifest = _load_manifest(project_dir)
+    manifest, dateless = _without_interval_dates(manifest, project_dir, _compile_args(ns), _user_vars(ns))
     # A windowed run may only refresh tables of its own window, never a complete one the environment reuses.
     plain = fps = _fingerprints(manifest, ns)
     window = _build_window(ns, project_dir)
     keys: dict[str, tuple[str, ...]] = {}
     if window:
-        keys = {uid: (_window_key(window),) for uid, fp in plain.items() if fp.materialized in _TABLE_TYPES}
+        keys = {
+            uid: (_window_key(window),)
+            for uid, fp in plain.items()
+            if fp.materialized in _TABLE_TYPES and uid not in dateless
+        }
         fps = _rename_nodes(manifest, plain, keys)
 
     if ns.state_file:
@@ -1049,7 +1108,7 @@ def cmd_run(ns: argparse.Namespace) -> int:
         built = {uid for uid in keys if selected is None or plain[uid].name in selected}
         stale = {uid for uid, fp in fps.items() if env_state.get(fp.name) != fp.fingerprint}
         own = _built_from_other_data(manifest, plain, built, stale)
-        keys.update(dict.fromkeys(own, (_window_key(window), ns.env)))
+        keys.update({uid: ((ns.env,) if uid in dateless else (_window_key(window), ns.env)) for uid in own})
         fps = _rename_nodes(manifest, plain, keys)
     write_fingerprints_file(fps, project_dir / ".dbt_virtual" / "fingerprints.json")
     candidates = sorted(
@@ -1157,6 +1216,7 @@ def cmd_promote(ns: argparse.Namespace) -> int:
             if rc != 0:
                 return rc
         manifest = _load_manifest(project_dir)
+        manifest, _ = _without_interval_dates(manifest, project_dir, ["compile", "--target", compile_target], {})
         fps = compute_manifest_fingerprints(manifest, known_schemas=ns.known_schemas)
         op_args["expected_fps_json"] = json.dumps({fp.name: fp.fingerprint for fp in fps.values()})
     return _run_locked_operation(
@@ -1398,7 +1458,8 @@ def cmd_adopt(ns: argparse.Namespace) -> int:
             return rc
 
     manifest = _load_manifest(project_dir)
-    fps = _fingerprints(manifest, ns)
+    hashed, _ = _without_interval_dates(manifest, project_dir, ["compile"], {})
+    fps = _fingerprints(hashed, ns)
     fp_map = {v.name: v.fingerprint for v in fps.values()}
 
     op_args = {
