@@ -702,7 +702,7 @@ def test_interval_days_are_recorded_and_inherited(tmp_path: Path) -> None:
         "    partition_by={'field': 'day', 'data_type': 'date'}, partitions=[\"date '2026-01-09'\"],\n"
         "    pre_hook=['{{ dbt_virtual.check_run_lease() }}'],\n"
         "    meta={'dbt_virtual': {'interval': {'column': 'day', 'start': '2026-01-01'}}}) }}\n"
-        "select date '2026-01-09' as day, 1 as id\n"
+        "select day, 1 as id from unnest([date '2026-01-01', date '2026-01-09', date '2026-01-10']) as day\n"
     )
     p = BqProject(tmp_path, {"events": events})
     yml = p.dir / "dbt_project.yml"
@@ -724,12 +724,13 @@ def test_interval_days_are_recorded_and_inherited(tmp_path: Path) -> None:
     )
     try:
         run("prod", "aaaaaaaaaaaa", {})
-        # Without a window, the days between the first and the last row.
-        assert p.query(days.format(env="prod")) == [("2026-01-09", "2026-01-10", "built")]
+        # Without a window, the days from `start` to the day before the last with rows.
+        assert p.query(days.format(env="prod")) == [("2026-01-01", "2026-01-10", "built")]
         run("staging", "bbbbbbbbbbbb", {"from_day": "2026-01-05", "to_day": "2026-01-07"})
         assert p.query(days.format(env="staging")) == [
+            ("2026-01-01", "2026-01-05", "inherited"),
             ("2026-01-05", "2026-01-07", "built"),
-            ("2026-01-09", "2026-01-10", "inherited"),
+            ("2026-01-07", "2026-01-10", "inherited"),
         ]
         # Days that stay keep the creation time of the table, also through a second window.
         run("staging", "bbbbbbbbbbbb", {"from_day": "2026-01-03", "to_day": "2026-01-04"})
@@ -752,13 +753,13 @@ def test_interval_days_are_recorded_and_inherited(tmp_path: Path) -> None:
             ("2026-01-05", "2026-01-06", "built"),
             ("2026-01-07", "2026-01-08", "built"),
         ]
-        # A clone of a table without recorded days inherits from its first day with rows to the day before the last.
-        p.query(f"insert into `{PROJECT}.{p.physical}.events__aaaaaaaaaaaa` (day, id) values (date '2026-01-04', 2)")
+        # A clone of a table without recorded days inherits the same days, read from its partitions.
         p.query(f"delete from `{PROJECT}.{p.physical}._intervals` where true")
         run("staging", "cccccccccccc", {"from_day": "2026-01-02", "to_day": "2026-01-03"})
         assert p.query(days.format(env="staging")) == [
+            ("2026-01-01", "2026-01-02", "inherited"),
             ("2026-01-02", "2026-01-03", "built"),
-            ("2026-01-04", "2026-01-09", "inherited"),
+            ("2026-01-03", "2026-01-10", "inherited"),
         ]
     finally:
         p.drop_everything()

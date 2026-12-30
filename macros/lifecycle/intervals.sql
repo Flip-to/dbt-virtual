@@ -624,18 +624,12 @@
       block, a macro). With one, a day without rows is a day that was written and is empty. -#}
   {%- set whole_table = dbt_virtual.interval_window() is none -%}
   {%- set checked = dbt_virtual.this_run().get('interval_models', []) -%}
-  {%- set with_rows = {} -%}
-  {%- if whole_table -%}
-    {%- set nodes = [] -%}
-    {#- Only what was written: the table of a failed first build is not there. -#}
-    {%- for uid in pending if uid in checked and (ran[uid].status | string | lower).split('.')[-1] == 'success' -%}
-      {%- do nodes.append(ran[uid].node) -%}
-    {%- endfor -%}
-    {%- for identifier, days in dbt_virtual.days_with_rows(nodes).items() -%}
-      {%- set last = modules.datetime.datetime.strptime(days[1], '%Y-%m-%d') + modules.datetime.timedelta(days=1) -%}
-      {%- do with_rows.update({identifier: [days[0], last.strftime('%Y-%m-%d')]}) -%}
-    {%- endfor -%}
-  {%- endif -%}
+  {%- set written = {} -%}
+  {%- for uid in pending if uid in checked and (ran[uid].status | string | lower).split('.')[-1] == 'success' -%}
+    {%- do written.update({uid: ran[uid].node}) -%}
+  {%- endfor -%}
+  {#- Only of what was written: the table of a failed first build is not there. -#}
+  {%- set whole = dbt_virtual.whole_days(written.values() | list) if whole_table else {} -%}
   {%- set before = dbt_virtual.this_run().get('interval_parents', {}) -%}
   {%- set writes = {} -%}
   {#- `results` is in the order the models finished, so a child sees what this run recorded for its parents. -#}
@@ -644,10 +638,10 @@
     {%- set ancestors = dbt_virtual.virtual_ancestors(node)['virtual'] -%}
     {%- set relation, identifier = dbt_virtual.interval_table_of(node) -%}
     {%- set built = namespace(days=[]) -%}
-    {%- if (ran[uid].status | string | lower).split('.')[-1] == 'success' and uid in checked -%}
+    {%- if uid in written -%}
       {%- set built.days = [[row['start'], row['end']]] -%}
       {%- if whole_table -%}
-        {%- set built.days = dbt_virtual.intersect_days(built.days, [with_rows[identifier]] if identifier in with_rows else []) -%}
+        {%- set built.days = dbt_virtual.intersect_days(built.days, [whole[identifier]] if identifier in whole else []) -%}
       {%- endif -%}
       {%- set lookback = dbt_virtual.interval_declaration(node).get('lookback', 0) | int -%}
       {%- for parent in ancestors -%}
@@ -722,8 +716,9 @@
 {% macro inherit_intervals(clones, sources) -%}
   {#- The days of the tables cloned in this run (`clones`: [node, source table name]): those recorded for the source and
       not written since `sources` was read. A source that was never tracked is trusted as complete (it is not
-      `partial`, or it would not be cloned) from its first day with rows (not before `start`) to the day before the last. The time
-      a table was written or registered would not do: a promotion, a clone or a new description moves it too. -#}
+      `partial`, or it would not be cloned) for the days `whole_days` finds. The time the table was last
+      written, where the warehouse gives one, is only an upper bound (rows can have future dates): a promotion, a clone
+      or a new description moves it too. -#}
   {%- set by_schema = {} -%}
   {%- for node, source in clones if dbt_virtual.records_days(node) -%}
     {%- do by_schema.setdefault(dbt_virtual.physical_schema_for_node(node), []).append([node, source]) -%}
@@ -742,7 +737,7 @@
     {%- for node, source in pairs if not dbt_virtual.is_tracked(now.get(read['schema'] ~ '.' ~ source, [])) -%}
       {%- do untracked.append(node) -%}
     {%- endfor -%}
-    {%- set with_rows = dbt_virtual.days_with_rows(untracked) -%}
+    {%- set whole = dbt_virtual.whole_days(untracked) -%}
     {%- set values = [] -%}
     {%- set tables = [] -%}
     {%- for node, source_table in pairs -%}
@@ -758,9 +753,9 @@
           {%- do values.append(dbt_virtual.interval_value_sql(name, fp, identifier, {'origin': 'inherited',
             'start': row['start'], 'end': row['end'], 'recorded_at': row['recorded_at'], 'created_at': created_at})) -%}
         {%- endfor -%}
-      {%- elif identifier in with_rows -%}
-        {%- set start = [with_rows[identifier][0], dbt_virtual.interval_start(node)] | max -%}
-        {%- set end = [with_rows[identifier][1], run_started_at.strftime('%Y-%m-%d')] | min -%}
+      {%- elif identifier in whole -%}
+        {%- set start = whole[identifier][0] -%}
+        {%- set end = [whole[identifier][1], run_started_at.strftime('%Y-%m-%d')] | min -%}
         {%- set modified = read['times'].get(source, {}).get('modified') -%}
         {%- if modified -%}
           {%- set end = [end, dbt_virtual.parse_day(modified, false)] | min -%}
@@ -776,14 +771,28 @@
 {%- endmacro %}
 
 
-{% macro days_with_rows(nodes) -%}
-  {#- {`schema.table`: [first, last] day of `interval.column` in the table, from its `start`}, in one statement per
-      schema on BigQuery (partition metadata) and one in all elsewhere. -#}
+{% macro whole_days(nodes) -%}
+  {#- {`schema.table`: [start, end)}: the days between the first and the last one with rows of `interval.column`. Those
+      two can hold a part of the day (a model that keeps the last 30 x 24 hours), so they do not count, except a first
+      day that is the declared `start`. One statement per schema on BigQuery (partition metadata), one in all elsewhere. -#}
+  {%- set starts = {} -%}
+  {%- for node in nodes -%}
+    {%- do starts.update({dbt_virtual.interval_table_of(node)[1]: dbt_virtual.interval_start(node)}) -%}
+  {%- endfor -%}
   {%- set found = {} -%}
   {%- for sql in dbt_virtual.days_with_rows_sql(nodes) if nodes -%}
     {%- set rows = run_query(sql) -%}
     {%- for r in (rows.rows if rows else []) if r[1] is not none -%}
-      {%- do found.update({r[0]: [dbt_virtual.parse_day(r[1], true), dbt_virtual.parse_day(r[2], false)]}) -%}
+      {%- set first = dbt_virtual.parse_day(r[1], false) -%}
+      {%- set last = dbt_virtual.parse_day(r[2], false) -%}
+      {%- if first < last -%}
+        {%- if first > starts[r[0]] -%}
+          {%- set first = (modules.datetime.date.fromisoformat(first) + modules.datetime.timedelta(days=1)).isoformat() -%}
+        {%- endif -%}
+        {%- if first < last -%}
+          {%- do found.update({r[0]: [first, last]}) -%}
+        {%- endif -%}
+      {%- endif -%}
     {%- endfor -%}
   {%- endfor -%}
   {{ return(found) }}

@@ -53,7 +53,7 @@ class Registry:
         self.tables: dict[str, str] = {}  # the table a pointer names, when not the current version's
         self.fps: dict[str, str] = {}
         self.first_day: str | None = "2026-01-01"
-        self.last_day: str | None = "2026-01-10"
+        self.last_day: str | None = "2026-01-11"
         h.query_executor = self._answer
         for n in nodes:
             h.existing_relations.add(("proj", "phys", n["alias"]))
@@ -311,8 +311,11 @@ def test_without_interval_vars_no_run_looks_at_the_intervals_table() -> None:
     r.h.adapter_extras["get_columns_in_relation"] = lambda rel: (seen.append(rel.identifier), current)[1]
     r.h.call_macro("migrate_registry_if_old", None, "phys")
     assert seen == ["_releases", "_intervals"] and any("run_id" in q for q in r.h.executed_queries)  # cut off after `origin`
+    r.h.call_macro("migrate_registry_if_old", None, "phys")  # e.g. for the next view
+    assert seen == ["_releases", "_intervals", "_releases"]
     seen.clear()
     r.h.executed_queries.clear()
+    r.h.call_macro("this_run").clear()
     del r.h.vars_dict["dbt_virtual"]["interval_vars"]
     r.h.call_macro("migrate_registry_if_old", None, "phys")
     assert seen == ["_releases"] and not r.h.executed_queries
@@ -339,10 +342,10 @@ def test_inputs_are_checked_when_leases_are_off() -> None:
         r.h.call_macro("acquire_run_leases")
 
 
-def test_a_clone_of_a_table_without_days_starts_at_its_first_row() -> None:
+def test_a_clone_of_a_table_without_days_starts_after_its_first_day() -> None:
     r = Registry(_node("events"))
     r.first_day, r.last_day = "2026-01-04", "2026-01-08"
-    assert _inherit(r) == [("inherited", "04", "08")]
+    assert _inherit(r) == [("inherited", "05", "08")]  # the first day can hold only its last hours
 
 
 def test_a_parent_that_was_partial_when_the_run_started_records_nothing() -> None:
@@ -359,8 +362,11 @@ def test_a_parent_that_was_partial_when_the_run_started_records_nothing() -> Non
 @pytest.mark.parametrize(
     ("first", "last", "recorded"),
     [("2026-01-01", "2026-01-11", ("01", "11")),
-     ("2026-01-08", "2026-01-11", ("08", "11")),  # a start of its own, e.g. var('from_day', none) or '2026-01-08'
-     ("2026-01-01", "2026-01-05", ("01", "06")),
+     ("2026-01-08", "2026-01-11", ("09", "11")),  # a start of its own, e.g. var('from_day', none) or '2026-01-08'
+     ("2026-01-01", "2026-01-05", ("01", "05")),
+     ("2026-01-01", "9999-12-31", ("01", "11")),
+     ("2026-01-04", "2026-01-05", None),
+     ("9999-12-31", "9999-12-31", None),
      (None, None, None)],
 )
 def test_a_run_without_a_window_records_only_the_days_between_its_first_and_last_row(first, last, recorded) -> None:

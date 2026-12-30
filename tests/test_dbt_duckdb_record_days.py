@@ -118,10 +118,10 @@ def test_empty_removes_the_days_it_writes_and_a_failed_run_records_none(project)
 
 
 def test_a_run_without_a_window_on_a_tracked_table_is_refused(tmp_path, capfd: pytest.CaptureFixture) -> None:
-    nodefault = CONFIG % "" + "select date '2026-01-02' as day\n"
+    nodefault = CONFIG % "" + "select date '2026-01-01' as day union all select date '2026-01-03'\n"
     p = Project(tmp_path, {"parent": nodefault}, project_yml=YML)
     assert p.cli("build", "--env", "staging") == 0
-    assert _days(p, "parent") == [("02", "03", "built")]  # the only day it has rows for
+    assert _days(p, "parent") == [("01", "03", "built")]  # up to its last day with rows
     capfd.readouterr()
     assert p.cli("build", "--env", "staging") != 0
     assert "no window is set" in capfd.readouterr().out
