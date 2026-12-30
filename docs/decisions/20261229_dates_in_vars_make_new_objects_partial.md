@@ -44,7 +44,7 @@ Their DDL, stored in `_releases` under that fingerprint, is never used for a com
 view or routine that the target holds as `partial`. A release built again without the window loses its partial rows. When
 only a partial build recorded the DDL of a complete view or routine, the release is not sealed (`init-env` warns).
 A rollback records the table's latest registered quality; the release row counts only when that
-registration has no quality (written before the column existed).
+table has no registration with a quality (written by `adopt`, or before the column existed).
 A view or routine is taken from the release's complete row when it has one.
 A run that rebuilds a table over a window marks every registration of that table, so the mark outlives the pointer of the
 environment that ran it (two more statements, only when such a table was rebuilt). For a table, `promote`

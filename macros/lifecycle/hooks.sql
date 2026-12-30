@@ -932,12 +932,13 @@
 
 {% macro physical_table_quality(phys_schema, database=none) -%}
   {#- {physical table: `build_quality` of its latest registration}, for every table an environment or release
-      points at. The value is none in rows older than the column, and when the registry lacks it. -#}
+      points at. A row without a quality (`adopt` writes none, and rows can be older than the column) says nothing
+      about the table, so it never wins over one that has it; the value is none when no row has it. -#}
   {%- set quality = 'build_quality' if dbt_virtual.registry_has_build_quality(phys_schema, database or dbt_virtual.active_database()) else 'NULL AS build_quality' -%}
   {#- One row per table comes back: `_releases` keeps every release ever built. -#}
   {%- set quality_query -%}
     SELECT physical_identifier, build_quality FROM (
-      SELECT physical_identifier, build_quality, ROW_NUMBER() OVER (PARTITION BY physical_identifier ORDER BY ts DESC) AS rn FROM (
+      SELECT physical_identifier, build_quality, ROW_NUMBER() OVER (PARTITION BY physical_identifier ORDER BY CASE WHEN build_quality IS NULL THEN 1 ELSE 0 END, ts DESC) AS rn FROM (
       SELECT physical_identifier, {{ quality }}, updated_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_environments', database) }} WHERE resource_type = 'model'
       UNION ALL
       SELECT physical_identifier, {{ quality }}, created_at AS ts FROM {{ dbt_virtual.registry_relation(phys_schema, '_releases', database) }} WHERE resource_type = 'model'

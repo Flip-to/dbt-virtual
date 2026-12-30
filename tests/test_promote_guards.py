@@ -272,6 +272,10 @@ def test_export_state_lists_partial_physical_tables_by_latest_registration() -> 
     con.execute("insert into analytics_physical._environments values ('p.e', 'full', 'model', '2026-01-02')")
     query = next(q for q in harness.executed_queries if "ROW_NUMBER" in q)
     assert con.execute(re.sub(r"`[^`]*`\.`|`", "", query)).fetchall() == [("p.e", "full")]
+    # A later row without a quality (`adopt`) does not clear the mark of a table built over a window.
+    con.execute("insert into analytics_physical._environments values ('p.e', 'partial', 'model', '2026-01-03')")
+    con.execute("insert into analytics_physical._releases values ('p.e', null, 'model', '2026-01-04')")
+    assert con.execute(re.sub(r"`[^`]*`\.`|`", "", query)).fetchall() == [("p.e", "partial")]
 
 
 def _node(name: str, sql: str) -> dict:
