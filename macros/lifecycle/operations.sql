@@ -1762,7 +1762,7 @@
 
   {%- set qualities = {} -%}
   {%- set own_rows = {} -%}
-  {%- set rel_rows = run_query("SELECT model_name, build_quality, fingerprint, source_environment, status, resource_type FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND status != 'expired' ORDER BY created_at ASC") -%}
+  {%- set rel_rows = run_query("SELECT model_name, build_quality, fingerprint, source_environment, status FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND status != 'expired' ORDER BY created_at ASC") -%}
   {%- if rel_rows -%}
     {%- for row in rel_rows.rows -%}
       {%- if dbt_virtual.row_value(row, 3) == env -%}
@@ -1789,7 +1789,7 @@
   {#- A release built again can hold several versions of an object, and all of them would be promoted. The one this
       build planned stays, or comes from the pointer when a reused object has no row: the newest row can be of a
       build that failed. Rows of a promoted release are kept: they are what a rollback to it restores. -#}
-  {%- set superseded = {'model': [], 'other': []} -%}
+  {%- set superseded = [] -%}
   {%- for name, rows in own_rows.items() -%}
     {%- set ptr_fp = env_ptrs.get(name, {}).get('fingerprint') -%}
     {%- set current = (models_map.get(name) or {}).get('fingerprint') or ptr_fp -%}
@@ -1804,7 +1804,7 @@
         {%- if row[2] == current or (row[4] != 'candidate' and current not in recorded) -%}
           {%- do kept.append(row) -%}
         {%- elif row[4] == 'candidate' -%}
-          {%- do superseded['model' if row[5] == 'model' else 'other'].append("(model_name = '" ~ name ~ "' AND fingerprint = '" ~ row[2] ~ "')") -%}
+          {%- do superseded.append("(model_name = '" ~ name ~ "' AND fingerprint = '" ~ row[2] ~ "')") -%}
         {%- endif -%}
       {%- endfor -%}
     {%- else -%}
@@ -1885,18 +1885,13 @@
     {{ exceptions.raise_compiler_error("dbt-virtual snapshot-release [" ~ release_id ~ "]: only a partial build recorded the DDL of " ~ (no_ddl | join(', ')) ~ ", which can hold its window. Run `dbt-virtual build --env " ~ env ~ " --release " ~ release_id ~ " --select " ~ (no_ddl | join(' ')) ~ "` without a window and without `--state-file`.") }}
   {%- endif -%}
 
-  {#- Only now, because the DDL templates were read above. The row of a view or routine leaves the release but stays in
-      the table: it can hold the only copy of the DDL of a version that some environment still points at. -#}
-  {%- for kind, change in {
-    'model': 'DELETE FROM ' ~ releases_rel,
-    'other': 'UPDATE ' ~ releases_rel ~ " SET status = 'expired', release_id = '" ~ release_id ~ ":superseded'"
-  }.items() -%}
-    {%- for conditions in superseded[kind] | unique | batch(200) -%}
-      {%- do dbt_virtual.exec_sql_statement(
-        change ~ " WHERE release_id = '" ~ release_id ~ "' AND source_environment = '" ~ env
-        ~ "' AND status = 'candidate' AND (" ~ (conditions | join(' OR ')) ~ ")"
-      ) -%}
-    {%- endfor -%}
+  {#- Superseded rows leave the release but stay in the table: `virtual_gc` finds an old table by its row, and the row
+      of a view or routine can hold the only copy of the DDL of a version that some environment still points at. -#}
+  {%- for conditions in superseded | unique | batch(200) -%}
+    {%- do dbt_virtual.exec_sql_statement(
+      "UPDATE " ~ releases_rel ~ " SET status = 'expired', release_id = '" ~ release_id ~ ":superseded' WHERE release_id = '"
+      ~ release_id ~ "' AND source_environment = '" ~ env ~ "' AND status = 'candidate' AND (" ~ (conditions | join(' OR ')) ~ ")"
+    ) -%}
   {%- endfor -%}
   {#- Rows `drop-env` expired: this build reopened the environment under the same release. Deleted only now, too. -#}
   {%- do dbt_virtual.exec_sql_statement(
