@@ -303,3 +303,26 @@ def test_a_view_cut_by_the_cli_start_is_partial_although_prod_holds_it_complete(
     )
     assert "built partially" in refused.stdout
     assert proj.query("SELECT count(*) FROM analytics.recent") == [(10,)]
+
+
+def test_a_cut_view_or_table_does_not_reach_prod_through_a_complete_release(make_project) -> None:  # noqa: F811
+    """The view's DDL is stored under the same fingerprint, and `run` rebuilds a release's table without a release."""
+    start = "'{{ var('_dbt_virtual_start', '2026-01-01') }}'"
+    proj = make_project({
+        "recent": f"{{{{ config(materialized='view') }}}}\nselect * from ({DAYS}) where day >= {start}\n",
+        "totals": f"{{{{ config(materialized='table') }}}}\nselect * from ({DAYS}) where day >= {start}\n",
+    })  # fmt: skip
+    state = proj.dir / "state.json"
+    promote = {"from_env": "staging", "to_env": "prod"}
+    assert proj.cli("build", "--env", "staging", "--release", "r1") == 0
+    assert proj.cli("build", "--env", "pr_7", "--target", "staging", "--release", "p1", "--select", "recent", "--start", "2026-01-08") == 0
+    assert proj.cli("status", "--env", "staging", "--output", str(state)) == 0
+    assert proj.cli("build", "--env", "staging", "--release", "r2", "--state-file", str(state)) == 0
+    proj.operation("virtual_promote", {**promote, "release_id": "r2"})
+    assert proj.query("SELECT count(*) FROM analytics.recent") == [(10,)]
+    proj.operation("virtual_init_env", {"env": "pr_8", "from_env": "prod"})
+    assert proj.query("SELECT count(*) FROM analytics_pr_8.recent") == [(10,)]
+
+    assert proj.cli("run", "--env", "staging", "--select", "totals", "--start", "2026-01-08") == 0
+    refused = proj.operation("virtual_promote", {**promote, "release_id": "r1"}, expect_ok=False)
+    assert "built partially" in refused.stdout and "totals" in refused.stdout

@@ -39,6 +39,8 @@ does not: `gc` can drop its table, and a later windowed build would create it ag
 question. The owner answered it on 2026-12-29: count them. A model that reads them holds a window, its fingerprint does
 not change with it, and nothing else kept it out of production. For the same reason every view and routine such a run
 deploys is `partial`, also when an environment holds the same fingerprint as complete: that one may read other days.
+Their DDL, stored in `_releases` under that fingerprint, is never used for a complete release or a new environment. And
+`promote` also refuses a complete release when a later run rebuilt one of its tables over a window.
 
 ## Why
 
@@ -69,9 +71,11 @@ costs a rebuild or one line of config.
 - A model that reads no date var keeps its fingerprint, so a windowed build can share its table with production;
   production's next run without a window then stops until `--full-refresh`. Who may write into a shared table is
   PR 6 of the spec.
-- Extra registry reads, per location (per model with `registry_write_mode: per_model`): one when the run builds an
-  incremental model, one when it has a date window, and one when an incremental table was `partial` or, with a window,
+- Extra registry reads, per location (per model with `registry_write_mode: per_model`, and always per virtual view):
+  one when the run builds an incremental model, one when it has a date window (with `--start` / `--end`, only when it
+  adds to an incremental table), and one when an incremental table was `partial` or, with a window,
   registered at all. A run that `partial_build_vars` or `--empty` marks reads nothing. Completing a release reads once.
+  `promote` reads each table's latest quality once per location (twice with several locations).
   The quality is written in the rows' own statements, with no `UPDATE` after them.
 - Still not seen: windows given as numbers, environment variables or `dbt_project.yml` vars.
 - A table recorded as complete, overwritten over a window by a build that stops before it registers, stays recorded
@@ -89,3 +93,6 @@ The spec proposes it (session 063ef052-160e-4993-bb03-b089ee12c219); implemented
 01JdL4wNRVUN2WxXaioqombc, which chose that only pointers prove a table existed and recorded the owner's choice to stop
 instead of rebuilding. The review of the PR (session 063ef052-160e-4993-bb03-b089ee12c219) added the rule for tables
 that are gone. The owner asked for the PRs to be reviewed and merged on 2026-12-29; no second person read this one.
+
+PR 64 (session 063ef052-160e-4993-bb03-b089ee12c219): the owner chose to count `--start` / `--end`. That every view and
+routine is then `partial` came from the review of that PR; the owner has not reviewed it.

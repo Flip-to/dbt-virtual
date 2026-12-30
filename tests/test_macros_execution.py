@@ -799,6 +799,7 @@ def test_virtual_promote_rollback_init_drop_and_gc_operations() -> None:
             ]
         )
     )
+    harness.query_responses.append(FakeResult([]))  # latest quality of each table
     # Existing pointers in `prod` (includes an obsolete `legacy_view` that should be demoted,
     # and `udf_double` already at `fpudf` pointing to `analytics.udf_double` which should skip redundant DDL re-execution!)
     harness.query_responses.append(
@@ -1265,6 +1266,7 @@ def test_promote_keeps_project_models_missing_from_the_release() -> None:
     harness.query_responses.extend(
         [
             FakeResult([("changed", "model", "fp2", "analytics_physical.changed__fp2", None, 2)]),
+            FakeResult([]),  # latest quality of each table
             FakeResult(
                 [
                     ("changed", "model", "fp1", "analytics_physical.changed__fp1"),

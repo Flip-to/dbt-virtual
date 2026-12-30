@@ -39,6 +39,12 @@
 {%- endmacro %}
 
 
+{% macro has_cli_window() -%}
+  {#- `dbt-virtual build` / `run` got `--start` or `--end`. -#}
+  {{ return(true if var('_dbt_virtual_start', none) or var('_dbt_virtual_end', none) else false) }}
+{%- endmacro %}
+
+
 {% macro date_window_vars() -%}
   {#-
     Names of the `--vars` whose value holds a date: the package cannot know which vars are windows, so any date
@@ -56,7 +62,7 @@
   {%- if args.get('sample') -%}
     {%- do found.append('--sample') -%}
   {%- endif -%}
-  {%- if var('_dbt_virtual_start', none) or var('_dbt_virtual_end', none) -%}
+  {%- if dbt_virtual.has_cli_window() -%}
     {%- do found.append('--start / --end') -%}
   {%- endif -%}
   {%- set given = args.get('vars') -%}
@@ -200,7 +206,8 @@
 {% macro registry_before_write(phys_schema, nodes) -%}
   {#-
     What the registry says about `nodes` before this run writes, for `object_build_quality`. Each read is a job on
-    BigQuery, so each is made only when its answer is used: `pointers` (environment rows) with a date window,
+    BigQuery, so each is made only when its answer is used: `pointers` (environment rows) with a date window
+    (with `--start` / `--end`, only for a node that appends: views and routines are `partial` anyway),
     and `tables` ({physical table: latest quality}) when a node appends to its table. A table of
     `note_created_tables` is left out of `tables`: its rows describe the one that was gone.
   -#}
@@ -215,7 +222,8 @@
     {%- if dbt_virtual.appends_to_table(node) -%}
       {%- do appended.append(dbt_virtual.node_attr(node, 'alias', name) or name) -%}
     {%- endif -%}
-    {%- if dbt_virtual.node_attr(dbt_virtual.node_attr(node, 'config', {}), 'materialized', '') != 'table' -%}
+    {%- if dbt_virtual.appends_to_table(node) or (not dbt_virtual.has_cli_window()
+          and dbt_virtual.node_attr(dbt_virtual.node_attr(node, 'config', {}), 'materialized', '') != 'table') -%}
       {%- do names.append(dbt_virtual.sql_string_literal(name)) -%}
     {%- endif -%}
   {%- endfor -%}
@@ -269,7 +277,7 @@
     {{ return('partial') }}
   {%- endif -%}
   {#- The fingerprint is computed without `--start` / `--end`, so a complete view with the same one proves nothing. -#}
-  {%- if resource_type != 'model' and (var('_dbt_virtual_start', none) or var('_dbt_virtual_end', none)) -%}
+  {%- if resource_type != 'model' and dbt_virtual.has_cli_window() -%}
     {{ return('partial') }}
   {%- endif -%}
   {%- set name = dbt_virtual.node_attr(node, 'name', '') -%}
@@ -311,10 +319,11 @@
 {%- endmacro %}
 
 
-{% macro promotion_guard_problems(rows, to_env, release_id, expected_fps, allow_unsealed, require_sealed, build_quality_index, sealed_at_index) -%}
+{% macro promotion_guard_problems(rows, to_env, release_id, expected_fps, allow_unsealed, require_sealed, build_quality_index, sealed_at_index, table_quality={}) -%}
   {#- Returns a list of reasons the registry rows of one release (or environment) must not be
       promoted. Rows are `model_name, resource_type, fingerprint, ...`; the guard columns are read
-      with `row_value`, so a row without them (older callers) counts as full and legacy. -#}
+      with `row_value`, so a row without them (older callers) counts as full and legacy. `table_quality`
+      (`physical_table_quality`) makes a table partial whose latest registration is. -#}
   {%- set problems = [] -%}
 
   {%- if expected_fps is string -%}
@@ -341,7 +350,7 @@
   {%- set tracked = namespace(value=false, sealed=false) -%}
   {%- for row in rows -%}
     {%- set quality = dbt_virtual.row_value(row, build_quality_index) -%}
-    {%- if quality == 'partial' -%}
+    {%- if quality == 'partial' or (row[1] == 'model' and table_quality.get((row[3] or '').split('.')[-1]) == 'partial') -%}
       {%- do partial.append(row[0]) -%}
     {%- endif -%}
     {%- if quality is not none -%}

@@ -144,6 +144,14 @@ def test_promote_refuses_partial_rows() -> None:
         env_harness.call_macro("virtual_promote", from_env="staging", to_env="prod", release_id="")
 
 
+def test_promote_refuses_a_complete_release_whose_table_was_rebuilt_partially_since() -> None:
+    harness = _harness()
+    latest = [("analytics_physical.orders__fp1", "full"), ("analytics_physical.events__fp2", "partial")]
+    harness.query_responses.extend([FakeResult(_release_rows()), FakeResult(latest)])
+    with pytest.raises(RuntimeError, match=r"built partially.*: events\."):
+        harness.call_macro("virtual_promote", from_env="staging", to_env="prod", release_id="r1")
+
+
 def test_promote_resets_a_stale_partial_flag_of_the_target_pointer() -> None:
     harness = _harness()
     _promote(harness, _release_rows())

@@ -626,8 +626,9 @@
   {%- else -%}
     {%- set query -%}
       {#- Routines need their DDL template to be deployed into `to_env` (e.g. `init-env`); take it
-          from any release that recorded the same routine fingerprint. `CAST(NULL AS STRING)` also
-          failed on PostgreSQL. -#}
+          from any release that recorded the same routine fingerprint, but not from a partial build, whose
+          DDL can hold its window (a partial row of `from_env` is refused below). `CAST(NULL AS STRING)`
+          also failed on PostgreSQL. -#}
       SELECT
         e.model_name,
         e.resource_type,
@@ -639,6 +640,7 @@
           WHERE r.model_name = e.model_name
             AND r.resource_type = e.resource_type
             AND r.fingerprint = e.fingerprint
+            AND COALESCE(r.build_quality, 'full') != 'partial'
         ) AS routine_ddl_template,
         CASE e.resource_type
           WHEN 'function' THEN 1
@@ -701,9 +703,11 @@
     {%- do dbt_virtual.virtual_data_diff(from_env=from_env, to_env=to_env, release_id=release_id, max_mismatch_pct=data_diff_max_mismatch_pct, location=location, source_database=(src_db if cross else ''), source_schema=(src_schema if cross else '')) -%}
   {%- endif -%}
 
+  {#- A run without a release can have rebuilt a table of this one over a window since. -#}
+  {%- set table_quality = dbt_virtual.physical_table_quality(src_schema, src_db) if release_rows | selectattr(1, 'equalto', 'model') | list | length > 0 else {} -%}
   {#- Nothing left to deploy is not an unsealed or stale release. -#}
   {%- set guard_problems = dbt_virtual.promotion_guard_problems(
-    release_rows, to_env, release_id, expected_fps_json, allow_unsealed, require_sealed, 7, 8 if release_id != '' else none
+    release_rows, to_env, release_id, expected_fps_json, allow_unsealed, require_sealed, 7, 8 if release_id != '' else none, table_quality
   ) if release_rows | length > 0 else [] -%}
   {%- if guard_problems | length > 0 -%}
     {{ dbt_virtual.fail_releasing_lock(lock, to_env, owner, lock_location, "dbt-virtual promote refused (nothing was changed): " ~ (guard_problems | join(' | '))) }}
@@ -1768,17 +1772,19 @@
   {%- endfor -%}
 
   {%- set template_query -%}
-    SELECT model_name, fingerprint, routine_ddl_template
+    SELECT model_name, fingerprint, routine_ddl_template, build_quality
     FROM {{ releases_rel }}
     WHERE resource_type != 'model'
       AND routine_ddl_template IS NOT NULL
     ORDER BY created_at ASC
   {%- endset -%}
   {%- set template_rows = run_query(template_query) -%}
+  {#- The DDL of a partial build can hold its window: only a partial pointer takes it. -#}
   {%- set templates = {} -%}
+  {%- set partial_templates = {} -%}
   {%- if template_rows -%}
     {%- for row in template_rows.rows -%}
-      {%- do templates.update({row[0] ~ '|' ~ row[1]: row[2]}) -%}
+      {%- do (partial_templates if dbt_virtual.row_value(row, 3) == 'partial' else templates).update({row[0] ~ '|' ~ row[1]: row[2]}) -%}
     {%- endfor -%}
   {%- endif -%}
 
@@ -1792,7 +1798,11 @@
     {%- else -%}
       {%- set rtype = ptr['resource_type'] -%}
       {%- set tier = {'function': 1, 'model': 2, 'view': 2, 'table_function': 3}.get(rtype, 4) -%}
-      {%- set template = templates.get(model_name ~ '|' ~ ptr['fingerprint']) if rtype != 'model' else none -%}
+      {%- set template_key = model_name ~ '|' ~ ptr['fingerprint'] -%}
+      {%- set template = none if rtype == 'model' else templates.get(template_key) -%}
+      {%- if rtype != 'model' and ptr['build_quality'] == 'partial' -%}
+        {%- set template = partial_templates.get(template_key, template) -%}
+      {%- endif -%}
       {%- if (info or {}).get('fingerprint') and info.get('fingerprint') != ptr['fingerprint'] -%}
         {{ log("dbt-virtual snapshot-release [" ~ release_id ~ "]: " ~ model_name ~ " in env=" ~ env ~ " is at " ~ ptr['fingerprint'] ~ ", not the planned " ~ info.get('fingerprint') ~ "; recording the environment's version.", info=True) }}
       {%- endif -%}
