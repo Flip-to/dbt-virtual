@@ -696,7 +696,7 @@
 {%- endmacro %}
 
 
-{% macro promotion_days(rows, to_env, phys_schema, source_schema, source_database=none) -%}
+{% macro promotion_days(rows, to_env, phys_schema, source_schema, source_database=none, command='promote') -%}
   {#- For the release `rows` (`model_name, resource_type, fingerprint, physical_identifier, ...`): which tables
       are tracked, so promotion judges them by their days and not by `build_quality`, and which of those, about to
       become `to_env`'s table, miss days. One that `to_env` already uses is only reported. -#}
@@ -747,7 +747,7 @@
       {%- if missing -%}
         {%- set text = name ~ ' misses ' ~ dbt_virtual.describe_days(missing) -%}
         {%- if in_target.get(name) == identifier.split('.')[-1] -%}
-          {{ log("dbt-virtual promote [" ~ to_env ~ "] WARNING: " ~ text ~ "; " ~ to_env ~ " already uses this table.", info=True) }}
+          {{ log("dbt-virtual " ~ command ~ " [" ~ to_env ~ "] WARNING: " ~ text ~ "; " ~ to_env ~ " already uses this table.", info=True) }}
         {%- else -%}
           {%- do result['problems'].append(text) -%}
           {%- do result['missing'].append({'model': name, 'ranges': missing}) -%}
@@ -759,22 +759,49 @@
 {%- endmacro %}
 
 
-{% macro virtual_missing_days(from_env, to_env, release_id, location=none) -%}
-  {#- run-operation for `promote --fill`: the days that `promote` would find missing, and the fingerprints of the
-      release, as one `DBT_VIRTUAL_MISSING_JSON:` line. Changes nothing. -#}
+{% macro virtual_missing_days(from_env, to_env, release_id='', location=none) -%}
+  {#- run-operation for `promote --fill` and `plan`: what `promote` would refuse as incomplete, as one
+      `DBT_VIRTUAL_MISSING_JSON:` line: the days that tracked tables miss and the partial `table` models, with the
+      fingerprints of the release. Without `release_id`: the tables `from_env` points at. Changes nothing. -#}
   {%- set phys_schema = dbt_virtual.physical_schema_for(location) -%}
-  {%- set rows = run_query("SELECT model_name, resource_type, fingerprint, physical_identifier FROM "
-    ~ dbt_virtual.registry_relation(phys_schema, '_releases') ~ " WHERE release_id = " ~ dbt_virtual.sql_string_literal(release_id)
-    ~ " AND source_environment = " ~ dbt_virtual.sql_string_literal(from_env)) -%}
-  {%- if not rows or not rows.rows -%}
+  {%- set source = dbt_virtual.registry_relation(phys_schema, '_releases' if release_id else '_environments') -%}
+  {%- set where = ("release_id = " ~ dbt_virtual.sql_string_literal(release_id) ~ " AND source_environment = " if release_id else "environment = ")
+    ~ dbt_virtual.sql_string_literal(from_env) -%}
+  {%- set rows = [] -%}
+  {%- if release_id or adapter.get_relation(database=dbt_virtual.active_database(), schema=phys_schema, identifier='_environments') is not none -%}
+    {%- set found = run_query("SELECT model_name, resource_type, fingerprint, physical_identifier, build_quality FROM "
+      ~ source ~ " WHERE " ~ where) -%}
+    {%- set rows = found.rows if found else [] -%}
+  {%- endif -%}
+  {%- if release_id and not rows -%}
     {{ exceptions.raise_compiler_error("dbt-virtual: release '" ~ release_id ~ "' of environment '" ~ from_env ~ "' is not registered.") }}
   {%- endif -%}
   {%- set fingerprints = {} -%}
-  {%- for row in rows.rows -%}
+  {%- set partial = [] -%}
+  {%- for row in rows -%}
     {%- do fingerprints.update({row[0]: row[2]}) -%}
+    {%- set node = dbt_virtual.virtual_node_by_name(row[0]) if row[1] == 'model' and row[4] == 'partial' else none -%}
+    {%- if node is not none and dbt_virtual.node_attr(dbt_virtual.node_attr(node, 'config', {}), 'materialized', '') == 'table' -%}
+      {%- do partial.append(row[0]) -%}
+    {%- endif -%}
   {%- endfor -%}
-  {%- set days = dbt_virtual.promotion_days(rows.rows, to_env, phys_schema, phys_schema) -%}
-  {{ log("DBT_VIRTUAL_MISSING_JSON:" ~ tojson({'fingerprints': fingerprints, 'missing': days['missing']}), info=True) }}
+  {%- set days = dbt_virtual.promotion_days(rows, to_env, phys_schema, phys_schema, command='plan') -%}
+  {{ log("DBT_VIRTUAL_MISSING_JSON:" ~ tojson({'fingerprints': fingerprints, 'missing': days['missing'], 'partial': partial | sort}), info=True) }}
+{%- endmacro %}
+
+
+{% macro virtual_mark_rebuilt(from_env, release_id, models, location=none) -%}
+  {#- `promote --fill`: the release's row of a `table` model that was just rebuilt whole says `partial` still.
+      Only for a table that `from_env` now holds as `full` under the same physical name. -#}
+  {%- set phys_schema = dbt_virtual.physical_schema_for(location) -%}
+  {%- set names = [] -%}
+  {%- for name in models -%}
+    {%- do names.append(dbt_virtual.sql_string_literal(name)) -%}
+  {%- endfor -%}
+  {%- do dbt_virtual.exec_ddl_dml("UPDATE " ~ dbt_virtual.registry_relation(phys_schema, '_releases') ~ " SET build_quality = 'full'"
+    ~ " WHERE release_id = " ~ dbt_virtual.sql_string_literal(release_id) ~ " AND model_name IN (" ~ (names | join(', ')) ~ ")"
+    ~ " AND physical_identifier IN (SELECT e.physical_identifier FROM " ~ dbt_virtual.registry_relation(phys_schema, '_environments')
+    ~ " AS e WHERE e.environment = " ~ dbt_virtual.sql_string_literal(from_env) ~ " AND e.build_quality = 'full')") -%}
 {%- endmacro %}
 
 

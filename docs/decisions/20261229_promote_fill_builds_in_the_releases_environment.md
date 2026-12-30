@@ -17,7 +17,10 @@ it first.
 
 - The builds run in `--from`, with the fingerprints the release registered, and only when the code still has them.
 - One `dbt build` per continuous range; repeated while a build changes what is missing, then the normal promote.
-- The ranges are shown by `promote --fill --dry-run`.
+- The ranges are shown by `promote --fill --dry-run`; `plan` shows what the environment's current tables miss.
+- A `table` model held as `partial` is rebuilt with `--full-refresh` and no window. Parents go first: interval days
+  wait for partial tables above them, a table waits for the days above it. The release's row is then set to `full`
+  when `--from` holds that same table as `full`.
 
 ## Why
 
@@ -31,8 +34,8 @@ from the old parent. The spec says `plan` shows the ranges; `plan` has no releas
 
 ## Impact
 
-`--fill` spends warehouse time, bounded by `--max-fill-days`. Not covered: a `rebuild` or `preview_only` table built
-partially, another location (`--source-location`).
+`--fill` spends warehouse time, bounded by `--max-fill-days`. Not covered: a `table` model whose SQL renders the window (its name differs
+without one, so the release must be built again), another location (`--source-location`).
 
 ## Who
 

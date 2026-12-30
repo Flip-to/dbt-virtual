@@ -1362,6 +1362,14 @@
       {%- endif -%}
     {%- endif -%}
   {%- endfor -%}
+  {#- A rollback only moves views; say which tables it is about to serve miss days. -#}
+  {%- set day_rows = [] -%}
+  {%- for item in ordered -%}
+    {%- do day_rows.append([item['model_name'], item['resource_type'], item['fingerprint'], item['physical_identifier']]) -%}
+  {%- endfor -%}
+  {%- for text in dbt_virtual.promotion_days(day_rows, env, phys_schema, phys_schema, command='rollback')['problems'] -%}
+    {{ log("dbt-virtual rollback [" ~ env ~ "] WARNING: " ~ text ~ ".", info=True) }}
+  {%- endfor -%}
   {%- set rollback_names = [] -%}
   {%- for item in ordered -%}
     {%- set model_name = item['model_name'] -%}
