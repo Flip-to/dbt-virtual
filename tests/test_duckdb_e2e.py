@@ -168,10 +168,11 @@ def test_duckdb_full_virtual_lifecycle_e2e() -> None:
             }
         }
     }
+    harness.query_responses.append(FakeResult([]))  # the rows of release v2, read before anything is built
     harness.query_responses.append(FakeResult([("orders_metrics", f"analytics_physical.{phys_v1}")]))
     harness.executed_queries.clear()
     harness.call_macro("seed_incremental_clones")
-    for q_str in harness.executed_queries[1:]:  # skip the base-pointer SELECT that FakeResult answered
+    for q_str in harness.executed_queries[2:]:  # skip the two SELECTs that FakeResult answered
         exec_multi(q_str)
     con.execute(f"INSERT INTO analytics_physical.{phys_v2} VALUES ('store_3', 40)")
 

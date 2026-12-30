@@ -862,6 +862,9 @@ def cmd_build(ns: argparse.Namespace) -> int:
     dbt_vars["_dbt_virtual_seeded"] = []
     dbt_vars["_dbt_virtual_retry"] = []  # on-run-end leaves the failed incrementals here for `dbt retry`
     if ns.release:
+        if selected is not None:
+            # What `--select` leaves out cannot give an already promoted release another version.
+            dbt_vars["_dbt_virtual_selected"] = sorted(selected & by_name.keys())
         # Record every current virtual node in the release, not only what dbt built, so that
         # promote/rollback of this release do not demote REUSE models and unchanged routines.
         dbt_vars["_dbt_virtual_snapshot"] = True

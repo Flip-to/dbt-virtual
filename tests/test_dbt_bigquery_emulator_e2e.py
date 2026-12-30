@@ -348,6 +348,14 @@ def test_drop_env_frees_the_tables_of_its_releases_once_they_are_old_enough(tmp_
         assert p.query(f"select model_name, status from {releases} order by 1") == [
             ("one", "candidate"), ("two", "candidate")
         ]  # fmt: skip
+
+        # Changed code under the same release: the row of the first version leaves it but is kept.
+        p.write_models({"one": model % 3})
+        assert p.cli("build", "--env", "pr_a", "--release", "pr1-sha", "--select", "one") == 0
+        assert p.query(f"select release_id, model_name, status from {releases} where model_name = 'one' order by 1") == [
+            ("pr1-sha", "one", "candidate"), ("pr1-sha:superseded", "one", "expired")
+        ]  # fmt: skip
+        tables = p.tables(p.physical)
         assert p.cli("drop-env", "--env", "pr_a") == 0
 
         # Nothing refers to the tables any more, but they are younger than `--retention-days`.
@@ -422,6 +430,8 @@ def test_a_persistent_staging_as_base_environment(tmp_path: Path, capfd: pytest.
         assert p.cli("build", "--env", "staging", "--release", "r1", "--vars", json.dumps({"label": "old"})) == 0
         assert p.cli("promote", "--from", "staging", "--to", "prod", "--release", "r1", "--skip-fingerprint-check") == 0
         assert "dbt-virtual audit" in capfd.readouterr().out  # on by default: prod is listed
+        # The promoted release keeps its versions: the changed code needs a new one.
+        assert p.cli("build", "--env", "staging", "--release", "r1", *label) != 0
         assert p.cli("build", "--env", "staging", "--release", "r2", *label) == 0  # staging is ahead of prod
 
         # init-env and status without --from / --base-env read staging.

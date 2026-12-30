@@ -81,7 +81,10 @@ def test_a_dropped_environment_built_again_under_the_same_release(make_project) 
     assert proj.cli(*build[:-2]) == 0  # reopened without a release: only pointers
     proj.write_models({"a": _table_model("select 2 as a")})
     assert proj.cli(*build) == 0
-    assert proj.query(status) == [("a", "candidate"), ("b", "candidate"), ("v", "candidate")]
+    in_release = status.replace("ORDER", "WHERE release_id = 'rp9' ORDER")
+    assert proj.query(in_release) == [("a", "candidate"), ("b", "candidate"), ("v", "candidate")]
+    # The table of the first `a` is still registered, so `gc` can drop it.
+    assert proj.query("SELECT status FROM analytics_physical._releases WHERE release_id = 'rp9:superseded' AND model_name = 'a'") == [("expired",)]
     # Only the expired row held the view's DDL; without it a promote would deploy no view.
     assert "select 3 as v" in proj.query("SELECT routine_ddl_template FROM analytics_physical._releases WHERE model_name = 'v'")[0][0]
 
