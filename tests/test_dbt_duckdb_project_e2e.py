@@ -93,13 +93,12 @@ def test_real_dbt_duckdb_project_e2e(tmp_path: Path) -> None:
     fp_v1 = fp_data["by_name"]["orders_metrics"]
     assert len(fp_v1) == 12
 
-    # 3. Execute real `dbt build` with `_dbt_virtual_fps`, `_dbt_virtual_release`, and interval vars
+    # 3. Execute real `dbt build` with `_dbt_virtual_fps`, and `_dbt_virtual_release`. No `--start` / `--end`: those
+    # make the build `partial`, and step 4 promotes it.
     dbt_vars = {
         "_dbt_virtual_fps": {"orders_metrics": fp_v1},
         "_dbt_virtual_env": "staging",
         "_dbt_virtual_release": "v1",
-        "_dbt_virtual_start": "2026-10-01",
-        "_dbt_virtual_end": "2026-10-27",
     }
     _run_dbt_cmd(
         [
@@ -114,7 +113,7 @@ def test_real_dbt_duckdb_project_e2e(tmp_path: Path) -> None:
         proj_dir,
     )
 
-    # Verify physical table, virtual view, downstream view, _environments, _releases, and _intervals in DuckDB
+    # Verify physical table, virtual view, downstream view, _environments, and _releases in DuckDB
     conn = duckdb.connect(db_path)
     phys_rows = conn.execute(
         f"SELECT SUM(orders) FROM analytics_physical.orders_metrics__{fp_v1}"
@@ -129,10 +128,6 @@ def test_real_dbt_duckdb_project_e2e(tmp_path: Path) -> None:
     ).fetchall()
     assert summary_rows == [("store_2", 50)]
 
-    interval_rows = conn.execute(
-        "SELECT model_name, fingerprint, start_ts, end_ts FROM analytics_physical._intervals"
-    ).fetchall()
-    assert interval_rows == [("orders_metrics", fp_v1, "2026-10-01", "2026-10-27")]
     conn.close()
 
     # 4. Run `dbt run-operation virtual_promote` (with `audit=true`) to promote `v1` from `staging` -> `prod`

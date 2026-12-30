@@ -221,7 +221,8 @@ in a new `complete_build_vars`. What it does to a table depends on the result:
   2026-12-29;
 - virtual views and routines get a `build_quality` too. Today views have none, and the guard reads none as full. One
   marked `partial` is deployed again by the next build without a window, although its fingerprint did not change;
-- the package's own vars (`_dbt_virtual_*`) are exempt: a release id can look like a date.
+- the package's own vars (`_dbt_virtual_*`) are exempt: a release id can look like a date. Corrected on 2026-12-29 by the
+  owner: `--start` / `--end` are not exempt, they count as a window.
 
 It is a rule about the value because the package cannot know which vars are windows. Not caught: a window given as a
 number (`days: 3`), by an environment variable, or in `dbt_project.yml`. Those still need `partial_build_vars` or
