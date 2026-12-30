@@ -778,9 +778,12 @@
   {%- endif -%}
   {%- set fingerprints = {} -%}
   {%- set partial = [] -%}
+  {#- The quality `promote` judges: the latest registration of the table, else the row's own. -#}
+  {%- set table_quality = dbt_virtual.physical_table_quality(phys_schema) if rows else {} -%}
   {%- for row in rows -%}
     {%- do fingerprints.update({row[0]: row[2]}) -%}
-    {%- set node = dbt_virtual.virtual_node_by_name(row[0]) if row[1] == 'model' and row[4] == 'partial' else none -%}
+    {%- set quality = dbt_virtual.latest_quality(table_quality, row[1], row[3], row[4]) -%}
+    {%- set node = dbt_virtual.virtual_node_by_name(row[0]) if row[1] == 'model' and quality == 'partial' else none -%}
     {%- if node is not none and dbt_virtual.node_attr(dbt_virtual.node_attr(node, 'config', {}), 'materialized', '') == 'table' -%}
       {%- do partial.append(row[0]) -%}
     {%- endif -%}
