@@ -4,7 +4,7 @@ kind: developer
 who: "Agent: Claude (session 01JdL4wNRVUN2WxXaioqombc), approved by Yuri Olive (the spec; the PR's own additions are pending its review)"
 ticket: None
 spec: docs/specs/20261229_interval_tracking.md
-prs: [55]
+prs: [55, 64]
 ---
 
 # A build with a date in `--vars` registers what it creates as partial
@@ -34,8 +34,23 @@ table, also when it clones the base table first, so a failed model, a partly suc
 One point adds to the spec's text: only `_environments` pointers prove that a table already existed. A release row
 does not: `gc` can drop its table, and a later windowed build would create it again.
 
-`dbt-virtual build --start` / `--end` arrive as `_dbt_virtual_*` vars and are exempt, as the spec says. Is that right?
-A model that reads them holds a window, and its fingerprint does not change with it. Open for the owner.
+`--start` / `--end` of `dbt-virtual build` and `run` count as a window too, whatever their value (a relative one such as
+`1 week ago` as well). They arrive as `_dbt_virtual_*` vars, which PR 55 exempted, as the spec said, and left as a
+question. The owner answered it on 2026-12-29: count them. A model that reads them holds a window, its fingerprint does
+not change with it, and nothing else kept it out of production. For the same reason every view and routine such a run
+deploys is `partial`, also when an environment holds the same fingerprint as complete: that one may read other days.
+Their DDL, stored in `_releases` under that fingerprint, is never used for a complete release or a new environment. And
+`promote` also refuses a complete release when a later run rebuilt one of its tables over a window, and deploys again a
+view or routine that the target holds as `partial`. A release built again without the window loses its partial rows. When
+only a partial build recorded the DDL of a complete view or routine, the release is not sealed (`init-env` warns).
+A rollback records the table's latest registered quality; the release row counts only when that
+table has no registration with a quality (written by `adopt`, or before the column existed).
+A view or routine is taken from the release's complete row when it has one.
+A run that rebuilds a table over a window marks every registration of that table, so the mark outlives the pointer of the
+environment that ran it (two more statements, only when such a table was rebuilt). For a table, `promote`
+goes by the latest registration: a later complete rebuild clears the mark.
+This replaces "when the release row or the table's latest registration says so" of
+`docs/decisions/20261228_reuse_partial_tables_of_the_same_window.md`.
 
 ## Why
 
@@ -45,6 +60,9 @@ costs a rebuild or one line of config.
 ## Alternatives
 
 - Require `partial_build_vars` to be set. It is what failed: nothing tells a project that it forgot.
+- Keep `--start` / `--end` exempt. SQLMesh allows them only outside production, or to restate days
+  (`docs/concepts/plans.md` in its repository), and the Rust client of dbt State puts a microbatch model's window in its
+  reuse key (`run_cache_request.rs` in `dbt-labs/dbt` at `b0c5896`), both read 2026-12-29.
 - Look for the date in the compiled SQL. A date read by a model that is not virtual is not in any virtual SQL.
 
 ## Impact
@@ -52,6 +70,8 @@ costs a rebuild or one line of config.
 - On upgrade, a project that passes dates to every run gets `partial` rows. Such tables are not promoted, cloned or
   reused outside a PR environment that names the window. A project whose PR environments are listed in `env_schemas`
   loses reuse there: set `partial_build_vars` and unlist them.
+- `build --start` / `--end` that loads the whole history of a new table is marked `partial` too: nothing tells that the
+  range is complete. Build a new table without them.
 - A var that holds a date and is not a window has to be listed in `complete_build_vars`.
 - A run without a window that would add to a `partial` incremental table stops and drops nothing;
   `--full-refresh` rebuilds it. The implementing session recorded that the owner chose this on 2026-12-29 ("Ask before dropping"), over the spec's first
@@ -61,16 +81,21 @@ costs a rebuild or one line of config.
 - A model that reads no date var keeps its fingerprint, so a windowed build can share its table with production;
   production's next run without a window then stops until `--full-refresh`. Who may write into a shared table is
   PR 6 of the spec.
-- Extra registry reads, per location (per model with `registry_write_mode: per_model`): one when the run builds an
-  incremental model, one when it passes dates, and one when an incremental table was `partial` or, with dates,
+- Extra registry reads, per location (per model with `registry_write_mode: per_model`, and always per virtual view):
+  one when the run builds an incremental model, one when it has a date window (with `--start` / `--end`, only when it
+  adds to an incremental table), and one when an incremental table was `partial` or, with a window,
   registered at all. A run that `partial_build_vars` or `--empty` marks reads nothing. Completing a release reads once.
-  The quality is written in the rows' own statements, with no `UPDATE` after them.
+  `promote` reads each table's latest quality once per location (twice with several locations, or across
+  projects: source and target).
+  The quality is written in the rows' own statements, with no `UPDATE` after them; a rebuilt partial
+  table costs two `UPDATE`s before them, for its earlier rows: per location and 200 objects, or per model with
+  `registry_write_mode: per_model`. `promote` writes the quality with the pointer, one `UPDATE` less per location.
 - Still not seen: windows given as numbers, environment variables or `dbt_project.yml` vars.
 - A table recorded as complete, overwritten over a window by a build that stops before it registers, stays recorded
   as complete (`docs/tech_debt/partial_run_can_overwrite_a_full_table.md`).
 - Three cases stay `partial` although the table is complete, so a promotion is refused and nothing wrong is promoted.
-  A full rebuild registers only the environment that ran it: older releases of a table that was gone, and the
-  pointers of other environments, stay `partial` until they are built again. And a `dbt retry` that completes a
+  A full rebuild registers only the environment that ran it: the rows of older releases (`promote` reads the
+  table's latest registration instead), and the pointers of other environments, stay `partial` until they are built again. And a `dbt retry` that completes a
   microbatch model of a run without a window registers `partial`; `--full-refresh` makes it `full`. Last, a
   `full_refresh: false` model whose `partial` table is gone, built with `--full-refresh`: drop the table and build
   without that flag.
@@ -81,3 +106,6 @@ The spec proposes it (session 063ef052-160e-4993-bb03-b089ee12c219); implemented
 01JdL4wNRVUN2WxXaioqombc, which chose that only pointers prove a table existed and recorded the owner's choice to stop
 instead of rebuilding. The review of the PR (session 063ef052-160e-4993-bb03-b089ee12c219) added the rule for tables
 that are gone. The owner asked for the PRs to be reviewed and merged on 2026-12-29; no second person read this one.
+
+PR 64 (session 063ef052-160e-4993-bb03-b089ee12c219): the owner chose to count `--start` / `--end`. That every view and
+routine is then `partial` came from the review of that PR; the owner has not reviewed it.

@@ -14,6 +14,10 @@ bean: dbt-virtual-0041
 dbt has built the table. When a partial run writes to a physical table that is registered as `full` and dies before it
 registers it, the row still says `full`.
 
+The same happens with two overlapping runs over one `table` model, which takes no lease: a complete build writes the
+table, a run over a window rebuilds it and registers `partial`, and the complete build, which registers at its end,
+writes `full` last (traced from the code in the review of Flip-to/dbt-virtual#64, 2026-12-29, not reproduced).
+
 ## Why it exists
 
 A physical table is shared by every environment with the same code, and an `--empty` run renders the same SQL as a full
@@ -31,6 +35,7 @@ which `build` with a state file and without `--full-refresh` does not plan.
 
 Give `--empty` builds of PR environments their own table names too, or refuse a partial run over a table registered as
 `full`.
+For overlapping runs: keep `partial` when a partial registration of the table is newer than the start of the run.
 
 ## Workaround meanwhile
 
