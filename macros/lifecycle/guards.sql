@@ -319,6 +319,19 @@
 {%- endmacro %}
 
 
+{% macro unseal_release(release_id, env) -%}
+  {#- A failed rebuild of a sealed release: the seal of the earlier build does not cover what this one changed. -#}
+  {%- for location in dbt_virtual.physical_locations() -%}
+    {%- do dbt_virtual.ensure_registry(location) -%}
+    {%- do dbt_virtual.exec_sql_statement(
+      "UPDATE " ~ dbt_virtual.registry_relation(dbt_virtual.physical_schema_for(location), '_releases')
+      ~ " SET sealed_at = NULL WHERE release_id = " ~ dbt_virtual.sql_string_literal(release_id)
+      ~ " AND source_environment = " ~ dbt_virtual.sql_string_literal(env) ~ " AND sealed_at IS NOT NULL"
+    ) -%}
+  {%- endfor -%}
+{%- endmacro %}
+
+
 {% macro virtual_seal_release(release_id='') -%}
   {#- Manually seals a release, e.g. one created before sealing existed after you verified its tables:
       `dbt run-operation virtual_seal_release --args '{release_id: v1}'`. -#}

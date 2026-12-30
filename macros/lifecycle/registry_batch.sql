@@ -323,33 +323,31 @@
     MERGE and one INSERT each for `_releases` and `_intervals`, instead of DML per model post-hook.
     Then, when `dbt-virtual build` asked for it (`_dbt_virtual_snapshot`) and nothing failed, completes
     the release with the objects this run did not build (`virtual_snapshot_release`); never with `complete=false`.
-    When `registry_write_mode` is `per_model` it only repairs companion state.
+    When `registry_write_mode` is `per_model` the post-hooks have written the rows; the rest is the same.
   -#}
   {#- Companion state is repaired in both registry write modes. -#}
   {%- do dbt_virtual.companion_repair_failed(results, dbt_virtual.get_current_env()) -%}
-  {%- if dbt_virtual.registry_write_mode() != 'batch' -%}
-    {{ return('') }}
-  {%- endif -%}
-
   {%- set env_name = dbt_virtual.get_current_env() -%}
   {%- set phys_schema = dbt_virtual.get_config().get('physical_schema') -%}
   {%- set release_id = var('_dbt_virtual_release', '') -%}
-  {%- set rows = dbt_virtual.collect_registry_rows(results, env_name, phys_schema) -%}
+  {%- set rows = dbt_virtual.collect_registry_rows(results, env_name, phys_schema) if dbt_virtual.registry_write_mode() == 'batch' else [] -%}
   {%- if (rows | length) > 0 -%}
     {{ log("dbt-virtual: registering " ~ (rows | length) ~ " object(s) in " ~ phys_schema ~ " (env=" ~ env_name ~ ", batched).", info=True) }}
     {%- do dbt_virtual.write_registry_rows(rows, env_name, release_id, var('_dbt_virtual_start', ''), var('_dbt_virtual_end', '')) -%}
   {%- endif -%}
 
-  {%- if var('_dbt_virtual_snapshot', false) and release_id != '' and complete -%}
+  {%- if var('_dbt_virtual_snapshot', false) and release_id != '' -%}
     {%- set failed = [] -%}
     {%- for r in results -%}
       {%- set status = (r.status | string | lower) -%}
-      {%- if status.split('.')[-1] in ['error', 'fail'] -%}
+      {#- `partial success`: a microbatch model with failed batches. -#}
+      {%- if status.split('.')[-1] in ['error', 'fail', 'partial success', 'partialsuccess'] -%}
         {%- do failed.append(r) -%}
       {%- endif -%}
     {%- endfor -%}
-    {%- if (failed | length) > 0 -%}
-      {{ log("dbt-virtual: " ~ (failed | length) ~ " node(s) failed; release " ~ release_id ~ " is not completed.", info=True) }}
+    {%- if (failed | length) > 0 or not complete -%}
+      {%- do dbt_virtual.unseal_release(release_id, env_name) -%}
+      {{ log("dbt-virtual: " ~ (((failed | length) ~ " node(s) failed") if failed else "a newer run took over a table") ~ "; release " ~ release_id ~ " is not completed, and stays unsealed until a build of it succeeds.", info=True) }}
     {%- else -%}
       {%- do dbt_virtual.virtual_snapshot_release(env=env_name, release_id=release_id, models_json=dbt_virtual.snapshot_models_map()) -%}
     {%- endif -%}

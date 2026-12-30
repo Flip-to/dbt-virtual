@@ -1761,24 +1761,17 @@
   {%- do dbt_virtual.ensure_registry(location) -%}
 
   {%- set qualities = {} -%}
-  {%- set rel_rows = run_query("SELECT model_name, build_quality FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND status != 'expired' ORDER BY created_at ASC") -%}
+  {%- set own_rows = {} -%}
+  {%- set rel_rows = run_query("SELECT model_name, build_quality, fingerprint, source_environment, status FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND status != 'expired' ORDER BY created_at ASC") -%}
   {%- if rel_rows -%}
     {%- for row in rel_rows.rows -%}
-      {%- do qualities.setdefault(row[0], []).append(dbt_virtual.row_value(row, 1)) -%}
+      {%- if dbt_virtual.row_value(row, 3) == env -%}
+        {%- do own_rows.setdefault(row[0], []).append(row) -%}
+      {%- else -%}
+        {%- do qualities.setdefault(row[0], []).append(dbt_virtual.row_value(row, 1)) -%}
+      {%- endif -%}
     {%- endfor -%}
   {%- endif -%}
-  {#- A view (and every object with `registry_write_mode: per_model`) adds a row each time its release is built:
-      the row of an earlier partial build would have the release refused after a complete one. -#}
-  {%- set rebuilt = [] -%}
-  {%- for name, built in qualities.items() if 'partial' in built and built[-1] != 'partial' -%}
-    {%- do rebuilt.append("'" ~ name ~ "'") -%}
-  {%- endfor -%}
-  {%- for names in rebuilt | batch(200) -%}
-    {%- do dbt_virtual.exec_sql_statement(
-      "DELETE FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND source_environment = '" ~ env
-      ~ "' AND status = 'candidate' AND build_quality = 'partial' AND model_name IN (" ~ (names | join(', ')) ~ ")"
-    ) -%}
-  {%- endfor -%}
 
   {%- set env_query -%}
     SELECT model_name, resource_type, fingerprint, physical_identifier, schema_key, build_quality
@@ -1792,6 +1785,57 @@
       {%- do env_ptrs.update({row[0]: {'resource_type': row[1], 'fingerprint': row[2], 'physical_identifier': row[3], 'schema_key': dbt_virtual.row_value(row, 4), 'build_quality': dbt_virtual.row_value(row, 5) or 'full'}}) -%}
     {%- endfor -%}
   {%- endif -%}
+
+  {#- A release built again can hold several versions of an object, and all of them would be promoted. The one this
+      build planned stays, or comes from the pointer when a reused object has no row: the newest row can be of a
+      build that failed. Rows of a promoted release are kept: they are what a rollback to it restores. -#}
+  {%- set superseded = [] -%}
+  {%- for name, rows in own_rows.items() -%}
+    {%- set ptr_fp = env_ptrs.get(name, {}).get('fingerprint') -%}
+    {%- set current = (models_map.get(name) or {}).get('fingerprint') or ptr_fp -%}
+    {%- set recorded = rows | map(attribute=2) | list -%}
+    {#- Changed code that this build did not select: the environment still has the version before it. -#}
+    {%- if current not in recorded and ptr_fp in recorded -%}
+      {%- set current = ptr_fp -%}
+    {%- endif -%}
+    {%- if current in recorded or current == ptr_fp -%}
+      {%- set kept = [] -%}
+      {%- for row in rows -%}
+        {%- if row[2] == current or (row[4] != 'candidate' and current not in recorded) -%}
+          {%- do kept.append(row) -%}
+        {%- elif row[4] == 'candidate' -%}
+          {%- do superseded.append("(model_name = '" ~ name ~ "' AND fingerprint = '" ~ row[2] ~ "')") -%}
+        {%- endif -%}
+      {%- endfor -%}
+    {%- else -%}
+      {%- set kept = rows -%}
+    {%- endif -%}
+    {%- if (kept | length) > 0 -%}
+      {%- do qualities.update({name: kept | map(attribute=1) | list}) -%}
+    {%- else -%}
+      {%- do qualities.pop(name, none) -%}
+    {%- endif -%}
+  {%- endfor -%}
+  {#- Superseded rows leave the release but stay in the table: `virtual_gc` finds an old table by its row, and the row
+      of a view or routine can hold the only copy of the DDL of a version that some environment still points at. -#}
+  {%- for conditions in superseded | unique | batch(200) -%}
+    {%- do dbt_virtual.exec_sql_statement(
+      "UPDATE " ~ releases_rel ~ " SET status = 'expired', release_id = '" ~ release_id ~ ":superseded' WHERE release_id = '"
+      ~ release_id ~ "' AND source_environment = '" ~ env ~ "' AND status = 'candidate' AND (" ~ (conditions | join(' OR ')) ~ ")"
+    ) -%}
+  {%- endfor -%}
+  {#- A view (and every object with `registry_write_mode: per_model`) adds a row each time its release is built:
+      the row of an earlier partial build would have the release refused after a complete one. -#}
+  {%- set rebuilt = [] -%}
+  {%- for name, built in qualities.items() if 'partial' in built and built[-1] != 'partial' -%}
+    {%- do rebuilt.append("'" ~ name ~ "'") -%}
+  {%- endfor -%}
+  {%- for names in rebuilt | batch(200) -%}
+    {%- do dbt_virtual.exec_sql_statement(
+      "DELETE FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND source_environment = '" ~ env
+      ~ "' AND status = 'candidate' AND build_quality = 'partial' AND model_name IN (" ~ (names | join(', ')) ~ ")"
+    ) -%}
+  {%- endfor -%}
 
   {#- The pointers of one table can disagree: another environment may have rebuilt it over a window since. -#}
   {%- set table_quality = dbt_virtual.physical_table_quality(phys_schema) -%}
@@ -1849,8 +1893,8 @@
     {{ exceptions.raise_compiler_error("dbt-virtual snapshot-release [" ~ release_id ~ "]: only a partial build recorded the DDL of " ~ (no_ddl | join(', ')) ~ ", which can hold its window. Run `dbt-virtual build --env " ~ env ~ " --release " ~ release_id ~ " --select " ~ (no_ddl | join(' ')) ~ "` without a window and without `--state-file`.") }}
   {%- endif -%}
 
-  {#- Rows `drop-env` expired: this build reopened the environment under the same release. Deleted only now,
-      because their DDL templates were read above. -#}
+  {#- Rows `drop-env` expired: this build reopened the environment under the same release. Deleted only now, because
+      their DDL templates were read above. -#}
   {%- do dbt_virtual.exec_sql_statement(
     "DELETE FROM " ~ releases_rel ~ " WHERE release_id = '" ~ release_id ~ "' AND source_environment = '" ~ env
     ~ "' AND status = 'expired'"
